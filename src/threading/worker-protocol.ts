@@ -342,6 +342,8 @@ export interface WorkerToMain_SpawnRequest {
   stdinEnded?: boolean;
   // node's own options, already parsed, for a child that runs a file
   execArgv?: string[];
+  // started by a background job (`cmd &`): the parent's shell line doesn't wait for it
+  background?: boolean;
 }
 
 export interface WorkerToMain_ChildSignal {

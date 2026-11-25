@@ -223,6 +223,8 @@ export type SpawnChildCallback = (
     onStderr?: (data: string) => void;
     // node's own options, already parsed, for a child that runs a file
     execArgv?: string[];
+    // started by a background job: the shell's line doesn't wait for it
+    background?: boolean;
   },
 ) => SpawnChildOperation;
 
@@ -496,10 +498,14 @@ async function executeShellNodeBinary(
   const operation = _spawnChildFn("node", [filePath, ...args], {
     cwd: ctx.cwd,
     env: ctx.env,
-    stdio: stdio.every((mode) => mode === "inherit") ? "inherit" : stdio,
+    // a background job writes to the terminal but doesn't read from it
+    stdio: ctx.background
+      ? ["pipe", ctx.stdoutCaptured ? "pipe" : "inherit", ctx.stderrCaptured ? "pipe" : "inherit"]
+      : stdio.every((mode) => mode === "inherit") ? "inherit" : stdio,
     ...(piped ? { input: ctx.stdin } : {}),
     // apart from args: the child runs the file directly, without parsing node's options again
     ...(opts?.execArgv?.length ? { execArgv: opts.execArgv } : {}),
+    ...(ctx.background ? { background: true } : {}),
     onStdout: stdoutSink ?? undefined,
     onStderr: stderrSink ?? undefined,
   });
@@ -508,9 +514,11 @@ async function executeShellNodeBinary(
   else ctx.signal?.addEventListener("abort", onAbort, { once: true });
   try {
     const result = await operation;
+    // a background job returns nothing it streamed, or the job's end would
+    // print its whole output a second time
     return {
-      stdout: result.stdout,
-      stderr: result.stderr,
+      stdout: ctx.background && stdoutSink ? "" : result.stdout,
+      stderr: ctx.background && stderrSink ? "" : result.stderr,
       exitCode: ctx.signal?.aborted ? 130 : result.exitCode,
     };
   } catch (error) {
