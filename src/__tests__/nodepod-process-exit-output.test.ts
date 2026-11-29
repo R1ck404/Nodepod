@@ -43,3 +43,29 @@ describe("NodepodProcess exit output merge", () => {
     );
   });
 });
+
+describe("NodepodProcess stderr without an 'error' listener", () => {
+  it("completes when stderr arrives with the exit", async () => {
+    const proc = new NodepodProcess();
+    proc._mergeExitOutput("", "oops\n");
+    proc._finish(1);
+    expect(await proc.completion).toEqual({ stdout: "", stderr: "oops\n", exitCode: 1 });
+  });
+
+  it("completes when stderr was streamed", async () => {
+    const proc = new NodepodProcess();
+    proc._pushStderr("one\n");
+    proc._mergeExitOutput("", "one\ntwo\n");
+    proc._finish(0);
+    expect(await proc.completion).toEqual({ stdout: "", stderr: "one\ntwo\n", exitCode: 0 });
+  });
+
+  it("still sends stderr to a listener", () => {
+    const proc = new NodepodProcess();
+    const chunks: string[] = [];
+    proc.on("error", (chunk) => chunks.push(chunk));
+    proc._pushStderr("one\n");
+    proc._mergeExitOutput("", "one\ntwo\n");
+    expect(chunks).toEqual(["one\n", "two\n"]);
+  });
+});
