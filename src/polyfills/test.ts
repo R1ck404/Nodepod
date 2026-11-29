@@ -4,6 +4,8 @@
 // finished loading. Output follows Node's "spec" reporter, ending with the same summary lines
 // (ℹ tests, ℹ pass, ℹ fail, ...), and process.exitCode is set to 1 when anything fails.
 
+import { parseNamePatterns } from "../helpers/test-name-pattern.js";
+
 type HookFn = (ctx?: unknown) => unknown;
 type TestFn = (t: TestContext, done?: (err?: unknown) => void) => unknown;
 type SuiteFn = (s?: SuiteContext) => unknown;
@@ -34,6 +36,8 @@ interface Node {
   hooks: Hooks;
   /** Promise for an async describe body, awaited before the suite runs. */
   collecting?: Promise<unknown>;
+  /** The describe body threw or rejected. */
+  broken?: boolean;
 }
 
 const newHooks = (): Hooks => ({ before: [], after: [], beforeEach: [], afterEach: [] });
@@ -41,6 +45,8 @@ const root: Node = { kind: "suite", name: "<root>", opts: {}, parent: null, chil
 let current: Node = root;
 let scheduled = false;
 let running = false;
+/** This run's `--test-name-pattern` values; with none, every test runs. */
+let namePatterns: RegExp[] = [];
 
 const stats = { tests: 0, suites: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0, todo: 0 };
 const failures: Array<{ name: string; error: unknown }> = [];
@@ -92,8 +98,37 @@ function formatError(err: unknown, depth: number): string {
     .join("\n");
 }
 
+/** A test's name after its suites' names, separated by spaces, as patterns match it. */
+function nameWithAncestors(node: Node): string {
+  return node.parent ? `${nameWithAncestors(node.parent)} ${node.name}`.trim() : "";
+}
+
+/**
+ * Whether a pattern matches the node's name, its name with its ancestors', or an ancestor. As in
+ * Node, the ancestors include the root, named `<root>`.
+ */
+function matchesPattern(node: Node): boolean {
+  // search() ignores the lastIndex that the g and y flags keep between calls.
+  const matches = (name: string) => namePatterns.some((pattern) => name.search(pattern) !== -1);
+  if (matches(node.name)) return true;
+  if (!node.parent) return false;
+  return matchesPattern(node.parent) || matches(nameWithAncestors(node));
+}
+
+/**
+ * Whether `--test-name-pattern` leaves the node in the run. A suite also stays when something
+ * inside it does, or when its body failed, so that the failure is reported.
+ */
+function isSelected(node: Node): boolean {
+  if (!namePatterns.length || node.broken || matchesPattern(node)) return true;
+  return node.children.some(isSelected);
+}
+
 function schedule(): void {
   if (scheduled) return;
+  // An invalid pattern throws here, from the script's first test, suite or hook, as in Node.
+  const proc = (globalThis as { process?: { execArgv?: string[] } }).process;
+  namePatterns = parseNamePatterns(proc?.execArgv ?? []);
   scheduled = true;
   // Run after the file (and any top-level awaits) has finished registering tests.
   setTimeout(() => {
@@ -298,6 +333,7 @@ async function runSuite(node: Node, depth: number, fullName: string): Promise<vo
     }
   }
   if (node !== root) {
+    if (!isSelected(node)) return;
     stats.suites++;
     if (node.opts.skip || node.opts.todo) {
       out(`${indent(depth)}﹣ ${node.name} (${ms(start)}) # ${node.opts.skip ? "SKIP" : "TODO"}`);
@@ -317,7 +353,7 @@ async function runSuite(node: Node, depth: number, fullName: string): Promise<vo
     for (const child of node.children) {
       const childName = node === root ? child.name : `${fullName} > ${child.name}`;
       if (child.kind === "suite") await runSuite(child, childDepth, childName);
-      else await runTest(child, childDepth, childName, chain);
+      else if (isSelected(child)) await runTest(child, childDepth, childName, chain);
     }
   }
   try {
@@ -378,6 +414,7 @@ function reset(): void {
 }
 
 function register(kind: "suite" | "test", a: unknown, b: unknown, c: unknown, extra: TestOpts = {}): void {
+  schedule();
   const { name, opts, fn } = parseArgs(a, b, c);
   const node: Node = {
     kind,
@@ -394,15 +431,16 @@ function register(kind: "suite" | "test", a: unknown, b: unknown, c: unknown, ex
     current = node;
     try {
       const r = (fn as SuiteFn)(new SuiteContext(name));
-      if (r && typeof (r as Promise<unknown>).then === "function") node.collecting = r as Promise<unknown>;
+      if (r && typeof (r as Promise<unknown>).then === "function") node.collecting = Promise.resolve(r);
     } catch (err) {
       node.collecting = Promise.reject(err);
-      node.collecting.catch(() => undefined);
     } finally {
       current = previous;
     }
+    node.collecting?.catch(() => {
+      node.broken = true;
+    });
   }
-  schedule();
 }
 
 type Registrar = ((a?: unknown, b?: unknown, c?: unknown) => void) & {
@@ -425,8 +463,8 @@ export const it = registrar("test");
 
 function addHook(kind: keyof Hooks) {
   return (fn: HookFn): void => {
-    current.hooks[kind].push(fn);
     schedule();
+    current.hooks[kind].push(fn);
   };
 }
 

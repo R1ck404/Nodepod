@@ -188,6 +188,144 @@ describe("node:test matches native Node", () => {
   });
 });
 
+describe("--test-name-pattern matches native Node", () => {
+  const source = `${HEADER}
+    before(() => console.log('LOG root before'));
+    after(() => console.log('LOG root after'));
+    beforeEach(() => console.log('LOG root beforeEach'));
+    describe('math', () => {
+      before(() => console.log('LOG math before'));
+      after(() => console.log('LOG math after'));
+      it('adds', async (t) => {
+        console.log('LOG adds');
+        await t.test('child one', () => console.log('LOG child one'));
+      });
+      it('subtracts', () => console.log('LOG subtracts'));
+      it.skip('skipped adds', () => {});
+      it.todo('todo adds');
+      describe('inner', () => { it('Deep', () => console.log('LOG deep')); });
+    });
+    describe('strings', () => {
+      before(() => console.log('LOG strings before'));
+      it('joins', () => console.log('LOG joins'));
+      it('fails', () => { throw new Error('x'); });
+    });
+    describe('empty', () => {});
+    describe.skip('skipped suite', () => { it('adds in a skipped suite', () => {}); });
+    test('parent', async (t) => { await t.test('child two', () => console.log('LOG child two')); });`;
+  const files: Files = { "/w/a.test.js": source };
+
+  const same = (actual: Run, expected: Run) => {
+    expect(actual.exitCode).toBe(expected.exitCode);
+    expect(summary(actual.stdout)).toEqual(summary(expected.stdout));
+    expect(logged(actual.stdout)).toEqual(logged(expected.stdout));
+    expect(passed(actual.stdout)).toEqual(passed(expected.stdout));
+  };
+
+  // Each case is the options' words; they contain no single quotes.
+  const options: Array<[string, string[]]> = [
+    ["a test's name, with its subtests", ["--test-name-pattern=adds"]],
+    ["the value as a separate word", ["--test-name-pattern", "adds"]],
+    ["a subtest's name alone", ["--test-name-pattern=child"]],
+    ["a suite's name", ["--test-name-pattern=^inner$"]],
+    ["the names of a test and its suites", ["--test-name-pattern=^math inner Deep$"]],
+    ["case", ["--test-name-pattern=deep"]],
+    ["a /pattern/flags value", ["--test-name-pattern=/deep/i"]],
+    ["several patterns", ["--test-name-pattern=joins", "--test-name-pattern", "Deep"]],
+    ["a failing test", ["--test-name-pattern=fails"]],
+    ["an empty suite", ["--test-name-pattern=empty"]],
+    ["a skipped suite", ["--test-name-pattern=skipped suite"]],
+    ["the root's name", ["--test-name-pattern=root"]],
+    ["an empty pattern", ["--test-name-pattern", ""]],
+    ["nothing", ["--test-name-pattern=nothing"]],
+  ];
+  const quoted = (words: string[]) => words.map((w) => `'${w}'`).join(" ");
+
+  it.each(options)("running a file: %s", async (_name, words) => {
+    const expected = native(files, ["--test-reporter=spec", ...words, "a.test.js"]);
+    same(await nodepodShell(files, `cd /w && node ${quoted(words)} a.test.js`), expected);
+  });
+
+  // A file with no matching test is left out here: Node counts the file itself as a passing test.
+  it.each(options.filter(([name]) => !["nothing", "case", "a subtest's name alone"].includes(name)))(
+    "node --test: %s",
+    async (_name, words) => {
+      const expected = native(files, ["--test", "--test-reporter=spec", ...words, "a.test.js"]);
+      same(await nodepodShell(files, `cd /w && node --test ${quoted(words)} a.test.js`), expected);
+    },
+  );
+
+  it("is read before --test, and filters every file", async () => {
+    const two = { ...files, "/w/b.test.js": `${HEADER}test('joins too', () => {}); test('other', () => {});` };
+    const expected = native(two, ["--test-name-pattern", "joins", "--test", "--test-reporter=spec"]);
+    const actual = await nodepodShell(two, "cd /w && node --test-name-pattern joins --test");
+    same(actual, expected);
+    expect(passed(actual.stdout)).toEqual(["joins", "joins too", "strings"]);
+  });
+
+  it("does not carry over to the next run", async () => {
+    await nodepodShell(files, "cd /w && node --test-name-pattern=joins a.test.js");
+    same(await nodepodShell(files, "cd /w && node a.test.js"), native(files, ["--test-reporter=spec", "a.test.js"]));
+  });
+
+  it.each([[["--test"]], [[]]])("is not read after the file (node %j)", async (mode) => {
+    const one = { "/w/a.test.js": `${HEADER}test('a', () => {});` };
+    const expected = native(one, [...mode, "--test-reporter=spec", "a.test.js", "--test-name-pattern=nothing"]);
+    same(await nodepodShell(one, `cd /w && node ${mode.join(" ")} a.test.js --test-name-pattern=nothing`), expected);
+    expect(passed(expected.stdout)).toEqual(["a"]);
+  });
+
+  it("is in process.execArgv, as written", async () => {
+    const show = { "/w/show.js": "console.log('LOG ' + JSON.stringify([process.execArgv, process.argv.slice(2)]));" };
+    const words = ["--test-name-pattern", "a b", "--test-name-pattern=c", "show.js", "--flag"];
+    const actual = await nodepodShell(show, `cd /w && node ${quoted(words)}`);
+    expect(logged(actual.stdout)).toEqual(logged(native(show, words).stdout));
+  });
+
+  // Counts are not compared: Node also cancels the tests a broken suite had already declared.
+  it.each(["", "async "])("reports a suite whose %sbody fails, though nothing in it matches", async (kind) => {
+    const broken = {
+      "/w/a.test.js": `${HEADER}describe('outer', () => {
+        describe('broken', ${kind}() => { it('child', () => {}); throw new Error('collect'); });
+      });
+      test('ok', () => {});
+      test('other', () => {});`,
+    };
+    const expected = native(broken, ["--test-reporter=spec", "--test-name-pattern=ok", "a.test.js"]);
+    const actual = await nodepodShell(broken, "cd /w && node --test-name-pattern=ok a.test.js");
+    for (const run of [actual, expected]) {
+      expect(run.exitCode).toBe(1);
+      expect(run.stdout).toMatch(/✖ broken/);
+      expect(passed(run.stdout)).toEqual(["ok"]);
+    }
+  });
+
+  it.each(["(", "/(/", "/ok/zz"])("rejects the invalid pattern %s", async (pattern) => {
+    for (const mode of [[], ["--test"]]) {
+      const expected = native(files, [...mode, `--test-name-pattern=${pattern}`, "a.test.js"]);
+      const actual = await nodepodShell(files, `cd /w && node ${mode.join(" ")} '--test-name-pattern=${pattern}' a.test.js`);
+      const message = /The argument '--test-name-pattern' is an invalid regular expression\..*/;
+      expect(actual.exitCode).toBe(expected.exitCode);
+      expect(actual.stderr.match(message)?.[0]).toBe(expected.stderr.match(message)![0]);
+      expect(passed(actual.stdout)).toEqual([]);
+    }
+  });
+
+  it.each([
+    [["--test-name-pattern"]],
+    [["--test-name-pattern="]],
+    [["--test-name-pattern", "--test-only"]],
+  ])("requires a value: %j", async (words) => {
+    for (const mode of [[], ["--test"]]) {
+      const expected = native(files, [...mode, ...words]);
+      const actual = await nodepodShell(files, `cd /w && node ${[...mode, ...words].join(" ")}`);
+      expect(actual.exitCode).toBe(9);
+      expect(actual.exitCode).toBe(expected.exitCode);
+      expect(expected.stderr.trim().endsWith(actual.stderr.trim().replace(/^node: /, ""))).toBe(true);
+    }
+  });
+});
+
 describe("node --test", () => {
   const pass = (name: string) => `const test = require('node:test'); test('${name}', () => {});\n`;
   const fail = (name: string) => `const test = require('node:test'); test('${name}', () => { throw new Error('x'); });\n`;
