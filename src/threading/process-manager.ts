@@ -1474,8 +1474,22 @@ export class ProcessManager extends EventEmitter {
         };
         handle.on("worker-done", endWithOwner);
 
+        // worker.terminate(): stops the thread even in a busy loop, with the
+        // threads and processes it started (first, while they are still
+        // listed). node reports a terminated thread's exit code as 1.
+        let terminated = false;
+        const terminateThread = (signalMsg: { requestId: number }) => {
+          if (signalMsg.requestId !== msg.requestId || childHandle.state === "exited") return;
+          terminated = true;
+          this._killDescendants(childHandle.pid, "SIGKILL");
+          this._cleanupServerPorts(childHandle.pid);
+          childHandle.kill("SIGKILL");
+        };
+        handle.on("child-signal", terminateThread);
+
         childHandle.on("exit", (exitCode: number) => {
           handle.removeListener("worker-done", endWithOwner);
+          handle.removeListener("child-signal", terminateThread);
           if (msg.isEval) {
             try {
               this._volume.unlinkSync(`/__wt_eval_${msg.threadId}__.js`);
@@ -1488,7 +1502,7 @@ export class ProcessManager extends EventEmitter {
             handle.postMessage({
               type: "child-exit",
               requestId: msg.requestId,
-              exitCode,
+              exitCode: terminated ? 1 : exitCode,
               stdout: childHandle.stdout,
               stderr: childHandle.stderr,
             });

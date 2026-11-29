@@ -4,6 +4,7 @@
 
 import { EventEmitter } from "./events.js";
 import { PassThrough } from "./stream.js";
+import { fileURLToPath } from "./url.js";
 import { getRegistry, type Handle } from "../helpers/event-loop.js";
 
 const uncloneable = new WeakSet<object>();
@@ -502,7 +503,7 @@ export interface Worker extends EventEmitter {
   stdout: InstanceType<typeof PassThrough>;
   stderr: InstanceType<typeof PassThrough>;
   postMessage(value: unknown, _transferListOrOptions?: unknown): void;
-  terminate(): Promise<number>;
+  terminate(): Promise<number | undefined>;
   ref(): this;
   unref(): this;
   getHeapSnapshot(): Promise<unknown>;
@@ -558,17 +559,24 @@ export const Worker = function Worker(
   this.stdout = new PassThrough();
   this.stderr = new PassThrough();
 
+  // node takes file: URLs and data: URLs; a string is already a path (or code)
+  const scriptStr =
+    typeof script === "string"
+      ? script
+      : script.protocol === "data:"
+        ? script.href
+        : fileURLToPath(script);
+
   if (opts && "workerData" in opts) {
     opts = { ...opts, workerData: prepareWorkerMessage(opts.workerData) };
   }
 
   // if override is installed (napi-rs WASI worker factory), delegate — it handles both WASI workers and fork-based fallback
   if (_workerConstructorOverride) {
-    _workerConstructorOverride(this, script, opts);
+    _workerConstructorOverride(this, scriptStr, opts);
     return;
   }
 
-  const scriptStr = typeof script === "string" ? script : script.href;
   const self = this;
 
   if (!_workerThreadForkFn) {
@@ -613,6 +621,7 @@ export const Worker = function Worker(
       self._elHandle?.close();
       self._elHandle = null;
       self._terminated = true;
+      self._handle = null;
       self.emit("exit", code);
     },
     onStdout: (data: string) => {
@@ -659,19 +668,19 @@ Worker.prototype.postMessage = function postMessage(this: any, value: unknown, t
   }
 };
 
-Worker.prototype.terminate = function terminate(this: any): Promise<number> {
-  if (this._handle && !this._terminated) {
-    this._elHandle?.close();
-    this._elHandle = null;
+// as in node: stops the thread, and resolves with its exit code once it has
+// exited (undefined when it already had). the exit callback ends the output
+// streams and lets go of the event loop, which stays alive until then.
+Worker.prototype.terminate = function terminate(this: any): Promise<number | undefined> {
+  if (!this._handle) return Promise.resolve(undefined);
+  const exited = new Promise<number>((resolve) => this.once("exit", resolve));
+  (this._elHandle as Handle | null)?.ref();
+  if (!this._terminated) {
     this._terminated = true;
     this._handle.terminate();
     this.stdin?.end?.();
-    this.stdout.end();
-    this.stdout.push(null);
-    this.stderr.end();
-    this.stderr.push(null);
   }
-  return Promise.resolve(0);
+  return exited;
 };
 
 Worker.prototype.ref = function ref(this: any): any {

@@ -297,6 +297,7 @@ export function createNapiWorkerFactory(
         (self._elHandle as Handle | null)?.close();
         self._elHandle = null;
         self._terminated = true;
+        self._handle = null;
         self.emit("exit", code);
       },
       onStdout: (data: string) => {
