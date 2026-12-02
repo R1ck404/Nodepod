@@ -58,7 +58,9 @@ export class NodepodProcess extends EventEmitter {
     if (this._stderr.length > this._maxOutputBytes) {
       this._stderr = this._stderr.slice(-Math.floor(this._maxOutputBytes * 0.75));
     }
-    this.emit("error", chunk);
+    // "error" carries stderr text here, but emit() still throws when nothing listens for it,
+    // which would stop the caller before _finish() and leave `completion` pending
+    if (this.listenerCount("error") > 0) this.emit("error", chunk);
   }
 
   // Worker exit messages carry the full buffered stdout/stderr. Streaming chunks
