@@ -24,6 +24,8 @@ export interface ShellContext {
   // its result only, not to the terminal as it runs
   stdoutCaptured?: boolean;
   stderrCaptured?: boolean;
+  // true inside a background job (`cmd &`): its processes don't hold the prompt or read the terminal
+  background?: boolean;
   // run a sub-command through the shell (used by npm run, etc.)
   exec: (
     cmd: string,
