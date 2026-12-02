@@ -1,6 +1,7 @@
 import type { ShellCommand } from "../shell-types.js";
 import type { PmDeps } from "./pm-types.js";
 import { VERSIONS } from "../../constants/config.js";
+import { NAME_PATTERN_OPTION, parseNamePatterns } from "../../helpers/test-name-pattern.js";
 import { parseAst } from "../../polyfills/rollup.js";
 import { isTypeScriptFile, stripTypeScript } from "../../strip-typescript.js";
 import { resolvePath } from "../shell-helpers.js";
@@ -36,8 +37,22 @@ export function createNodeCommand(deps: PmDeps): ShellCommand {
           printCode = params[++i] ?? "";
         } else if (params[i] === "--test") {
           testMode = true;
+        } else if (
+          // Node reads no options after the first file, so a pattern there filters nothing.
+          testFiles.length === 0 &&
+          (params[i] === NAME_PATTERN_OPTION || params[i].startsWith(`${NAME_PATTERN_OPTION}=`))
+        ) {
+          const option = params[i];
+          execArgv.push(option);
+          if (option === NAME_PATTERN_OPTION) {
+            const value = params[++i];
+            if (value === undefined || value.startsWith("-")) return missingArgument(option);
+            execArgv.push(value);
+          } else if (option === `${NAME_PATTERN_OPTION}=`) {
+            return missingArgument(option);
+          }
         } else if (testMode && params[i].startsWith("--test-")) {
-          // --test-* options are accepted and ignored. Only those that take a value skip the
+          // The other --test-* options are accepted and ignored. Only those that take a value skip the
           // next word; switches such as --test-only leave it, so a file after them still runs.
           if (TEST_VALUE_OPTIONS.has(params[i]) && i + 1 < params.length) i++;
         } else if (testMode && !params[i].startsWith("-")) {
@@ -76,6 +91,12 @@ export function createNodeCommand(deps: PmDeps): ShellCommand {
       }
 
       if (testMode) {
+        try {
+          parseNamePatterns(execArgv);
+        } catch (err) {
+          const { name, code, message } = err as Error & { code?: string };
+          return { stdout: "", stderr: `${name} [${code}]: ${message}\n`, exitCode: 1 };
+        }
         return runTestFiles(deps, ctx, testFiles, execArgv);
       }
       if (printCode !== null) {
@@ -128,6 +149,10 @@ export function createNodeCommand(deps: PmDeps): ShellCommand {
       return deps.executeNodeBinary(target, scriptArgs, ctx, { execArgv });
     },
   };
+}
+
+function missingArgument(option: string): { stdout: string; stderr: string; exitCode: number } {
+  return { stdout: "", stderr: `node: ${option} requires an argument\n`, exitCode: 9 };
 }
 
 /** The `--test-*` options that take a value (`--name value` or `--name=value`), as in Node 22. */
