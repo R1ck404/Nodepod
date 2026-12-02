@@ -1295,6 +1295,7 @@ export function spawnChild(
     stdio?: "pipe" | "inherit" | Array<"pipe" | "inherit" | "ignore">;
     onStdout?: (data: string) => void;
     onStderr?: (data: string) => void;
+    execArgv?: string[];
   },
 ): import("../polyfills/child_process.js").SpawnChildOperation {
   const requestId = _nextRequestId++;
@@ -1346,6 +1347,7 @@ export function spawnChild(
       stdio,
       ...(kept.data.length ? { stdin: kept.data } : {}),
       ...(kept.ended ? { stdinEnded: true } : {}),
+      ...(opts?.execArgv ? { execArgv: opts.execArgv } : {}),
     });
   });
   return Object.assign(operation, {

@@ -1095,6 +1095,7 @@ export class ProcessManager extends EventEmitter {
               env: childEnv(msg.env),
               isShell: false,
               stdoutIsTTY,
+              execArgv: msg.execArgv,
             });
           } else {
             childHandle.exec({

@@ -62,6 +62,23 @@ describe("stdin for child processes", () => {
   });
 });
 
+describe("node options for child processes", () => {
+  it("passes execArgv to the child, apart from its arguments", async () => {
+    const manager = new ProcessManager(new MemoryVolume());
+    const shell = manager.spawn({ command: "sh", args: [], cwd: "/", env: {} });
+    const execArgv = ["--conditions", "dev"];
+    shell.emit("spawn-request", {
+      type: "spawn-request", requestId: 1, command: "node", args: ["a.js", "--flag"], cwd: "/", env: {}, stdio: "pipe", execArgv,
+    });
+    const child = FakeWorker.instances.at(-1)!;
+    child.send({ type: "ready", pid: 2 });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(child.messages.find((m) => m?.type === "exec")).toMatchObject({
+      filePath: "a.js", args: ["--flag"], isShell: false, execArgv,
+    });
+  });
+});
+
 describe("terminal size for child processes", () => {
   it("starts a child that shares the terminal at its size and relays resizes", () => {
     const manager = new ProcessManager(new MemoryVolume());

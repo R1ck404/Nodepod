@@ -340,6 +340,8 @@ export interface WorkerToMain_SpawnRequest {
   // input typed before the child started, for a child that inherits stdin
   stdin?: string[];
   stdinEnded?: boolean;
+  // node's own options, already parsed, for a child that runs a file
+  execArgv?: string[];
 }
 
 export interface WorkerToMain_ChildSignal {

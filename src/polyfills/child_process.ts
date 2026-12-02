@@ -219,6 +219,8 @@ export type SpawnChildCallback = (
     stdio?: "pipe" | "inherit" | Array<"pipe" | "inherit" | "ignore">;
     onStdout?: (data: string) => void;
     onStderr?: (data: string) => void;
+    // node's own options, already parsed, for a child that runs a file
+    execArgv?: string[];
   },
 ) => SpawnChildOperation;
 
@@ -467,8 +469,13 @@ export function initShellExec(volume: MemoryVolume, opts?: { cwd?: string; env?:
 
 // node -e / -p helpers (used by PmDeps)
 
-async function executeShellNodeBinary(filePath: string, args: string[], ctx: ShellContext): Promise<ShellResult> {
-  if (!_spawnChildFn) return executeNodeBinary(filePath, args, ctx);
+async function executeShellNodeBinary(
+  filePath: string,
+  args: string[],
+  ctx: ShellContext,
+  opts?: { execArgv?: string[] },
+): Promise<ShellResult> {
+  if (!_spawnChildFn) return executeNodeBinary(filePath, args, ctx, opts);
   // package scripts run Node binaries in a dedicated worker. stream output and
   // inherit stdin so long-running interactive CLIs behave like local processes.
   const stdoutSink = getStdoutSink();
@@ -477,6 +484,8 @@ async function executeShellNodeBinary(filePath: string, args: string[], ctx: She
     cwd: ctx.cwd,
     env: ctx.env,
     stdio: "inherit",
+    // apart from args: the child runs the file directly, without parsing node's options again
+    ...(opts?.execArgv?.length ? { execArgv: opts.execArgv } : {}),
     onStdout: stdoutSink ?? undefined,
     onStderr: stderrSink ?? undefined,
   });
