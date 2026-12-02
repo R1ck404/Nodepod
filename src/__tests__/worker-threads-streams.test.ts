@@ -40,12 +40,12 @@ describe("worker_threads stdio parity", () => {
   it("pipes opted-in stdin to the worker handle", async () => {
     const stdin: string[] = [];
     let ended = false;
-    setWorkerThreadForkCallback(() => ({
+    setWorkerThreadForkCallback((_modulePath, options) => ({
       requestId: 2,
       postMessage() {},
       sendStdin(data) { stdin.push(data); },
       endStdin() { ended = true; },
-      terminate() {},
+      terminate() { options.onExit(1); },
     }));
 
     const worker = new Worker("worker.js", { stdin: true });
@@ -59,12 +59,12 @@ describe("worker_threads stdio parity", () => {
   });
 
   it("closes output streams when explicitly terminated", async () => {
-    setWorkerThreadForkCallback(() => ({
+    setWorkerThreadForkCallback((_modulePath, options) => ({
       requestId: 3,
       postMessage() {},
       sendStdin() {},
       endStdin() {},
-      terminate() {},
+      terminate() { options.onExit(1); },
     }));
     const worker = new Worker("worker.js");
     const stdoutEnded = new Promise<void>((resolve) => {

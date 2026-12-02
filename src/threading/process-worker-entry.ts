@@ -1208,7 +1208,12 @@ function workerThreadFork(
   _spawnCallbacks.set(requestId, (result: any) => {
     if (result.error) {
       _ipcCallbacks.delete(requestId);
-      opts.onError(new Error(result.error));
+      // a thread that never started still exits, so terminate() settles
+      try {
+        opts.onError(new Error(result.error));
+      } finally {
+        opts.onExit(1);
+      }
       return;
     }
 
@@ -1266,14 +1271,16 @@ function workerThreadFork(
       post({ type: "child-stdin", requestId, data: "", end: true });
     },
     terminate: () => {
-      if (opts.rawWasi) {
-        post({ type: "wasiworker-terminate", requestId } as any);
-      } else {
-        post({ type: "child-signal", requestId, signal: "SIGTERM" });
-      }
       _ipcCallbacks.delete(requestId);
-      _childOutputCallbacks.delete(requestId);
-      _childExitCallbacks.delete(requestId);
+      if (opts.rawWasi) {
+        // the WASI worker's owner reports its exit itself
+        post({ type: "wasiworker-terminate", requestId } as any);
+        _childOutputCallbacks.delete(requestId);
+        _childExitCallbacks.delete(requestId);
+      } else {
+        // the exit callback stays: it reports the thread's exit
+        post({ type: "child-signal", requestId, signal: "SIGKILL" });
+      }
     },
   };
 }

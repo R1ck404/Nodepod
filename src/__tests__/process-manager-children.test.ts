@@ -140,6 +140,66 @@ describe("worker_threads children", () => {
   });
 });
 
+describe("worker.terminate()", () => {
+  const startThread = (owner: any, requestId: number) => {
+    owner.emit("workerthread-request", {
+      type: "workerthread-request",
+      requestId,
+      modulePath: "/thread.js",
+      args: [],
+      cwd: "/",
+      env: {},
+      workerData: null,
+      threadId: requestId,
+    });
+    return FakeWorker.instances.at(-1)!;
+  };
+  const childExits = (worker: FakeWorker) =>
+    worker.messages.filter((m) => m?.type === "child-exit").map((m) => [m.requestId, m.exitCode]);
+
+  it("stops only that thread, at once, and reports exit code 1", () => {
+    const manager = new ProcessManager(new MemoryVolume());
+    const owner = manager.spawn({ command: "node", args: ["main.js"], cwd: "/", env: {} });
+    const ownerWorker = FakeWorker.instances.at(-1)!;
+    const first = startThread(owner, 1);
+    const second = startThread(owner, 2);
+    const stopped: FakeWorker[] = [];
+    for (const worker of [first, second]) worker.terminate = () => { stopped.push(worker); };
+
+    // no answer from the thread is needed, as in a busy loop
+    ownerWorker.send({ type: "child-signal", requestId: 1, signal: "SIGKILL" });
+    expect(stopped).toEqual([first]);
+    expect(childExits(ownerWorker)).toEqual([[1, 1]]);
+
+    ownerWorker.send({ type: "child-signal", requestId: 1, signal: "SIGKILL" });
+    expect(childExits(ownerWorker)).toEqual([[1, 1]]);
+
+    // a thread that exits by itself keeps its code
+    second.send({ type: "exit", exitCode: 3 });
+    expect(childExits(ownerWorker)).toEqual([[1, 1], [2, 3]]);
+  });
+
+  it("stops the threads the thread started, and lets its owner exit", () => {
+    const manager = new ProcessManager(new MemoryVolume());
+    const owner = manager.spawn({ command: "node", args: ["main.js"], cwd: "/", env: {} });
+    const ownerWorker = FakeWorker.instances.at(-1)!;
+    const exits: number[] = [];
+    owner.on("exit", (code: number) => exits.push(code));
+    const thread = startThread(owner, 1);
+    const threadPid = manager.listProcesses().at(-1)!.pid;
+    const nested = startThread(manager.getProcess(threadPid), 1);
+    const stopped: FakeWorker[] = [];
+    for (const worker of [thread, nested]) worker.terminate = () => { stopped.push(worker); };
+
+    ownerWorker.send({ type: "child-signal", requestId: 1, signal: "SIGKILL" });
+    expect(new Set(stopped)).toEqual(new Set([thread, nested]));
+    expect(childExits(ownerWorker)).toEqual([[1, 1]]);
+
+    ownerWorker.send({ type: "exit", exitCode: 0 });
+    expect(exits).toEqual([0]);
+  });
+});
+
 describe("fork IPC lifecycle", () => {
   it("closes IPC when the parent finishes without killing the child's own work", () => {
     const manager = new ProcessManager(new MemoryVolume());
