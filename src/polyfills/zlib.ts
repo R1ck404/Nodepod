@@ -1014,6 +1014,24 @@ export function createBrotliDecompress(opts?: any): BrotliDecompressStream {
   return new BrotliDecompressStream(opts);
 }
 
+// There is no zstd codec here. undici binds createZstdDecompress while it
+// loads, so without these require("undici") failed even where zstd is never
+// used. The one-shot functions stay absent, because callers check for those
+// before using them (undici's cache store falls back to another encoding).
+function zstdUnavailable(name: string): never {
+  throw Object.assign(new Error(`zlib.${name}() is not supported in Nodepod`), {
+    code: "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM",
+  });
+}
+
+export function createZstdCompress(_opts?: any): never {
+  return zstdUnavailable("createZstdCompress");
+}
+
+export function createZstdDecompress(_opts?: any): never {
+  return zstdUnavailable("createZstdDecompress");
+}
+
 
 export const constants = {
   Z_NO_FLUSH: 0,
@@ -1074,6 +1092,14 @@ export const constants = {
   BROTLI_PARAM_LGBLOCK: 3,
   BROTLI_MIN_INPUT_BLOCK_BITS: 16,
   BROTLI_MAX_INPUT_BLOCK_BITS: 24,
+  ZSTD_e_continue: 0,
+  ZSTD_e_flush: 1,
+  ZSTD_e_end: 2,
+  ZSTD_c_compressionLevel: 100,
+  ZSTD_c_windowLog: 101,
+  ZSTD_c_checksumFlag: 201,
+  ZSTD_d_windowLogMax: 100,
+  ZSTD_CLEVEL_DEFAULT: 3,
 };
 
 function promisifyZlib(
@@ -1140,6 +1166,8 @@ export default {
   createUnzip,
   createBrotliCompress,
   createBrotliDecompress,
+  createZstdCompress,
+  createZstdDecompress,
   // Constants
   constants,
   promises,
