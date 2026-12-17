@@ -741,11 +741,16 @@ export class ProcessManager extends EventEmitter {
       const init = event.data;
       globalThis.__nodepodWorkerData = init.workerData;
       self.onmessage = null;
+      const ready = () => self.postMessage({ __nodepod_broker_ready__: true });
+      const failed = (error) => self.postMessage({ __nodepod_worker_error__: String(error && error.stack || error) });
       try {
         (0, eval)(init.source);
-        self.postMessage({ __nodepod_broker_ready__: true });
+        // set by an entry with a top-level await, which is still running
+        const pending = globalThis.__nodepodWorkerReady;
+        if (pending) pending.then(ready, failed);
+        else ready();
       } catch (error) {
-        self.postMessage({ __nodepod_worker_error__: String(error && error.stack || error) });
+        failed(error);
       }
     };`;
     const worker = getRuntimeHost().createWorker({

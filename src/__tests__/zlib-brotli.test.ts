@@ -199,3 +199,17 @@ describe("Gunzip windowBits", () => {
     expect(Buffer.concat(out).toString()).toBe("gzip-windowbits");
   });
 });
+
+describe("zstd", () => {
+  it("lets undici bind createZstdDecompress, and throws only when it is used", async () => {
+    const zlib = (await import("../polyfills/zlib")).default as any;
+    // undici's lib/interceptor/decompress.js, at module load
+    const zstd = zlib.createZstdDecompress.bind(null, {
+      params: { [zlib.constants.ZSTD_d_windowLogMax]: 23 },
+    });
+    expect(zlib.constants.ZSTD_d_windowLogMax).toBe(100);
+    expect(zstd).toThrow(expect.objectContaining({ code: "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM" }));
+    expect(zlib.zstdCompressSync).toBeUndefined();
+    expect(zlib.zstdDecompressSync).toBeUndefined();
+  });
+});
