@@ -20,7 +20,12 @@ import { esmToCjs } from "../syntax-transforms.js";
 import { parse } from "acorn";
 import { getWasiRuntimeSource } from "../polyfills/wasi.js";
 
-function scanWorkerDependencies(source: string): { dependencies: string[]; esm: boolean } {
+function scanWorkerDependencies(source: string): {
+  dependencies: string[];
+  esm: boolean;
+  topLevelAwait: boolean;
+} {
+  let topLevelAwait = false;
   let ast: any;
   let esm = true;
   try {
@@ -30,8 +35,11 @@ function scanWorkerDependencies(source: string): { dependencies: string[]; esm: 
     ast = parse(source, { ecmaVersion: "latest", sourceType: "script", allowHashBang: true });
   }
   const dependencies = new Set<string>();
-  const visit = (node: any): void => {
+  const visit = (node: any, inFunction: boolean): void => {
     if (!node || typeof node !== "object") return;
+    if (!inFunction && (node.type === "AwaitExpression" || (node.type === "ForOfStatement" && node.await))) {
+      topLevelAwait = true;
+    }
     if ((node.type === "ImportDeclaration" || node.type === "ExportNamedDeclaration" || node.type === "ExportAllDeclaration") &&
         typeof node.source?.value === "string") {
       dependencies.add(node.source.value);
@@ -43,14 +51,16 @@ function scanWorkerDependencies(source: string): { dependencies: string[]; esm: 
         node.callee.name === "require" && typeof node.arguments?.[0]?.value === "string") {
       dependencies.add(node.arguments[0].value);
     }
+    const inside = inFunction || node.type === "FunctionDeclaration" ||
+      node.type === "FunctionExpression" || node.type === "ArrowFunctionExpression";
     for (const [key, value] of Object.entries(node)) {
       if (key === "start" || key === "end" || key === "loc") continue;
-      if (Array.isArray(value)) for (const child of value) visit(child);
-      else if (value && typeof value === "object") visit(value);
+      if (Array.isArray(value)) for (const child of value) visit(child, inside);
+      else if (value && typeof value === "object") visit(value, inside);
     }
   };
-  visit(ast);
-  return { dependencies: [...dependencies], esm };
+  visit(ast, false);
+  return { dependencies: [...dependencies], esm, topLevelAwait };
 }
 
 /**
@@ -94,6 +104,7 @@ export function buildNapiWorkerBundle(
   const moduleDeps = new Map<string, Map<string, string>>();
   const moduleEsm = new Map<string, boolean>();
   let nextId = 0;
+  let entryAwaits = false;
   const visited = new Set<string>();
 
   function collectDeps(filePath: string): void {
@@ -117,6 +128,7 @@ export function buildNapiWorkerBundle(
 
     const scanned = scanWorkerDependencies(source);
     moduleEsm.set(filePath, scanned.esm || filePath.endsWith(".mjs"));
+    if (filePath === entryPath) entryAwaits = scanned.topLevelAwait;
     const fromDir = filePath.substring(0, filePath.lastIndexOf("/")) || "/";
 
     for (const dep of scanned.dependencies) {
@@ -182,7 +194,7 @@ export function buildNapiWorkerBundle(
       .replace(/\$\{/g, "\\${");
 
     parts.push(
-      `__modules[${id}] = { dir: ${JSON.stringify(dir)}, path: ${JSON.stringify(filePath)}, esm: ${isESM}, deps: ${JSON.stringify(Object.fromEntries(moduleDeps.get(filePath) ?? []))}, src: \`${escaped}\` };`,
+      `__modules[${id}] = { dir: ${JSON.stringify(dir)}, path: ${JSON.stringify(filePath)}, esm: ${isESM}, async: ${entryAwaits && filePath === entryPath}, deps: ${JSON.stringify(Object.fromEntries(moduleDeps.get(filePath) ?? []))}, src: \`${escaped}\` };`,
     );
   }
 
@@ -193,14 +205,22 @@ export function buildNapiWorkerBundle(
   const entryId = moduleIds.get(entryPath);
   if (entryId !== undefined) {
     parts.push(`
-try {
-  __require(${entryId});
-} catch(e) {
+const __entryFailed = (e) => {
   const __nodepodWorkerError = String(e && e.stack || e);
   console.error('[worker] Entry point failed:', __nodepodWorkerError);
   self.postMessage({ __nodepod_worker_error__: __nodepodWorkerError });
   throw e;
+};
+try {
+  __require(${entryId});
+} catch(e) {
+  __entryFailed(e);
 }
+// An entry with a top-level await (rolldown 1.5's wasi-worker) is still
+// running here. The bootstrap reports the worker ready once this settles, and
+// the broker holds the parent's messages until then.
+const __entryDone = __moduleCache[${entryId}].done;
+if (__entryDone) globalThis.__nodepodWorkerReady = __entryDone.catch(__entryFailed);
 `);
   }
 
@@ -1310,7 +1330,8 @@ function __requireInner(idOrPath) {
     // This defers V8 parsing to first-require time, preventing parser
     // stack overflow that occurs when all modules are parsed at once.
     if (!mod.fn && mod.src !== undefined) {
-      mod.fn = new Function('module', 'exports', 'require', '__filename', '__dirname', mod.src);
+      const Compile = mod.async ? (async () => {}).constructor : Function;
+      mod.fn = new Compile('module', 'exports', 'require', '__filename', '__dirname', mod.src);
     }
     if (!mod.fn) throw new Error('Module has no source: ' + idOrPath);
     const m = { exports: {}, id: mod.path, filename: mod.path, loaded: false };
@@ -1355,7 +1376,8 @@ function __requireInner(idOrPath) {
       throw new Error('Cannot find module: ' + dep + ' from ' + mod.dir);
     };
     localRequire.resolve = function(id) { return id; };
-    mod.fn(m, m.exports, localRequire, mod.path, mod.dir);
+    const result = mod.fn(m, m.exports, localRequire, mod.path, mod.dir);
+    if (mod.async) m.done = result;
     m.loaded = true;
     return m.exports;
   }

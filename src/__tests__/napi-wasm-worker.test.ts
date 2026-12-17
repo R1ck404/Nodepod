@@ -1,3 +1,4 @@
+import { createContext, runInContext } from "node:vm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryVolume } from "../memory-volume";
 import {
@@ -64,6 +65,64 @@ describe("napi WASI worker bundle", () => {
 
     expect(bundle).toContain("__nodepod_worker_error__");
     expect(bundle).toContain("throw e;");
+  });
+
+  // Runs a bundle as the worker bootstrap does, with stand-in worker globals.
+  function runBundle(entrySource: string) {
+    const vol = new MemoryVolume();
+    vol.mkdirSync("/node_modules/example", { recursive: true });
+    vol.writeFileSync("/node_modules/example/wasi-worker.mjs", entrySource);
+    const bundle = buildNapiWorkerBundle(
+      "/node_modules/example/wasi-worker.mjs",
+      vol,
+      () => { throw new Error("unexpected dependency"); },
+      {},
+    );
+    const sent: any[] = [];
+    const context: any = createContext({
+      console: { log() {}, error() {} },
+      postMessage: (data: unknown) => sent.push(data),
+      TextEncoder, TextDecoder, URL, SharedArrayBuffer, crypto,
+      queueMicrotask, setTimeout, clearTimeout,
+    });
+    context.self = context;
+    runInContext(bundle.replaceAll("__NODEPOD_THREAD_ID__", "1"), context);
+    return { context, sent };
+  }
+
+  it("runs an entry with a top-level await and reports when it has finished", async () => {
+    // the shape of rolldown 1.5's wasi-worker.mjs
+    const { context, sent } = runBundle(`
+      import { parentPort } from "node:worker_threads";
+      let handler;
+      try {
+        const { value } = await Promise.resolve().then(() => ({ value: "handled " }));
+        handler = (data) => parentPort.postMessage(value + data);
+      } catch (error) { throw error; }
+      parentPort.on("message", (data) => handler(data));
+    `);
+    expect(context.__nodepodWorkerReady).toBeDefined();
+    await context.__nodepodWorkerReady;
+    runInContext('__parentPort.emit("message", "load")', context);
+    expect(sent).toEqual(["handled load"]);
+  });
+
+  it("reports an entry that fails after its top-level await", async () => {
+    const { context, sent } = runBundle('await null;\nthrow new Error("late failure");');
+    await expect(context.__nodepodWorkerReady).rejects.toThrow("late failure");
+    expect(sent).toEqual([
+      { __nodepod_worker_error__: expect.stringContaining("late failure") },
+    ]);
+  });
+
+  it("keeps an entry without a top-level await synchronous", () => {
+    const { context, sent } = runBundle(`
+      import { parentPort } from "node:worker_threads";
+      const later = async () => { await null; };
+      parentPort.postMessage("ran");
+    `);
+    expect(sent).toEqual(["ran"]);
+    expect(context.__nodepodWorkerReady).toBeUndefined();
   });
 
   it("serializes generated WASI worker async pools by default", () => {

@@ -194,6 +194,45 @@ describe("tab-realm WASI worker broker", () => {
     expect(FakeWorker.instances.every(worker => worker.terminated)).toBe(true);
   });
 
+  it("reports a worker ready only when its top-level await has settled", async () => {
+    const sources: string[] = [];
+    vi.stubGlobal("Worker", FakeWorker);
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:bootstrap");
+    const host = createBrowserHost();
+    const createWorker = host.createWorker.bind(host);
+    host.createWorker = (spec: any) => {
+      if (spec.type === "source") sources.push(spec.source);
+      return createWorker(spec);
+    };
+    setRuntimeHost(host);
+    const manager = new ProcessManager(new MemoryVolume());
+    (manager as any)._createWasiBootstrap("test");
+
+    const run = (source: string) => {
+      const self: any = { sent: [] as unknown[], postMessage(m: unknown) { this.sent.push(m); } };
+      new Function("self", sources[0])(self);
+      self.onmessage({ data: { __nodepod_wasi_init__: true, source, workerData: null } });
+      return self.sent as unknown[];
+    };
+    try {
+      expect(run("1")).toEqual([{ __nodepod_broker_ready__: true }]);
+
+      let settle!: () => void;
+      (globalThis as any).__nodepodTestPending = new Promise<void>((resolve) => { settle = resolve; });
+      const sent = run("globalThis.__nodepodWorkerReady = globalThis.__nodepodTestPending");
+      await Promise.resolve();
+      expect(sent).toEqual([]);
+      settle();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(sent).toEqual([{ __nodepod_broker_ready__: true }]);
+    } finally {
+      delete (globalThis as any).__nodepodTestPending;
+      delete (globalThis as any).__nodepodWorkerReady;
+      delete (globalThis as any).__nodepodWorkerData;
+      vi.restoreAllMocks();
+    }
+  });
+
   it("times out a worker that never completes its ready handshake", () => {
     vi.useFakeTimers();
     vi.stubGlobal("Worker", FakeWorker);
