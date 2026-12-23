@@ -338,6 +338,17 @@ describe("MemoryVolume lazy hydration", () => {
     expect(worker.readFileSync("/project/index.js", "utf8")).toBe("updated content");
   });
 
+  it("markLazyInvalidated of a new file outside lazy dirs lists it in readdir before anything reads it", () => {
+    // another process wrote a large file, which main announces without its bytes
+    const big = new Uint8Array(64 * 1024).fill(7);
+    main.writeFileSync("/project/big.bin", big);
+    worker.markLazyInvalidated("/project/big.bin");
+
+    expect(worker.readdirSync("/project")).toContain("big.bin");
+    expect(worker.statSync("/project/big.bin").size).toBe(big.byteLength);
+    expect(worker.readFileSync("/project/big.bin")).toEqual(big);
+  });
+
   it("markLazyInvalidated clears a previous negative cache entry", () => {
     expect(worker.existsSync("/project/node_modules/late-pkg")).toBe(false);
     // package appears on main afterwards
