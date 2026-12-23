@@ -2622,9 +2622,23 @@ export class MemoryVolume {
     this._lazyNegative.delete(norm);
     this._lazyInvalidated.add(norm);
     this._invalidateLazyListedChain(norm);
-    const parent = this.locate(this.parentOf(norm));
+    const parentPath = this.parentOf(norm);
+    const parent = this.locate(parentPath);
     if (parent?.kind === 'directory') {
-      parent.children?.delete(this.nameOf(norm));
+      const name = this.nameOf(norm);
+      const old = parent.children?.get(name);
+      if (old) this._releaseNodeLinks(old, norm);
+      if (this._isUnderLazy(parentPath)) {
+        // a lazy directory is listed again on its next readdir, which finds the file
+        parent.children?.delete(name);
+      } else {
+        // a directory this process holds whole is never listed again: leave a
+        // stub in its place, or readdir would leave out a file that exists
+        // (a large file written by another process) until something asked
+        // for it by path. The broadcast is only sent for file writes.
+        if (!parent.children) parent.children = new Map();
+        parent.children.set(name, { kind: 'file', lazy: true, modified: Date.now() });
+      }
     }
     if (this._handler) this._handler.invalidateStat(norm);
   }
