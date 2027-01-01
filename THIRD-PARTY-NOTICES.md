@@ -25,6 +25,9 @@ These files follow code of Node.js 22:
 | `src/helpers/deep-equal.ts` | deep equality of `assert` and `util` | `lib/internal/util/comparisons.js` |
 | `src/helpers/env-file.ts` | `util.parseEnv` | `src/node_dotenv.cc` |
 | `src/helpers/event-waiting.ts` | `events.once`, `events.on` | `lib/events.js` |
+| `src/helpers/file-arguments.ts` | the arguments of `fs` for open files | `lib/fs.js` and `lib/internal/fs/utils.js` |
+| `src/helpers/file-handle.ts` | the `FileHandle` of `fs.promises` | `lib/internal/fs/promises.js` |
+| `src/helpers/file-streams.ts` | `fs.ReadStream` and `fs.WriteStream` | `lib/internal/fs/streams.js` |
 | `src/helpers/mime-type.ts` | `util.MIMEType` and `util.MIMEParams` | `lib/internal/mime.js` |
 | `src/helpers/readline-interface.ts` | the line editor of `readline` | `lib/internal/readline/interface.js` |
 | `src/helpers/readline-keys.ts` | the keys a terminal sends | `utils.js` and `emitKeypressEvents.js` in `lib/internal/readline` |

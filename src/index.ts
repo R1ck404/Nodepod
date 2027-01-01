@@ -16,12 +16,12 @@ export type {
   FileWatchHandle,
   WatchCallback,
   WatchEventKind,
-  SystemError,
   VolumeMutation,
   VolumeNodeInfo,
   MountEntry,
   MetaChange,
 } from "./memory-volume.js";
+export type { SystemError } from "./helpers/system-error.js";
 export { ScriptEngine, executeCode } from "./script-engine.js";
 export type { ModuleRecord, EngineOptions, ResolverFn } from "./script-engine.js";
 export { spawnEngine, WorkerSandbox, IframeSandbox, spawnProcessWorkerEngine, ProcessWorkerAdapter } from "./engine-factory.js";

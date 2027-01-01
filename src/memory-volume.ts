@@ -3,7 +3,9 @@
 import type { VolumeSnapshot, VolumeEntry } from './engine-types.js';
 import { bytesToBase64, base64ToBytes } from './helpers/byte-encoding.js';
 import { MOCK_IDS, MOCK_FS } from './constants/config.js';
+import { GrowingBytes } from './helpers/growing-bytes.js';
 import { Stats } from './helpers/stats.js';
+import { makeSystemError, type SystemError } from './helpers/system-error.js';
 import type { MemoryHandler } from './memory-handler.js';
 import pako from 'pako';
 import { lastForegroundActivity } from './helpers/foreground-activity.js';
@@ -46,6 +48,17 @@ interface VolumeFileInode {
   // content kept deflated in memory (enableContentPacking); `content` is
   // undefined while this is set
   packed?: PackedRef;
+  // while the file is written piece by piece: what `content` is a part of
+  growing?: GrowingBytes;
+}
+
+// written piece by piece, and not announced yet
+interface UnsettledWrite {
+  timer: ReturnType<typeof setTimeout>;
+  // the file didn't exist before
+  created: boolean;
+  // ...and doesn't have the usual permissions
+  mode?: number;
 }
 
 /** A byte range inside a stored package pack. */
@@ -199,10 +212,29 @@ function pagedOutError(path: string): SystemError {
   return err;
 }
 
+/** A file to read and write piece by piece. It stays that file, also when it is renamed or removed. */
 export interface VolumeFileHandle {
+  /** All of its bytes, which are not to be written to. */
   read(): Uint8Array;
+  /** Replaces all of its bytes; they belong to the file from now on. */
   write(data: Uint8Array): void;
-  stat(): { size: number; mode: number; atimeMs: number; mtimeMs: number; ctimeMs: number; ino: number; nlink: number };
+  stat(): FileStat;
+  readonly length: number;
+  /** How many bytes it read into `target`. */
+  readInto(target: Uint8Array, at: number): number;
+  writeAt(data: Uint8Array, at: number): void;
+  truncate(length: number): void;
+  change(change: MetaChange): void;
+  /** Announces what was written so far: writeAt() and truncate() leave that for later. */
+  settle(): void;
+  close(): void;
+}
+
+export interface OpenHandleOptions {
+  /** The permissions of a file that doesn't exist yet: without them it has to. */
+  createMode?: number;
+  /** Empties the file. */
+  truncate?: boolean;
 }
 
 export interface BinaryVolumeEntry {
@@ -406,53 +438,20 @@ interface ActiveWatcher {
   active: boolean;
 }
 
-export interface SystemError extends Error {
-  code: string;
-  errno: number;
-  syscall: string;
-  path?: string;
-}
-
-const SYSTEM_ERRNOS: Record<string, number> = {
-  ENOENT: -2,
-  ENOTDIR: -20,
-  EISDIR: -21,
-  EEXIST: -17,
-  ENOTEMPTY: -39,
-  ELOOP: -40,
-  EACCES: -13,
-};
-
-const SYSTEM_ERROR_DESCRIPTIONS: Record<string, string> = {
-  ENOENT: 'no such file or directory',
-  ENOTDIR: 'not a directory',
-  EISDIR: 'is a directory',
-  EEXIST: 'file already exists',
-  ENOTEMPTY: 'directory not empty',
-  ELOOP: 'too many symbolic links encountered',
-  EACCES: 'permission denied',
-};
-
 // stat predicates: one shared function per answer instead of a closure per
 // stat (node.kind never changes, so the answers are fixed at stat time)
 // Device files the engine writes at /dev: stat reports them as character devices (S_IFCHR), as on Linux.
 const CHAR_DEVICES = new Set(['/dev/null', '/dev/zero', '/dev/random', '/dev/urandom', '/dev/tty']);
 
-export function makeSystemError(
-  code: 'ENOENT' | 'ENOTDIR' | 'EISDIR' | 'EEXIST' | 'ENOTEMPTY' | 'ELOOP' | 'EACCES',
-  syscall: string,
-  targetPath: string,
-  detail?: string
-): SystemError {
-  const err = new Error(
-    detail || `${code}: ${SYSTEM_ERROR_DESCRIPTIONS[code]}, ${syscall} '${targetPath}'`
-  ) as SystemError;
-  err.code = code;
-  err.errno = SYSTEM_ERRNOS[code];
-  err.syscall = syscall;
-  err.path = targetPath;
-  return err;
-}
+// A file written through a handle is announced (to watchers, other processes
+// and whoever saves the volume) when it is closed or synced, or else after a
+// while: each of them may copy all of it. The bigger the file, the longer.
+const SETTLE_AFTER_MS = 100;
+const SETTLE_BYTES_PER_MS = 20_000;
+const MODE_OF_NEW_FILES = 0o644;
+// (not those of a program, which keep it alive)
+const startTimer = globalThis.setTimeout.bind(globalThis);
+const stopTimer = globalThis.clearTimeout.bind(globalThis);
 
 export class MemoryVolume {
   private tree: VolumeNode;
@@ -492,6 +491,7 @@ export class MemoryVolume {
   private _srcResidentBytes = 0;
   private _evictionPaused = 0;
   private _hydrating = new Map<VolumeFileInode, Promise<void>>();
+  private _unsettled = new Map<VolumeFileInode, UnsettledWrite>();
   // per pack, inodes sorted by offset (for read-ahead)
   private _packIndex = new Map<number, VolumeFileInode[]>();
   private _packIndexDirty = new Set<number>();
@@ -597,8 +597,10 @@ export class MemoryVolume {
       this._unlinkInodePath(path, inode);
       inode.nlink = Math.max(0, inode.nlink - 1);
       inode.ctime = Date.now();
+      if (this._inodePaths.has(inode)) return;
       // last link gone: stop holding its paged-in bytes
-      if (inode.src && !this._inodePaths.has(inode)) this._dropSource(inode);
+      if (inode.src) this._dropSource(inode);
+      this._takeUnsettled(inode);
       return;
     }
     if (node.kind !== 'directory' || !node.children) return;
@@ -801,6 +803,7 @@ export class MemoryVolume {
     }
     const inode = this._fileInodeAt(norm, node);
     const packed = inode.packed;
+    inode.growing?.lend();
     const resident = !node.lazy && (inode.content !== undefined || !!packed);
     const info: VolumeNodeInfo = {
       kind: 'file',
@@ -947,6 +950,8 @@ export class MemoryVolume {
     this._srcResident.clear();
     this._srcResidentBytes = 0;
     this._hydrating.clear();
+    for (const { timer } of this._unsettled.values()) stopTimer(timer);
+    this._unsettled.clear();
     this._packIndex.clear();
     this._packIndexDirty.clear();
     if (this._packState?.timer) clearTimeout(this._packState.timer);
@@ -1544,6 +1549,7 @@ export class MemoryVolume {
     if (this._packState?.deflate && isInstalledPackagePath(norm)) this._notePackageWrite(bytes.byteLength);
     if (existing?.kind === 'file') {
       const inode = this._fileInodeAt(norm, existing);
+      this._settle(inode);
       if (inode.src) this._forgetSource(inode);
       inode.packed = undefined;
       inode.content = bytes;
@@ -1581,17 +1587,75 @@ export class MemoryVolume {
 
     if (this._handler) this._handler.invalidateStat(norm);
     if (this._journaling) this._journal({ op: 'write', path: norm });
+    if (notify) this._notifyWritten(norm, !existed, bytes, data);
+  }
 
-    if (notify) {
-      this.triggerWatchers(norm, existed ? 'change' : 'rename');
-      // Keep the legacy text event contract, but do not decode binary data if
-      // nobody is subscribed. The normal VFS bridge uses fs.watch instead.
-      const changeHandlers = this.subscribers.get('change');
-      if (changeHandlers && changeHandlers.size > 0) {
-        this.broadcast('change', norm, typeof data === 'string' ? data : this.decodeText(bytes));
-      }
-      if (this.subscribers.get('write')?.size) this.broadcast('write', norm, bytes);
-      this.notifyGlobalListeners(norm, existed ? 'change' : 'add');
+  private _notifyWritten(path: string, created: boolean, bytes: Uint8Array, data: unknown = bytes): void {
+    this.triggerWatchers(path, created ? 'rename' : 'change');
+    // Keep the legacy text event contract, but do not decode binary data if
+    // nobody is subscribed. The normal VFS bridge uses fs.watch instead.
+    if (this.subscribers.get('change')?.size) {
+      this.broadcast('change', path, typeof data === 'string' ? data : this.decodeText(bytes));
+    }
+    if (this.subscribers.get('write')?.size) this.broadcast('write', path, bytes);
+    this.notifyGlobalListeners(path, created ? 'add' : 'change');
+  }
+
+  // ---- Files written piece by piece ----
+
+  /** A piece of the file was written: stat() shows it at once, others hear of it a little later. */
+  private _noteWrite(inode: VolumeFileInode): UnsettledWrite | undefined {
+    inode.mtime = inode.ctime = Date.now();
+    const paths = this._pathsForInode(inode);
+    if (this._handler) for (const path of paths) this._handler.invalidateStat(path);
+    let unsettled = this._unsettled.get(inode);
+    // (nobody can see a file that was removed)
+    if (unsettled || paths.length === 0) return unsettled;
+    for (const { path, node } of this._nodesForInode(inode)) {
+      this._untrackLazyResident(path);
+      this._invalidateLazyListedFor(path);
+      node.lazy = false;
+      node.lazySize = undefined;
+    }
+    const wait = Math.max(SETTLE_AFTER_MS, inode.content!.length / SETTLE_BYTES_PER_MS);
+    unsettled = { created: false, timer: startTimer(() => this._settle(inode), wait) };
+    (unsettled.timer as unknown as { unref?: () => void }).unref?.();
+    this._unsettled.set(inode, unsettled);
+    return unsettled;
+  }
+
+  private _takeUnsettled(inode: VolumeFileInode): UnsettledWrite | undefined {
+    const unsettled = this._unsettled.get(inode);
+    if (!unsettled) return undefined;
+    stopTimer(unsettled.timer);
+    this._unsettled.delete(inode);
+    return unsettled;
+  }
+
+  /** Announces what was written to the file, if anything was. */
+  private _settle(inode: VolumeFileInode): void {
+    const unsettled = this._takeUnsettled(inode);
+    if (!unsettled) return;
+    const { created, mode } = unsettled;
+    const bytes = inode.content!;
+    inode.growing?.lend();
+    this._notePackActivity();
+    for (const { path } of this._nodesForInode(inode)) {
+      if (this._packState?.deflate && isInstalledPackagePath(path)) this._notePackageWrite(bytes.length);
+      if (this._journaling) this._journal({ op: 'write', path });
+      this._notifyWritten(path, created, bytes);
+      if (mode !== undefined) this._reportMeta(path, { mode });
+    }
+  }
+
+  /** Announces what was written through open handles, to files at or under `path`. */
+  settleWrites(path = '/'): void {
+    if (this._unsettled.size === 0) return;
+    const norm = this.normalize(path);
+    const prefix = norm === '/' ? norm : norm + '/';
+    for (const inode of Array.from(this._unsettled.keys())) {
+      const paths = this._pathsForInode(inode);
+      if (paths.some((p) => p === norm || p.startsWith(prefix))) this._settle(inode);
     }
   }
 
@@ -1677,6 +1741,7 @@ export class MemoryVolume {
       const inode = node.inode;
       if (inode?.packed && inode.content === undefined) return this._peekPacked(inode.packed);
       const bytes = inode ? inode.content : node.content;
+      inode?.growing?.lend();
       if (bytes && !inode?.src) return bytes;
     }
     this._peeking = true;
@@ -2907,35 +2972,54 @@ export class MemoryVolume {
     if (!node) throw makeSystemError('ENOENT', 'stat', p);
     if (node.lazy) this._hydrateStubStat(norm, node);
 
-    const inode = node.kind === 'file' ? this._fileInodeAt(norm, node) : null;
-    const fileSize = node.kind === 'file'
-      ? (inode?.content?.length ?? inode?.packed?.length ?? node.lazySize ?? inode?.src?.length ?? 0)
-      : 0;
-    const ts = inode?.mtime ?? node.modified;
-    const result = new Stats(
-      0,
-      // File-type bits as in Node (S_IFDIR / S_IFREG): isFile() and the like
-      // go by them, and so does code that reads `mode` (tar, Emscripten's
-      // NODEFS); lstat's symlinks carry S_IFLNK the same way.
-      node.kind === 'directory'
-        ? 0o040000 | ((node.mode ?? 0o755) & 0o7777)
-        : node.kind === 'file' && CHAR_DEVICES.has(norm) ? 0o020666 : 0o100000 | ((inode?.mode ?? 0o644) & 0o7777),
-      inode?.nlink ?? 1,
-      inode?.uid ?? node.uid ?? MOCK_IDS.UID,
-      inode?.gid ?? node.gid ?? MOCK_IDS.GID,
-      0,
-      MOCK_FS.BLOCK_SIZE,
-      inode?.ino ?? this._inoFor(norm),
-      fileSize,
-      Math.ceil(fileSize / MOCK_FS.BLOCK_CALC_SIZE),
-      inode?.atime ?? node.atime ?? ts,
-      ts,
-      inode?.ctime ?? ts,
-      ts,
-    );
-
+    const result = node.kind === 'file'
+      ? this._statFile(this._fileInodeAt(norm, node), norm, node.lazySize)
+      : this._statDirectory(node, norm);
     if (this._handler) this._handler.statCache.set(norm, result);
     return result;
+  }
+
+  // File-type bits as in Node (S_IFDIR / S_IFREG): isFile() and the like go by
+  // them, and so does code that reads `mode` (tar, Emscripten's NODEFS);
+  // lstat's symlinks carry S_IFLNK the same way.
+
+  private _statFile(inode: VolumeFileInode, path: string, lazySize?: number): FileStat {
+    const size = inode.content?.length ?? inode.packed?.length ?? lazySize ?? inode.src?.length ?? 0;
+    return new Stats(
+      0,
+      CHAR_DEVICES.has(path) ? 0o020666 : 0o100000 | (inode.mode & 0o7777),
+      inode.nlink,
+      inode.uid ?? MOCK_IDS.UID,
+      inode.gid ?? MOCK_IDS.GID,
+      0,
+      MOCK_FS.BLOCK_SIZE,
+      inode.ino,
+      size,
+      Math.ceil(size / MOCK_FS.BLOCK_CALC_SIZE),
+      inode.atime,
+      inode.mtime,
+      inode.ctime,
+      inode.mtime,
+    );
+  }
+
+  private _statDirectory(node: VolumeNode, path: string): FileStat {
+    return new Stats(
+      0,
+      0o040000 | ((node.mode ?? 0o755) & 0o7777),
+      1,
+      node.uid ?? MOCK_IDS.UID,
+      node.gid ?? MOCK_IDS.GID,
+      0,
+      MOCK_FS.BLOCK_SIZE,
+      this._inoFor(path),
+      0,
+      0,
+      node.atime ?? node.modified,
+      node.modified,
+      node.modified,
+      node.modified,
+    );
   }
 
   lstatSync(p: string): FileStat {
@@ -2995,32 +3079,79 @@ export class MemoryVolume {
     if (encoding === 'utf8' || encoding === 'utf-8') {
       return this.decodeText(bytes);
     }
+    inode.growing?.lend();
     return bytes;
   }
 
-  openFileHandleSync(p: string): VolumeFileHandle {
+  openFileHandleSync(p: string, { createMode, truncate }: OpenHandleOptions = {}): VolumeFileHandle {
     const norm = this.normalize(p);
-    const node = this.locate(norm);
-    if (!node) throw makeSystemError('ENOENT', 'open', p);
+    let node = this.locate(norm);
+    if (!node && this._missHandler && this._hydrateMiss(norm)) {
+      node = this.locate(norm);
+    }
+    const created = !node;
+    if (!node) {
+      if (createMode === undefined) throw makeSystemError('ENOENT', 'open', p);
+      // announced like the rest of what is going to be written
+      this._journalMute++;
+      try {
+        this.writeInternal(norm, new Uint8Array(0), false);
+      } finally {
+        this._journalMute--;
+      }
+      node = this.locate(norm)!;
+    }
     if (node.kind !== 'file') throw makeSystemError('EISDIR', 'open', p);
     const inode = this._fileInodeAt(norm, node);
-    if (this._packState) this._noteRead(inode);
-    if (node.lazy || (inode.content == null && (this._missHandler || inode.src))) {
-      this._hydrateStub(norm, node);
+
+    // the bytes it had last: a file in use can't be paged out
+    let bytes: Uint8Array;
+    const read = (): Uint8Array => {
+      // packed again by a round while the handle stayed open
+      if (inode.packed) this._unpack(inode);
+      return (bytes = inode.content ?? bytes);
+    };
+    const change = (apply: (growing: GrowingBytes) => void): UnsettledWrite | undefined => {
+      const content = read();
+      if (inode.src) this._forgetSource(inode);
+      if (inode.growing?.bytes !== content) inode.growing = new GrowingBytes(content);
+      apply(inode.growing);
+      inode.content = bytes = inode.growing.bytes;
+      return this._noteWrite(inode);
+    };
+
+    if (created) {
+      bytes = inode.content!;
+      const unsettled = this._noteWrite(inode)!;
+      unsettled.created = true;
+      const mode = createMode! & 0o7777;
+      if (mode !== MODE_OF_NEW_FILES) inode.mode = unsettled.mode = mode;
+    } else if (truncate) {
+      inode.packed = undefined;
+      inode.content = bytes = new Uint8Array(0);
+      if (inode.src) this._forgetSource(inode);
+      this._noteWrite(inode);
+    } else {
+      if (this._packState) this._noteRead(inode);
+      if (node.lazy || (inode.content == null && (this._missHandler || inode.src))) {
+        this._hydrateStub(norm, node);
+      }
+      if (inode.content == null && node.lazy) {
+        throw makeSystemError('ENOENT', 'open', p);
+      }
+      bytes = inode.content ?? new Uint8Array(0);
     }
-    if (inode.content == null && node.lazy) {
-      throw makeSystemError('ENOENT', 'open', p);
-    }
+
     return {
       read: () => {
-        // packed again by a round while the handle stayed open
-        if (inode.packed) this._unpack(inode);
-        return inode.content ?? new Uint8Array(0);
+        const content = read();
+        inode.growing?.lend();
+        return content;
       },
-      write: (data: Uint8Array) => {
+      write: (data) => {
         if (inode.src) this._forgetSource(inode);
         inode.packed = undefined;
-        inode.content = data;
+        inode.content = bytes = data;
         inode.mtime = Date.now();
         inode.ctime = inode.mtime;
         for (const path of this._pathsForInode(inode)) {
@@ -3032,15 +3163,37 @@ export class MemoryVolume {
           for (const { path } of this._nodesForInode(inode)) this._journal({ op: 'write', path });
         }
       },
-      stat: () => ({
-        size: inode.content?.length ?? inode.packed?.length ?? 0,
-        mode: inode.mode,
-        atimeMs: inode.atime,
-        mtimeMs: inode.mtime,
-        ctimeMs: inode.ctime,
-        ino: inode.ino,
-        nlink: inode.nlink,
-      }),
+      stat: () => this._statFile(inode, norm, bytes.length),
+      get length() {
+        return inode.content?.length ?? inode.packed?.length ?? bytes.length;
+      },
+      readInto: (target, at) => {
+        const content = read();
+        const piece = content.subarray(at, at + target.length);
+        target.set(piece);
+        return piece.length;
+      },
+      writeAt: (data, at) => void change((growing) => growing.write(data, at)),
+      truncate: (length) => void change((growing) => growing.resize(length)),
+      change: (meta) => {
+        this._settle(inode);
+        const { mode = inode.mode, uid = inode.uid, gid = inode.gid, atimeMs = inode.atime, mtimeMs = inode.mtime } = meta;
+        Object.assign(inode, { mode, uid, gid, atime: atimeMs, mtime: mtimeMs, ctime: Date.now() });
+        for (const { path } of this._nodesForInode(inode)) {
+          if (this._handler) this._handler.invalidateStat(path);
+          this._reportMeta(path, meta);
+        }
+      },
+      settle: () => this._settle(inode),
+      close: () => {
+        const { growing } = inode;
+        inode.growing = undefined;
+        if (growing && growing.bytes === inode.content) {
+          growing.trim();
+          inode.content = growing.bytes;
+        }
+        this._settle(inode);
+      },
     };
   }
 
@@ -3222,13 +3375,10 @@ export class MemoryVolume {
     if (!node) throw makeSystemError('ENOENT', 'rename', from);
     if (node.kind === 'directory' && normTo.startsWith(normFrom === '/' ? '/' : normFrom + '/')) {
       // moving a directory into itself would make the tree a cycle
-      const err = new Error(`EINVAL: invalid argument, rename '${from}' -> '${to}'`) as SystemError;
-      err.code = 'EINVAL';
-      err.errno = -22;
-      err.syscall = 'rename';
-      err.path = from;
-      throw err;
+      throw makeSystemError('EINVAL', 'rename', from, to);
     }
+
+    this.settleWrites(normFrom);
 
     // a moved lazy subtree would hydrate under the wrong (new) path — pull
     // everything local before the move
@@ -3433,14 +3583,7 @@ export class MemoryVolume {
     const norm = this.normalize(p);
     const node = this.locateRaw(norm);
     if (!node) throw makeSystemError('ENOENT', 'readlink', p);
-    if (node.kind !== 'symlink') {
-      const err = new Error(`EINVAL: invalid argument, readlink '${p}'`) as SystemError;
-      err.code = 'EINVAL';
-      err.errno = -22;
-      err.syscall = 'readlink';
-      err.path = p;
-      throw err;
-    }
+    if (node.kind !== 'symlink') throw makeSystemError('EINVAL', 'readlink', p);
     return node.target!;
   }
 
@@ -3461,6 +3604,7 @@ export class MemoryVolume {
 
     if (parent.children!.has(name)) throw makeSystemError('EEXIST', 'link', newPath);
     const inode = this._fileInodeAt(normExisting, existing);
+    this._settle(inode);
     inode.nlink++;
     inode.ctime = Date.now();
     parent.children!.set(
@@ -3523,6 +3667,7 @@ export class MemoryVolume {
     const mode = _mode & 0o7777;
     if (node.kind === 'file') {
       const inode = this._fileInodeAt(norm, node);
+      this._settle(inode);
       inode.mode = mode;
       inode.ctime = Date.now();
     } else if (node.kind === 'directory') {
@@ -3540,6 +3685,7 @@ export class MemoryVolume {
     const bits = mode & 0o7777;
     if (node.kind === 'file') {
       const inode = this._fileInodeAt(norm, node);
+      this._settle(inode);
       inode.mode = bits;
       inode.ctime = Date.now();
     } else {
@@ -3556,6 +3702,7 @@ export class MemoryVolume {
     if (!node) throw makeSystemError('ENOENT', 'chown', p);
     if (node.kind === 'file') {
       const inode = this._fileInodeAt(norm, node);
+      this._settle(inode);
       inode.uid = uid;
       inode.gid = gid;
       inode.ctime = Date.now();
@@ -3574,6 +3721,7 @@ export class MemoryVolume {
     if (!node) throw makeSystemError('ENOENT', 'lchown', p);
     if (node.kind === 'file') {
       const inode = this._fileInodeAt(norm, node);
+      this._settle(inode);
       inode.uid = uid;
       inode.gid = gid;
       inode.ctime = Date.now();
@@ -3612,6 +3760,7 @@ export class MemoryVolume {
     const { atimeMs, mtimeMs } = this._parseTimes(p, 'utimes', atime, mtime);
     if (node.kind === 'file') {
       const inode = this._fileInodeAt(norm, node);
+      this._settle(inode);
       inode.atime = atimeMs;
       inode.mtime = mtimeMs;
       inode.ctime = Date.now();
@@ -3630,6 +3779,7 @@ export class MemoryVolume {
     const { atimeMs, mtimeMs } = this._parseTimes(p, 'lutimes', atime, mtime);
     if (node.kind === 'file') {
       const inode = this._fileInodeAt(norm, node);
+      this._settle(inode);
       inode.atime = atimeMs;
       inode.mtime = mtimeMs;
       inode.ctime = Date.now();
@@ -3665,6 +3815,7 @@ export class MemoryVolume {
     if (node.kind !== 'file') throw makeSystemError('EISDIR', 'truncate', p);
     if (node.lazy) this._hydrateStub(norm, node);
     const inode = this._fileInodeAt(norm, node);
+    this._settle(inode);
     if (inode.src) this._forgetSource(inode);
     if (inode.packed) this._unpack(inode);
     const content = inode.content || new Uint8Array(0);

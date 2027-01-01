@@ -187,6 +187,10 @@ export interface ReadStream extends TcpSocket {
   isRaw: boolean;
   fd?: number;
   setRawMode(flag: boolean): this;
+  /** Input for a program that doesn't wait: undefined at the end, null when there is nothing yet. */
+  _take?(size: number): Uint8Array | null | undefined;
+  /** Calls back once, when there is more input or when it has ended. */
+  _whenMore?(callback: () => void): void;
 }
 
 export interface ReadStreamConstructor {
@@ -235,12 +239,19 @@ function startInput(stream: any, options: object | undefined, input: Input): voi
   stream.isRaw = false;
   let reading = false;
   let ended = false;
+  let taking = false;
+  let waiting: Array<() => void> = [];
+  const wake = () => {
+    const callbacks = waiting;
+    waiting = [];
+    for (const callback of callbacks) callback();
+  };
   const stop = () => {
     if (reading) input.stop();
     reading = false;
   };
   stream._read = () => {
-    if (reading || ended) return;
+    if (reading || ended || taking) return;
     reading = true;
     input.start();
   };
@@ -249,10 +260,32 @@ function startInput(stream: any, options: object | undefined, input: Input): voi
     stop();
     callback(error);
   };
+  stream._feedData = (chunk: Uint8Array | string) => {
+    TcpSocket.prototype._feedData.call(stream, chunk);
+    wake();
+  };
   stream._feedEnd = () => {
     ended = true;
     stop();
     stream.push(null);
+    wake();
+  };
+  stream._whenMore = (callback: () => void) => {
+    // (the process doesn't exit while it waits)
+    const handle = getRegistry().register("FSReqCallback");
+    waiting.push(() => {
+      handle.close();
+      callback();
+    });
+  };
+  stream._take = (size: number) => {
+    const available = Math.min(size, stream.readableLength);
+    if (available === 0) return ended ? undefined : null;
+    taking = true;
+    const chunk = stream.read(available);
+    taking = false;
+    if (!reading) stream._readableState.reading = false;
+    return typeof chunk === "string" ? Buffer.from(chunk, stream.readableEncoding) : chunk;
   };
   // as in Node: it stops a little later, unless someone wants to go on by then
   stream.on("pause", () =>
