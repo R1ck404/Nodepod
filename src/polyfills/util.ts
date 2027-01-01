@@ -2,9 +2,16 @@
 
 import { Buffer } from "./buffer.js";
 import { format, formatWithOptions, inspect, stripVTControlCharacters } from "./inspect.js";
-import { isModuleNamespace } from "../helpers/module-namespace.js";
+import { invalidArgType, nodeError, requireString } from "../helpers/argument-errors.js";
+import { callSitesAbove, type CallSite } from "../helpers/call-sites.js";
+import { diff } from "../helpers/array-diff.js";
+import { isDeepStrictEqual } from "../helpers/deep-equal.js";
+import { parseEnvFile } from "../helpers/env-file.js";
+import { MIMEParams, MIMEType } from "../helpers/mime-type.js";
+import { SYSTEM_ERRORS } from "../constants/errno.js";
+import { types } from "./util-types.js";
 
-export { format, formatWithOptions, inspect, stripVTControlCharacters };
+export { diff, format, formatWithOptions, inspect, isDeepStrictEqual, MIMEParams, MIMEType, stripVTControlCharacters, types };
 
 export function inherits(child: Function, parent: Function): void {
   if (child === undefined || child === null) {
@@ -99,122 +106,6 @@ export function callbackify<T>(
   };
 }
 
-export function isDeepStrictEqual(a: unknown, b: unknown): boolean {
-  return deepStrictEqualInner(a, b, new WeakMap());
-}
-
-function deepStrictEqualInner(
-  a: unknown,
-  b: unknown,
-  seen: WeakMap<object, WeakSet<object>>,
-): boolean {
-  if (Object.is(a, b)) return true;
-  if (a === null || b === null) return false;
-  if (typeof a !== typeof b) return false;
-
-  if (typeof a !== "object" || typeof b !== "object") {
-    return false;
-  }
-
-  const objA = a as object;
-  const objB = b as object;
-
-  const seenB = seen.get(objA);
-  if (seenB?.has(objB)) return true;
-  if (!seenB) seen.set(objA, new WeakSet([objB]));
-  else seenB.add(objB);
-
-  if (a instanceof Date && b instanceof Date) {
-    return a.getTime() === b.getTime();
-  }
-  if (a instanceof RegExp && b instanceof RegExp) {
-    return a.source === b.source && a.flags === b.flags;
-  }
-  if (a instanceof Error && b instanceof Error) {
-    return (
-      a.name === b.name &&
-      a.message === b.message &&
-      deepStrictEqualInner(a.cause, b.cause, seen)
-    );
-  }
-
-  if (ArrayBuffer.isView(a) && ArrayBuffer.isView(b)) {
-    if (a.constructor !== b.constructor) return false;
-    const bytesA = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
-    const bytesB = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
-    if (bytesA.length !== bytesB.length) return false;
-    for (let i = 0; i < bytesA.length; i++) {
-      if (bytesA[i] !== bytesB[i]) return false;
-    }
-    return true;
-  }
-
-  if (a instanceof ArrayBuffer && b instanceof ArrayBuffer) {
-    if (a.byteLength !== b.byteLength) return false;
-    const bytesA = new Uint8Array(a);
-    const bytesB = new Uint8Array(b);
-    for (let i = 0; i < bytesA.length; i++) {
-      if (bytesA[i] !== bytesB[i]) return false;
-    }
-    return true;
-  }
-
-  if (a instanceof Map && b instanceof Map) {
-    if (a.size !== b.size) return false;
-    for (const [key, val] of a) {
-      if (!b.has(key)) return false;
-      if (!deepStrictEqualInner(val, b.get(key), seen)) return false;
-    }
-    return true;
-  }
-
-  if (a instanceof Set && b instanceof Set) {
-    if (a.size !== b.size) return false;
-    for (const item of a) {
-      let found = false;
-      for (const other of b) {
-        if (deepStrictEqualInner(item, other, seen)) {
-          found = true;
-          break;
-        }
-      }
-      if (!found) return false;
-    }
-    return true;
-  }
-
-  if (Array.isArray(a) && Array.isArray(b)) {
-    if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) {
-      if (!deepStrictEqualInner(a[i], b[i], seen)) return false;
-    }
-    return true;
-  }
-  if (Array.isArray(a) !== Array.isArray(b)) return false;
-
-  const protoA = Object.getPrototypeOf(a);
-  const protoB = Object.getPrototypeOf(b);
-  if (protoA !== protoB) return false;
-
-  const keysA = Reflect.ownKeys(objA);
-  const keysB = Reflect.ownKeys(objB);
-  if (keysA.length !== keysB.length) return false;
-
-  for (const key of keysA) {
-    if (!Object.prototype.hasOwnProperty.call(objB, key)) return false;
-    if (
-      !deepStrictEqualInner(
-        (objA as Record<PropertyKey, unknown>)[key],
-        (objB as Record<PropertyKey, unknown>)[key],
-        seen,
-      )
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
 export function isArray(val: unknown): val is unknown[] {
   return Array.isArray(val);
 }
@@ -232,6 +123,9 @@ export function isNumber(val: unknown): val is number {
 }
 export function isString(val: unknown): val is string {
   return typeof val === "string";
+}
+export function isSymbol(val: unknown): val is symbol {
+  return typeof val === "symbol";
 }
 export function isUndefined(val: unknown): val is undefined {
   return val === undefined;
@@ -281,142 +175,102 @@ export function debuglog(section: string): (...args: unknown[]) => void {
 
 export const debug = debuglog;
 
-function isTypedArray(val: unknown): val is ArrayBufferView {
-  return ArrayBuffer.isView(val) && !(val instanceof DataView);
+// system errors: -2 is ENOENT, "no such file or directory"
+
+const systemErrors = new Map<number, readonly [name: string, text: string]>(SYSTEM_ERRORS);
+
+export function getSystemErrorMap(): Map<number, [string, string]> {
+  return new Map(SYSTEM_ERRORS.map(([number, [name, text]]) => [number, [name, text]]));
 }
 
-function isUint8Array(val: unknown): val is Uint8Array {
-  return val instanceof Uint8Array;
-}
-
-function isArrayBuffer(val: unknown): val is ArrayBuffer {
-  return val instanceof ArrayBuffer;
-}
-
-function isDataView(val: unknown): val is DataView {
-  return val instanceof DataView;
-}
-
-function isAnyArrayBuffer(val: unknown): boolean {
-  return (
-    val instanceof ArrayBuffer ||
-    (typeof SharedArrayBuffer !== "undefined" && val instanceof SharedArrayBuffer)
-  );
-}
-
-function isMap(val: unknown): val is Map<unknown, unknown> {
-  return val instanceof Map;
-}
-
-function isSet(val: unknown): val is Set<unknown> {
-  return val instanceof Set;
-}
-
-function isBooleanObject(val: unknown): boolean {
-  return (
-    typeof val === "object" &&
-    val !== null &&
-    Object.prototype.toString.call(val) === "[object Boolean]"
-  );
-}
-
-function isNumberObject(val: unknown): boolean {
-  return (
-    typeof val === "object" &&
-    val !== null &&
-    Object.prototype.toString.call(val) === "[object Number]"
-  );
-}
-
-function isStringObject(val: unknown): boolean {
-  return (
-    typeof val === "object" &&
-    val !== null &&
-    Object.prototype.toString.call(val) === "[object String]"
-  );
-}
-
-function isSymbolObject(val: unknown): boolean {
-  return (
-    typeof val === "object" &&
-    val !== null &&
-    Object.prototype.toString.call(val) === "[object Symbol]"
-  );
-}
-
-function isBoxedPrimitive(val: unknown): boolean {
-  return (
-    isBooleanObject(val) ||
-    isNumberObject(val) ||
-    isStringObject(val) ||
-    isSymbolObject(val) ||
-    (typeof val === "object" &&
-      val !== null &&
-      Object.prototype.toString.call(val) === "[object BigInt]")
-  );
-}
-
-function isAsyncFunction(val: unknown): boolean {
-  return Object.prototype.toString.call(val) === "[object AsyncFunction]";
-}
-
-function isGeneratorFunction(val: unknown): boolean {
-  return Object.prototype.toString.call(val) === "[object GeneratorFunction]";
-}
-
-function isGeneratorObject(val: unknown): boolean {
-  return Object.prototype.toString.call(val) === "[object Generator]";
-}
-
-function isNativeError(val: unknown): val is Error {
-  return (
-    val instanceof Error ||
-    (typeof val === "object" &&
-      val !== null &&
-      Object.prototype.toString.call(val).endsWith("Error]"))
-  );
-}
-
-function isProxy(val: unknown): boolean {
-  try {
-    // Best-effort: only detectable via Proxy revocable / no reliable runtime check.
-    // Match Node's util.types.isProxy when unavailable by returning false.
-    void val;
-    return false;
-  } catch {
-    return false;
+function requireErrorNumber(value: unknown): asserts value is number {
+  if (typeof value !== "number") throw invalidArgType("err", "of type number", value);
+  if (value >= 0 || !Number.isSafeInteger(value)) {
+    throw nodeError(
+      RangeError,
+      "ERR_OUT_OF_RANGE",
+      `The value of "err" is out of range. It must be a negative integer. Received ${inspect(value)}`,
+    );
   }
 }
 
-function isModuleNamespaceObject(val: unknown): boolean {
-  return isModuleNamespace(val) || Object.prototype.toString.call(val) === "[object Module]";
+export function getSystemErrorName(err: number): string {
+  requireErrorNumber(err);
+  return systemErrors.get(err)?.[0] ?? `Unknown system error ${err}`;
 }
 
-export const types = {
-  isDate,
-  isRegExp,
-  isNativeError,
-  isError: isNativeError,
-  isMap,
-  isSet,
-  isPromise,
-  isTypedArray,
-  isUint8Array,
-  isArrayBuffer,
-  isDataView,
-  isAnyArrayBuffer,
-  isBoxedPrimitive,
-  isBooleanObject,
-  isNumberObject,
-  isStringObject,
-  isSymbolObject,
-  isAsyncFunction,
-  isGeneratorFunction,
-  isGeneratorObject,
-  isProxy,
-  isBuffer,
-  isModuleNamespaceObject,
-};
+export function getSystemErrorMessage(err: number): string {
+  requireErrorNumber(err);
+  return systemErrors.get(err)?.[1] ?? `Unknown system error ${err}`;
+}
+
+export function getCallSites(frameCount: number | { sourceMap?: boolean } = 10, options?: { sourceMap?: boolean }): CallSite[] {
+  if (options === undefined && typeof frameCount === "object") {
+    options = frameCount;
+    frameCount = 10;
+  }
+  if (options !== undefined && (options === null || typeof options !== "object" || Array.isArray(options))) {
+    throw invalidArgType("options", "of type object", options);
+  }
+  if (options?.sourceMap !== undefined && typeof options.sourceMap !== "boolean") {
+    throw invalidArgType("options.sourceMap", "of type boolean", options.sourceMap);
+  }
+  if (typeof frameCount !== "number") throw invalidArgType("frameCount", "of type number", frameCount);
+  if (!(frameCount >= 1 && frameCount <= 200)) {
+    throw nodeError(
+      RangeError,
+      "ERR_OUT_OF_RANGE",
+      `The value of "frameCount" is out of range. It must be >= 1 && <= 200. Received ${inspect(frameCount)}`,
+    );
+  }
+  return callSitesAbove(getCallSites, Math.floor(frameCount));
+}
+
+export const getCallSite = deprecate(
+  getCallSites,
+  "The `util.getCallSite` API has been renamed to `util.getCallSites()`.",
+  "ExperimentalWarning",
+);
+
+export function parseEnv(content: string): Record<string, string> {
+  requireString(content, "content");
+  return parseEnvFile(content);
+}
+
+export function toUSVString(input: unknown): string {
+  const text = `${input as string}` as string & { toWellFormed?(): string };
+  // a surrogate without its other half
+  return (
+    text.toWellFormed?.() ??
+    text.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDFFF]/g, (found) => (found.length === 2 ? found : "\uFFFD"))
+  );
+}
+
+/** Resolves when `signal` is aborted. */
+export async function aborted(signal: AbortSignal, resource: object): Promise<Event | undefined> {
+  if (signal === null || typeof signal !== "object" || !("aborted" in signal)) {
+    throw invalidArgType("signal", "an instance of AbortSignal", signal);
+  }
+  if (resource === null || (typeof resource !== "object" && typeof resource !== "function")) {
+    throw invalidArgType("resource", "of type object", resource);
+  }
+  if (signal.aborted) return undefined;
+  return new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+function logWithTime(...args: unknown[]): void {
+  const now = new Date();
+  const time = [now.getHours(), now.getMinutes(), now.getSeconds()].map((part) => String(part).padStart(2, "0"));
+  console.log("%s - %s", `${now.getDate()} ${MONTHS[now.getMonth()]} ${time.join(":")}`, format(...args));
+}
+
+export const log = deprecate(
+  logWithTime,
+  "The `util.log API is deprecated. Please use console.log() with a custom formatter or a third-party logger instead.",
+  "DEP0059",
+);
 
 // styleText (Node.js 21.7+)
 
@@ -632,6 +486,7 @@ export default {
   isNullOrUndefined,
   isNumber,
   isString,
+  isSymbol,
   isUndefined,
   isRegExp,
   isObject,
@@ -646,4 +501,16 @@ export default {
   types,
   TextEncoder,
   TextDecoder,
+  getSystemErrorMap,
+  getSystemErrorName,
+  getSystemErrorMessage,
+  getCallSites,
+  getCallSite,
+  parseEnv,
+  toUSVString,
+  aborted,
+  log,
+  diff,
+  MIMEType,
+  MIMEParams,
 };
