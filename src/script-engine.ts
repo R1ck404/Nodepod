@@ -3216,14 +3216,20 @@ function buildResolver(
         // Try resolving any of the WASM alternatives (already installed)
         for (const alt of wasmAlts) {
           resolveCache.delete(`${baseDir}|${alt}|${preferEsm ? "import" : "require"}`);
+          let altExports: unknown;
           try {
             const altResolved = resolveId(alt, baseDir, preferEsm);
-            const altRec = loadModule(altResolved, resolver._ownerRecord);
-            return altRec.exports;
+            altExports = loadModule(altResolved, resolver._ownerRecord).exports;
           } catch (altErr: any) {
             if (altErr instanceof AsyncModuleInitializationRequired) throw altErr;
             // not installed yet
+            continue;
           }
+          // A napi-rs binding that names its target (`__napiBindingTarget`, as newer napi-rs loaders do) comes with a
+          // loader that falls back to it by itself, and that loader refuses a WASI binding in place of the native one
+          // ("`__napiBindingTarget` is reserved..."). As in Node, the native package stays missing for it.
+          if (altExports && Object.prototype.hasOwnProperty.call(altExports, "__napiBindingTarget")) break;
+          return altExports;
         }
       }
       throw resolveErr;
