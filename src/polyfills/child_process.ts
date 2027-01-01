@@ -1746,7 +1746,7 @@ export async function executeNodeBinary(
   try {
     const tlaPromise = sandbox.runFileTLA(
       resolved,
-      isEvalScriptPath(resolved) ? { resolveDir: ctx.cwd } : undefined,
+      isEvalScriptPath(resolved) ? { resolveDir: ctx.cwd, sourceName: "[eval]" } : undefined,
     );
     tlaPromise
       .catch((e) => {
