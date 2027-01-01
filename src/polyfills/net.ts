@@ -66,13 +66,13 @@ export interface TcpSocketConstructor {
   prototype: any;
 }
 
-export const TcpSocket = function TcpSocket(this: any, _cfg?: SocketConfig) {
-  if (!this) return;
-  Duplex.call(this);
+export const TcpSocket = function TcpSocket(this: any, cfg?: SocketConfig) {
+  if (!(this instanceof (TcpSocket as any))) return new (TcpSocket as any)(cfg);
+  // (it emits 'close' itself, with whether an error was the reason)
+  Duplex.call(this, { allowHalfOpen: !!cfg?.allowHalfOpen, emitClose: false });
 
   this._isConnecting = false;
   this._isConnected = false;
-  this._isDestroyed = false;
   this._peerAddr = "";
   this._peerPort = 0;
   this._selfAddr = "127.0.0.1";
@@ -85,7 +85,6 @@ export const TcpSocket = function TcpSocket(this: any, _cfg?: SocketConfig) {
   this.remoteFamily = undefined;
   this.connecting = false;
   this.pending = false;
-  this.destroyed = false;
   this.encrypted = false;
   this.readyState = "closed";
   this.bytesRead = 0;
@@ -145,10 +144,6 @@ TcpSocket.prototype.address = function address(): NetAddress | null {
   return { address: this._selfAddr, family: "IPv4", port: this._selfPort };
 };
 
-TcpSocket.prototype.setEncoding = function setEncoding(_enc: BufferEncoding): any {
-  return this;
-};
-
 TcpSocket.prototype.setTimeout = function setTimeout(ms: number, handler?: () => void): any {
   if (handler) this.once("timeout", handler);
   return this;
@@ -172,18 +167,13 @@ TcpSocket.prototype.unref = function unref(): any {
   return this;
 };
 
-TcpSocket.prototype.destroy = function destroy(err?: Error): any {
-  if (this._isDestroyed) return this;
-  this._isDestroyed = true;
+TcpSocket.prototype._destroy = function _destroy(err: Error | null, callback: (err: Error | null) => void): void {
   this._isConnected = false;
-  this.destroyed = true;
   this.readyState = "closed";
   (this._elHandle as Handle | null)?.close();
   this._elHandle = null;
-  if (err) this.emit("error", err);
-  const self = this;
-  queueMicrotask(() => self.emit("close", !!err));
-  return this;
+  queueMicrotask(() => this.emit("close", !!err));
+  callback(err);
 };
 
 TcpSocket.prototype._feedData = function _feedData(chunk: Buffer | string): void {
@@ -219,7 +209,7 @@ export const TcpServer = function TcpServer(
   cfgOrHandler?: ServerConfig | ((sock: TcpSocket) => void),
   handler?: (sock: TcpSocket) => void,
 ) {
-  if (!this) return;
+  if (!(this instanceof (TcpServer as any))) return new (TcpServer as any)(cfgOrHandler, handler);
   EventEmitter.call(this);
 
   this._bound = false;

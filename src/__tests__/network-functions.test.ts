@@ -182,3 +182,8 @@ describe("the other functions of tls", () => {
     expect([tls.CLIENT_RENEG_LIMIT, tls.CLIENT_RENEG_WINDOW]).toEqual([3, 600]);
   });
 });
+
+it("makes servers, sockets and agents without `new` too", () => {
+  const made = [http.Server(), http.Agent(), net.Server(), net.Socket()] as unknown as object[];
+  expect(made.map((object) => object.constructor)).toEqual([http.Server, http.Agent, net.Server, net.Socket]);
+});

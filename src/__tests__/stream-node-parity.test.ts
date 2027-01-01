@@ -20,9 +20,9 @@ describe("Node stream consumption parity", () => {
         }
         stream.end((error?: Error | null) => events.push("end:" + (error?.message ?? "ok")));
         stream.destroy(fault);
-        if (name === "Nodepod") expect((stream as any)._transformWrites).toEqual([]);
         complete(null, "a");
         await new Promise<void>(resolve => setTimeout(resolve, 0));
+        expect((stream as any)._writableState.getBuffer()).toEqual([]);
         expect(stream.writableLength).toBe(0);
         expect(events[0]).toBe("a:ok");
         expect(events).toHaveLength(4);

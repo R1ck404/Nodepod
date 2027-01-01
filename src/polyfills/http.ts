@@ -354,6 +354,7 @@ ServerResponse.prototype.end = function end(
   queueMicrotask(() => {
     self.emit("finish");
     if (cb) cb();
+    queueMicrotask(() => self.destroy());
   });
   return this;
 };
@@ -445,7 +446,7 @@ export const Server = function Server(
   optsOrHandler?: Record<string, unknown> | HttpHandler,
   handler?: HttpHandler,
 ) {
-  if (!this) return;
+  if (!(this instanceof (Server as any))) return new (Server as any)(optsOrHandler, handler);
   EventEmitter.call(this);
 
   if (typeof optsOrHandler === "function") {
@@ -613,11 +614,6 @@ Server.prototype.dispatchUpgrade = function dispatchUpgrade(
   hdrs: Record<string, string>,
 ): { req: IncomingMessage; socket: TcpSocket } {
   const socket = new TcpSocket();
-  (socket as any).cork = () => {};
-  (socket as any).uncork = () => {};
-  (socket as any)._readableState = { endEmitted: false };
-  (socket as any)._writableState = { finished: false, errorEmitted: false };
-
   const req = new IncomingMessage(socket);
   req.method = "GET";
   req.url = target;
@@ -1193,11 +1189,6 @@ ClientRequest.prototype._bridgeWebSocket = function _bridgeWebSocket(url: string
   }
 
   const pipe = new TcpSocket();
-  (pipe as any).cork = () => {};
-  (pipe as any).uncork = () => {};
-  (pipe as any)._readableState = { endEmitted: false };
-  (pipe as any)._writableState = { finished: false, errorEmitted: false };
-
   let outboundBuf = new Uint8Array(0);
 
   pipe.write = ((
@@ -1283,9 +1274,9 @@ ClientRequest.prototype._bridgeWebSocket = function _bridgeWebSocket(url: string
     const frame = encodeFrame(0x08, closeBuf, false);
     pipe._feedData(Buffer.from(frame));
     setTimeout(() => {
-      (pipe as any)._readableState.endEmitted = true;
       pipe._feedEnd();
-      pipe.emit("close", false);
+      // (also when nobody reads it to the end)
+      setTimeout(() => pipe.destroy(), 0);
     }, 10);
   };
 
@@ -1517,7 +1508,7 @@ export interface AgentConstructor {
 }
 
 export const Agent = function Agent(this: any, cfg?: AgentConfig) {
-  if (!this) return;
+  if (!(this instanceof (Agent as any))) return new (Agent as any)(cfg);
   EventEmitter.call(this);
 
   this.options = cfg ?? {};

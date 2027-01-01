@@ -215,7 +215,7 @@ describe("Node parity", () => {
     expect(String(r.read())).toBe("hello");
   });
 
-  it("unpipe removes only pipe listeners", () => {
+  it("unpipe removes only pipe listeners", async () => {
     const r = new Readable({ read() {} });
     const userData = vi.fn();
     r.on("data", userData);
@@ -226,8 +226,12 @@ describe("Node parity", () => {
     });
     r.pipe(w);
     r.unpipe(w);
+    // (it waits after that, until someone asks for more)
+    expect(r.readableFlowing).toBe(false);
+    r.resume();
     r.push("kept");
     r.push(null);
+    await new Promise((resolve) => r.once("end", resolve));
     expect(userData).toHaveBeenCalled();
   });
 

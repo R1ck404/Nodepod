@@ -12,8 +12,15 @@ These files follow code of Node.js 22:
 | `src/helpers/call-tracker.ts` | `assert.CallTracker` | `lib/internal/assert/calltracker.js` |
 | `src/helpers/deep-equal.ts` | deep equality of `assert` and `util` | `lib/internal/util/comparisons.js` |
 | `src/helpers/env-file.ts` | `util.parseEnv` | `src/node_dotenv.cc` |
+| `src/helpers/event-waiting.ts` | `events.once`, `events.on` | `lib/events.js` |
 | `src/helpers/mime-type.ts` | `util.MIMEType` and `util.MIMEParams` | `lib/internal/mime.js` |
 | `src/helpers/server-identity.ts` | `tls.checkServerIdentity` | `lib/tls.js` |
+| `src/helpers/stream-checks.ts` | what kind of stream something is | `lib/internal/streams/utils.js` |
+| `src/helpers/stream-compose.ts` | `stream.compose`, `Duplex.from` and `Readable.from` | `compose.js`, `duplexify.js` and `from.js` in `lib/internal/streams` |
+| `src/helpers/stream-finished.ts` | `stream.finished` | `lib/internal/streams/end-of-stream.js` |
+| `src/helpers/stream-operators.ts` | `map`, `filter` and the others of a stream | `lib/internal/streams/operators.js` |
+| `src/helpers/stream-pipeline.ts` | `stream.pipeline` | `lib/internal/streams/pipeline.js` |
+| `src/helpers/stream-web.ts` | `toWeb` and `fromWeb` | `lib/internal/webstreams/adapters.js` |
 
 Node.js comes under this licence:
 
