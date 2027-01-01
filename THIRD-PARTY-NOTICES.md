@@ -17,6 +17,7 @@ These files follow code of Node.js 22:
 | `src/polyfills/legacy-url.ts` | `url.parse`, `url.resolve` and `url.format` | `lib/url.js` |
 | `src/polyfills/outgoing-message.ts` | `http.OutgoingMessage` | `lib/_http_outgoing.js` |
 | `src/polyfills/readline.ts` | the classes of `readline` and `readline/promises` | `lib/readline.js` and `lib/readline/promises.js` |
+| `src/polyfills/zlib.ts` | the streams and functions of `zlib` | `lib/zlib.js` |
 | `src/helpers/array-diff.ts` | `util.diff`, also for `assert` | `lib/internal/assert/myers_diff.js` |
 | `src/helpers/assertion-error.ts` | `assert.AssertionError` | `lib/internal/assert/assertion_error.js` and `myers_diff.js` |
 | `src/helpers/buffer-encodings.ts` | the encodings of `Buffer` | `src/string_bytes.cc` |
