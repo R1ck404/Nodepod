@@ -6,6 +6,7 @@ These files follow code of Node.js 22:
 
 | File | What it is | Follows |
 | --- | --- | --- |
+| `src/polyfills/assert.ts` | the functions of `assert` | `lib/assert.js` |
 | `src/polyfills/buffer.ts` | `Buffer` and the rest of the module | `lib/buffer.js` |
 | `src/polyfills/events.ts` | the methods of `EventEmitter` | `lib/events.js` |
 | `src/polyfills/http-client.ts` | `http.ClientRequest` | `lib/_http_client.js` |
@@ -16,7 +17,8 @@ These files follow code of Node.js 22:
 | `src/polyfills/legacy-url.ts` | `url.parse`, `url.resolve` and `url.format` | `lib/url.js` |
 | `src/polyfills/outgoing-message.ts` | `http.OutgoingMessage` | `lib/_http_outgoing.js` |
 | `src/polyfills/readline.ts` | the classes of `readline` and `readline/promises` | `lib/readline.js` and `lib/readline/promises.js` |
-| `src/helpers/array-diff.ts` | `util.diff` | `lib/internal/assert/myers_diff.js` |
+| `src/helpers/array-diff.ts` | `util.diff`, also for `assert` | `lib/internal/assert/myers_diff.js` |
+| `src/helpers/assertion-error.ts` | `assert.AssertionError` | `lib/internal/assert/assertion_error.js` and `myers_diff.js` |
 | `src/helpers/buffer-encodings.ts` | the encodings of `Buffer` | `src/string_bytes.cc` |
 | `src/helpers/buffer-numbers.ts` | the numbers of a `Buffer` | `lib/internal/buffer.js` |
 | `src/helpers/call-tracker.ts` | `assert.CallTracker` | `lib/internal/assert/calltracker.js` |

@@ -24,7 +24,7 @@ export interface CallReport {
   stack: object;
 }
 
-export function makeCallTracker(AssertionError: new (info: { message: string }) => Error) {
+export function makeCallTracker(AssertionError: new (info: { message: string; details: CallReport[] }) => Error) {
   return class CallTracker {
     #all: Tracked[] = [];
     #byFunction = new WeakMap<object, Tracked>();
@@ -82,6 +82,7 @@ export function makeCallTracker(AssertionError: new (info: { message: string }) 
       if (reports.length === 0) return;
       throw new AssertionError({
         message: reports.length === 1 ? reports[0].message : "Functions were not called the expected number of times",
+        details: reports,
       });
     }
   };

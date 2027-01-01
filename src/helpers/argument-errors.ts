@@ -14,12 +14,27 @@ export function received(value: unknown): string {
   return `type ${typeof value} (${text.length > 28 ? `${text.slice(0, 25)}...` : text})`;
 }
 
+/** An error with a code, which its text has too: `TypeError [ERR_INVALID_ARG_TYPE]: The ...`. */
 export function nodeError<E extends Error>(
   Type: new (message: string) => E,
   code: string,
   message: string,
 ): E & { code: string } {
-  return Object.assign(new Type(message), { code });
+  const error = new Type(message);
+  const { name } = error;
+  // (the stack takes the name of the moment)
+  Object.defineProperty(error, "name", { value: `${name} [${code}]`, configurable: true });
+  Error.captureStackTrace?.(error, nodeError);
+  void error.stack;
+  delete (error as { name?: string }).name;
+  Object.defineProperty(error, "toString", {
+    value(this: Error) {
+      return `${this.name} [${code}]: ${this.message}`;
+    },
+    writable: true,
+    configurable: true,
+  });
+  return Object.assign(error, { code });
 }
 
 /**
