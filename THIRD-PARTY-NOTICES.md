@@ -6,6 +6,7 @@ These files follow code of Node.js 22:
 
 | File | What it is | Follows |
 | --- | --- | --- |
+| `src/polyfills/buffer.ts` | `Buffer` and the rest of the module | `lib/buffer.js` |
 | `src/polyfills/events.ts` | the methods of `EventEmitter` | `lib/events.js` |
 | `src/polyfills/http-client.ts` | `http.ClientRequest` | `lib/_http_client.js` |
 | `src/polyfills/http-incoming.ts` | `http.IncomingMessage` | `lib/_http_incoming.js` |
@@ -16,6 +17,8 @@ These files follow code of Node.js 22:
 | `src/polyfills/outgoing-message.ts` | `http.OutgoingMessage` | `lib/_http_outgoing.js` |
 | `src/polyfills/readline.ts` | the classes of `readline` and `readline/promises` | `lib/readline.js` and `lib/readline/promises.js` |
 | `src/helpers/array-diff.ts` | `util.diff` | `lib/internal/assert/myers_diff.js` |
+| `src/helpers/buffer-encodings.ts` | the encodings of `Buffer` | `src/string_bytes.cc` |
+| `src/helpers/buffer-numbers.ts` | the numbers of a `Buffer` | `lib/internal/buffer.js` |
 | `src/helpers/call-tracker.ts` | `assert.CallTracker` | `lib/internal/assert/calltracker.js` |
 | `src/helpers/deep-equal.ts` | deep equality of `assert` and `util` | `lib/internal/util/comparisons.js` |
 | `src/helpers/env-file.ts` | `util.parseEnv` | `src/node_dotenv.cc` |

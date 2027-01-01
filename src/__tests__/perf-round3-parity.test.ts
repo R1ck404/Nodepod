@@ -33,7 +33,8 @@ describe("Buffer fast paths", () => {
     const b = Buffer.from("abcabcabd");
     expect(b.indexOf(99)).toBe(2);
     expect(b.indexOf(99, 3)).toBe(5);
-    expect(b.indexOf(99, -2)).toBe(2);
+    expect(b.indexOf(99, -2)).toBe(-1);
+    expect(b.indexOf(99, -4)).toBe(5);
     expect(b.indexOf(120)).toBe(-1);
     expect(b.indexOf("abd")).toBe(6);
     expect(b.indexOf("abc", 1)).toBe(3);

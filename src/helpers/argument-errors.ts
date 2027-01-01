@@ -24,13 +24,14 @@ export function nodeError<E extends Error>(
 
 /**
  * `expected` as in "of type string" or "an instance of EventEmitter". A name
- * with a dot is that of a property, as in "options.signal".
+ * with a dot is that of a property, as in "options.signal"; "first argument"
+ * is not a name.
  */
 export function invalidArgType(name: string, expected: string, value: unknown): TypeError & { code: string } {
   return nodeError(
     TypeError,
     "ERR_INVALID_ARG_TYPE",
-    `The "${name}" ${name.includes(".") ? "property" : "argument"} must be ${expected}. Received ${received(value)}`,
+    `The ${name.endsWith(" argument") ? name : `"${name}" ${name.includes(".") ? "property" : "argument"}`} must be ${expected}. Received ${received(value)}`,
   );
 }
 
