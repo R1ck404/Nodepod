@@ -17,7 +17,9 @@ import {
   ProcessExitSentinel,
   type Handle,
 } from "./../helpers/event-loop.js";
+import { createFinalization, type Finalization } from "../helpers/finalization.js";
 import { createWarnings } from "../helpers/process-warnings.js";
+import { CRYPTO_CONSTANTS, FS_CONSTANTS } from "../constants/system.js";
 import { constants as osConstants } from "./os.js";
 
 // capture before engine wrapper overrides globalThis.console
@@ -84,15 +86,7 @@ export interface ProcessObject {
   _chdirHook?: (dir: string) => void;
   platform: string;
   version: string;
-  versions: {
-    node: string;
-    v8: string;
-    uv: string;
-    modules: string;
-    openssl: string;
-    napi: string;
-    webcontainer: string;
-  };
+  versions: Record<keyof typeof NODE_SUB_VERSIONS, string>;
   argv: string[];
   argv0: string;
   execPath: string;
@@ -201,6 +195,13 @@ export interface ProcessObject {
   setSourceMapsEnabled?: (val: boolean) => void;
   constrainedMemory?: () => number;
   availableMemory?: () => number;
+  ref?: (value: unknown) => void;
+  unref?: (value: unknown) => void;
+  openStdin?: () => InputStreamBridge;
+  finalization?: Finalization;
+  // (made by the engine, which has the files and the modules)
+  loadEnvFile?: (path?: string | Uint8Array | URL) => void;
+  getBuiltinModule?: (id: string) => unknown;
 }
 
 function fabricateStream(
@@ -614,6 +615,12 @@ function normalizeKillSignal(signal: string | number | undefined): string | 0 {
   throw err;
 }
 
+/** An object can have its own way to be (un)refed, under a symbol. */
+function callRefMethod(value: any, name: "ref" | "unref"): void {
+  const method = value?.[Symbol.for(`nodejs.${name}`)] || value?.[name];
+  if (typeof method === "function") method.call(value);
+}
+
 export function buildProcessEnv(config?: {
   cwd?: string;
   env?: ProcessEnvVars;
@@ -907,32 +914,7 @@ export function buildProcessEnv(config?: {
       if (name === "natives") return {};
       if (name === "config") return { exposeInternals: false };
       if (name === "constants")
-        return {
-          os: {
-            UV_UDP_REUSEADDR: 4,
-            signals: {
-              SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5,
-              SIGABRT: 6, SIGBUS: 7, SIGFPE: 8, SIGKILL: 9, SIGUSR1: 10,
-              SIGSEGV: 11, SIGUSR2: 12, SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15,
-              SIGCHLD: 17, SIGCONT: 18, SIGSTOP: 19, SIGTSTP: 20, SIGTTIN: 21,
-              SIGTTOU: 22, SIGURG: 23, SIGXCPU: 24, SIGXFSZ: 25, SIGVTALRM: 26,
-              SIGPROF: 27, SIGWINCH: 28, SIGIO: 29, SIGPWR: 30, SIGSYS: 31,
-            },
-            errno: {},
-          },
-          fs: {
-            O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2, O_CREAT: 64, O_EXCL: 128,
-            O_NOCTTY: 256, O_TRUNC: 512, O_APPEND: 1024, O_NONBLOCK: 2048,
-            O_DSYNC: 4096, O_SYNC: 1052672, O_DIRECT: 16384, O_DIRECTORY: 65536,
-            O_NOATIME: 262144, O_NOFOLLOW: 131072, O_CLOEXEC: 524288,
-            UV_FS_O_FILEMAP: 0,
-            S_IFMT: 61440, S_IFREG: 32768, S_IFDIR: 16384, S_IFCHR: 8192,
-            S_IFBLK: 24576, S_IFIFO: 4096, S_IFLNK: 40960, S_IFSOCK: 49152,
-            F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1,
-          },
-          crypto: {},
-          zlib: {},
-        };
+        return { os: osConstants, fs: FS_CONSTANTS, crypto: CRYPTO_CONSTANTS, zlib: {} };
       if (name === "util") return {};
       if (name === "fs") return {};
       if (name === "buffer") return {};
@@ -986,6 +968,16 @@ export function buildProcessEnv(config?: {
     ): void {},
     sourceMapsEnabled: false,
     setSourceMapsEnabled(_val: boolean): void {},
+    ref(value: unknown): void {
+      callRefMethod(value, "ref");
+    },
+    unref(value: unknown): void {
+      callRefMethod(value, "unref");
+    },
+    openStdin() {
+      stdinStream.resume?.();
+      return stdinStream;
+    },
     constrainedMemory(): number {
       return 0;
     },
@@ -1046,6 +1038,8 @@ export function buildProcessEnv(config?: {
     },
   };
 
+  proc.exitCode = undefined;
+  proc.finalization = createFinalization(proc);
   const { emitWarning, printWarning } = createWarnings(proc);
   proc.emitWarning = emitWarning;
   bus.on("warning", printWarning);

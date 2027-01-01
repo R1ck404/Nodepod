@@ -166,6 +166,9 @@ import {
   resolveWasmAssetPath,
 } from "./helpers/wasm-cdn.js";
 import { getRegistry } from "./helpers/event-loop.js";
+import { invalidArgType, nodeError, requireString } from "./helpers/argument-errors.js";
+import { parseEnvFile } from "./helpers/env-file.js";
+import { findPackageJSON } from "./helpers/find-package-json.js";
 import * as acorn from "acorn";
 import { isTypeScriptFile, stripTypeScript } from "./strip-typescript.js";
 import {
@@ -3176,6 +3179,25 @@ function buildResolver(
         moduleSysPolyfill.syncBuiltinESMExports;
       PerEngineModule.findSourceMap = moduleSysPolyfill.findSourceMap;
       PerEngineModule.SourceMap = moduleSysPolyfill.SourceMap;
+      PerEngineModule.constants = moduleSysPolyfill.constants;
+      PerEngineModule.enableCompileCache = moduleSysPolyfill.enableCompileCache;
+      PerEngineModule.flushCompileCache = moduleSysPolyfill.flushCompileCache;
+      PerEngineModule.getCompileCacheDir = moduleSysPolyfill.getCompileCacheDir;
+      PerEngineModule.stripTypeScriptTypes =
+        moduleSysPolyfill.stripTypeScriptTypes;
+      PerEngineModule.findPackageJSON = function (
+        specifier: unknown,
+        base: unknown = "data:",
+      ) {
+        if (arguments.length === 0) {
+          throw nodeError(
+            TypeError,
+            "ERR_MISSING_ARGS",
+            'The "specifier" argument must be specified',
+          );
+        }
+        return findPackageJSON(vol, specifier, base);
+      };
       PerEngineModule.wrap = moduleSysPolyfill.wrap;
       PerEngineModule.wrapper = moduleSysPolyfill.wrapper;
       PerEngineModule.Module = PerEngineModule;
@@ -3508,6 +3530,34 @@ export class ScriptEngine {
     });
     this.fsBridge = buildFileSystemBridge(vol, () => this.proc.cwd());
     ownReadFileSync.set(this.fsBridge, this.fsBridge.readFileSync);
+    this.proc.loadEnvFile = (path) => {
+      const file = path ?? ".env";
+      if (typeof file !== "string" && !(file instanceof Uint8Array) && !file.href) {
+        throw invalidArgType("path", "of type string or an instance of Buffer or URL", path);
+      }
+      const found = parseEnvFile(
+        this.fsBridge.readFileSync(file as string, "utf8"),
+      );
+      const { env } = this.proc;
+      // what is set already stays
+      for (const name of Object.keys(found)) env[name] ??= found[name];
+    };
+    let requireBuiltin: ResolverFn | undefined;
+    this.proc.getBuiltinModule = (id) => {
+      requireString(id, "id");
+      // (these are only built in with the prefix)
+      if (!moduleSysPolyfill.isBuiltin(id) || /^(sea|sqlite|test|quic)$/.test(id)) return undefined;
+      requireBuiltin ??= buildResolver(
+        vol,
+        this.fsBridge,
+        this.proc,
+        "/",
+        this.moduleRegistry,
+        this.opts,
+        this.transformCache,
+      );
+      return requireBuiltin(id);
+    };
     this.opts = opts;
 
     // Don't call initShellExec here — Nodepod.boot() sets up the shell with correct cwd
