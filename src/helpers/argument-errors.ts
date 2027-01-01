@@ -34,6 +34,15 @@ export function invalidArgType(name: string, expected: string, value: unknown): 
   );
 }
 
+/** For a value of the right type that can't be used. */
+export function invalidArgValue(name: string, value: unknown, reason = "is invalid"): TypeError & { code: string } {
+  return nodeError(
+    TypeError,
+    "ERR_INVALID_ARG_VALUE",
+    `The ${name.includes(".") ? "property" : "argument"} '${name}' ${reason}. Received ${inspect(value)}`,
+  );
+}
+
 export function requireFunction(value: unknown, name: string): asserts value is (...args: any[]) => any {
   if (typeof value !== "function") throw invalidArgType(name, "of type function", value);
 }

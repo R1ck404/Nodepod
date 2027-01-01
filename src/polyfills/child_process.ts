@@ -13,7 +13,7 @@ import { getWorkerTransformCache } from "../threading/worker-transform-cache.js"
 import { prewarmEsbuild } from "../helpers/esbuild-engine.js";
 import { withName } from "../helpers/class-names.js";
 import type { PackageManifest } from "../types/manifest.js";
-import { resetActiveInterfaceCount } from "./readline.js";
+import type { ReadStream } from "./tty.js";
 import {
   getRegistry,
   isExitSentinel,
@@ -114,7 +114,7 @@ function getHaltSignal(): AbortSignal | null {
   return ctx ? ctx.abortController.signal : _haltSignal;
 }
 
-function getLiveStdin(): { emit: (e: string, ...a: unknown[]) => void } | null {
+function getLiveStdin(): ReadStream | null {
   const ctx = getActiveContext();
   return ctx?.liveStdin ?? _liveStdin;
 }
@@ -341,13 +341,11 @@ export function shellExec(
   );
 }
 
-let _liveStdin: { emit: (e: string, ...a: unknown[]) => void } | null = null;
+let _liveStdin: ReadStream | null = null;
 
 // check if the live process stdin is in raw mode (library handles its own echo)
 export function isStdinRaw(): boolean {
-  const stdin = getLiveStdin();
-  if (!stdin) return false;
-  return !!(stdin as any).isRaw;
+  return !!getLiveStdin()?.isRaw;
 }
 
 // Input that arrives while no script is reading (a shell still starting the
@@ -376,11 +374,11 @@ function _takeStdinBacklogData(): string[] {
   return _stdinBacklog.splice(0);
 }
 
-function _handOverStdinBacklog(stdin: { emit: (e: string, ...a: unknown[]) => void }): void {
-  for (const text of _takeStdinBacklogData()) stdin.emit("data", text);
+function _handOverStdinBacklog(stdin: ReadStream): void {
+  for (const text of _takeStdinBacklogData()) stdin._feedData(text);
   if (_stdinBacklogEnded) {
     _stdinBacklogEnded = false;
-    stdin.emit("end");
+    stdin._feedEnd();
   }
 }
 
@@ -402,14 +400,12 @@ export function sendStdin(text: string): void {
     if (!_stdinBacklogEnded) _keepStdin(text);
     return;
   }
-  // emit 'data' only -- readline.emitKeypressEvents() parses data into 'keypress' events
-  // automatically, matching real Node.js
-  stdin.emit("data", text);
+  stdin._feedData(text);
 }
 
 export function endStdin(): void {
   const stdin = getLiveStdin();
-  if (stdin) stdin.emit("end");
+  if (stdin) stdin._feedEnd();
   else _stdinBacklogEnded = true;
 }
 
@@ -1688,9 +1684,9 @@ export async function executeNodeBinary(
     // stdin intentionally skipped -- real Node's tty.ReadStream has no
     // columns/rows/resize, TUIs watch process.stdout for dimensions
     proc.stdin.setRawMode = (flag: boolean) => {
-      proc.stdin.isRaw = flag;
+      proc.stdin.isRaw = !!flag;
       // notify terminal so it switches echo mode
-      if (_rawModeChangeCb) _rawModeChangeCb(flag);
+      if (_rawModeChangeCb) _rawModeChangeCb(!!flag);
       return proc.stdin;
     };
     _liveStdin = proc.stdin;
@@ -2028,7 +2024,6 @@ export async function executeNodeBinary(
     closeAllServers();
     disposeAllTimers();
     getRegistry().closeAll();
-    resetActiveInterfaceCount();
     for (const cleanupParentSignal of parentSignalCleanups) cleanupParentSignal();
   }
   } finally {
@@ -2271,31 +2266,25 @@ export function exec(
   // ChildProcess handle keeps the process alive until the callback has run,
   // as in Node; without it a command that waits on I/O lost its callback.
   const handle = getRegistry().register("ChildProcess");
+  let stdout = "";
+  let stderr = "";
+  child.once("close", (exitCode: number) => {
+    const error = exitCode === 0 ? null : Object.assign(new Error(`Command failed: ${command}`), { code: exitCode });
+    done?.(error, stdout, stderr);
+  });
   _shell.exec(command, { cwd, env }).then(
     (result) => {
-      const { stdout, stderr, exitCode } = result;
+      ({ stdout = "", stderr = "" } = result);
       if (stdout) child.stdout?.push(Buffer.from(stdout));
       if (stderr) child.stderr?.push(Buffer.from(stderr));
-      child.stdout?.push(null);
-      child.stderr?.push(null);
-      child.exitCode = exitCode;
-      child.emit("exit", exitCode, null);
-      child.emit("close", exitCode, null);
-      if (done) {
-        if (exitCode !== 0) {
-          const e = new Error(`Command failed: ${command}`);
-          (e as any).code = exitCode;
-          done(e, stdout ?? "", stderr ?? "");
-        } else {
-          done(null, stdout ?? "", stderr ?? "");
-        }
-      }
+      endChild(child, result.exitCode, handle);
     },
     (e) => {
+      handle.close();
       child.emit("error", e instanceof Error ? e : new Error(String(e)));
       if (done) done(e instanceof Error ? e : new Error(String(e)), "", "");
     },
-  ).finally(() => handle.close());
+  );
 
   return child;
 }
@@ -2669,11 +2658,7 @@ export function spawn(
     queueMicrotask(() => {
       child.emit("spawn");
       child.stderr?.push(Buffer.from(`${unsupportedNativeMessage}\n`));
-      child.stdout?.push(null);
-      child.stderr?.push(null);
-      child.exitCode = 127;
-      child.emit("exit", 127, null);
-      child.emit("close", 127, null);
+      endChild(child, 127);
     });
     return child;
   }
@@ -2740,7 +2725,6 @@ export function spawn(
       return operation.kill?.(signal) ?? false;
     };
     operation.then(({ pid, exitCode, stdout, stderr }) => {
-      childHandle.close();
       child.pid = pid;
       // For commands that don't stream (builtins), push the buffered output,
       // and show it where it is inherited (tsx --version runs node --version)
@@ -2752,11 +2736,7 @@ export function spawn(
         child.stderr?.push(Buffer.from(stderr));
         if (stderrInherit) getStderrSink()?.(stderr);
       }
-      child.stdout?.push(null);
-      child.stderr?.push(null);
-      child.exitCode = exitCode;
-      child.emit("exit", exitCode, null);
-      child.emit("close", exitCode, null);
+      endChild(child, exitCode, childHandle);
     }).catch((e) => {
       childHandle.close();
       child.emit("error", e instanceof Error ? e : new Error(String(e)));
@@ -2775,11 +2755,7 @@ export function spawn(
         const { stdout, stderr, exitCode } = result;
         if (stdout) child.stdout?.push(Buffer.from(stdout));
         if (stderr) child.stderr?.push(Buffer.from(stderr));
-        child.stdout?.push(null);
-        child.stderr?.push(null);
-        child.exitCode = exitCode;
-        child.emit("exit", exitCode, null);
-        child.emit("close", exitCode, null);
+        endChild(child, exitCode);
       },
       (e) => {
         child.emit("error", e instanceof Error ? e : new Error(String(e)));
@@ -3143,15 +3119,8 @@ export function fork(
       child.emit("disconnect");
     },
     onExit: (exitCode: number) => {
-      childHandle.close();
-      child.exitCode = exitCode;
       child.connected = false;
-      // end the stdio streams, as Node does when the child's pipes close;
-      // callers wait for their 'end' or 'close' (Vitest 5's forks pool does)
-      child.stdout?.push(null);
-      child.stderr?.push(null);
-      child.emit("exit", exitCode, null);
-      child.emit("close", exitCode, null);
+      endChild(child, exitCode, childHandle);
     },
   });
 
@@ -3177,6 +3146,29 @@ export function fork(
   };
 
   return child;
+}
+
+/**
+ * The child exited. Its output ends with it (Vitest 5's forks pool waits for
+ * that), and 'close' comes once that was read, as in Node.
+ */
+function endChild(child: ShellProcess, exitCode: number, handle?: Handle): void {
+  const outputs = [child.stdout, child.stderr].filter((stream) => stream && !stream.closed) as Readable[];
+  let open = outputs.length;
+  const onClose = () => {
+    if (--open === 0) child.emit("close", exitCode, null);
+  };
+  for (const stream of outputs) {
+    stream.once("close", onClose);
+    stream.push(null);
+  }
+  child.exitCode = exitCode;
+  child.emit("exit", exitCode, null);
+  if (open === 0) child.emit("close", exitCode, null);
+  // what nobody reads wouldn't end
+  queueMicrotask(() => outputs.forEach((stream) => stream.resume()));
+  // (the process stays until all of that has happened)
+  if (handle) _nativeSetTimeout(() => handle.close(), 0);
 }
 
 export interface ShellProcess extends EventEmitter {

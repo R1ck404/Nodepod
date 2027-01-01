@@ -34,13 +34,15 @@ describe("Readable", () => {
     expect(p.destroyed).toBe(false);
   });
 
-  it("push() queues data, data event fires in flowing mode", () => {
+  it("push() queues data, data event fires in flowing mode, a little later", async () => {
     const r = new Readable({ read() {} });
     const chunks: string[] = [];
     r.on("data", (chunk: any) => chunks.push(String(chunk)));
     r.push("hello");
     r.push(null);
-    expect(chunks).toContain("hello");
+    expect(chunks).toEqual([]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(chunks).toEqual(["hello"]);
   });
 
   it("emits 'end' event after null push", async () => {

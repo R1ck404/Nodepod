@@ -164,7 +164,7 @@ function askForMore(stream: any): void {
     stream._askedEarly = true;
     return;
   }
-  stream._reading = stream._asked = true;
+  stream._reading = stream._asked = stream._started = true;
   try {
     stream._read(stream._highWaterMark);
   } catch (error) {
@@ -246,6 +246,24 @@ function destroyWith(stream: any, fault: Error | null | undefined, clear?: () =>
   else run();
 }
 
+/** Makes a stream that was ended or destroyed usable again, as process.stdout always is. */
+function undestroy(this: any): void {
+  const reads = this._readableState;
+  const writes = this._writableState;
+  this.destroyed = this.closed = false;
+  this.errored = null;
+  if (reads) {
+    this.readable = reads.readable;
+    this.readableEnded = this._terminated = this._endFired = this._endEmitted = !reads.readable;
+    this.readableAborted = this._reading = reads.errorEmitted = false;
+  }
+  if (writes) {
+    this.writable = writes.writable;
+    this.writableEnded = this.writableFinished = !writes.writable;
+    writes.finalCalled = writes.errorEmitted = false;
+  }
+}
+
 export interface Readable extends Stream {
   readable: boolean;
   readableEnded: boolean;
@@ -260,6 +278,7 @@ export interface Readable extends Stream {
   _readableState: any;
   _read(size: number): void;
   _destroy(err: Error | null, cb: Callback): void;
+  _undestroy(): void;
   _construct?(cb: Callback): void;
   readonly readableLength: number;
   readonly readableEncoding: BufferEncoding | null;
@@ -330,6 +349,9 @@ function startReading(self: any, opts: any): void {
   self._decoder = null;
   self._readableSize = 0;
   self._draining = false;
+  self._resuming = false;
+  // whether it was asked for anything yet: until then nothing comes at once
+  self._started = false;
 
   self.readable = true;
   self.readableEnded = false;
@@ -396,6 +418,8 @@ Readable.prototype._read = function _read(_size: number): void {};
 Readable.prototype._destroy = function _destroy(err: Error | null, callback: Callback): void {
   callback(err);
 };
+
+Readable.prototype._undestroy = undestroy;
 
 // skips auto-flow logic so internal listeners don't trigger resume()
 Readable.prototype._rawBind = function _rawBind(
@@ -519,7 +543,9 @@ Readable.prototype.push = function push(chunk: any, encoding?: string): boolean 
     if (this._active) this._drain();
     return false;
   }
+  const first = this._queue.length === 0;
   if (store(this, chunk, encoding, false)) {
+    if (first && this._started) this._resuming = false;
     if (this._active) this._drain();
     notifyReadable(this);
   } else if (this._active || this.listenerCount("readable")) {
@@ -535,15 +561,19 @@ Readable.prototype.unshift = function unshift(chunk: any, encoding?: string): vo
 };
 
 Readable.prototype._drain = function _drain(): void {
-  if (this._draining) return;
+  if (this._draining || this._resuming) return;
   this._draining = true;
-  while (this._queue.length > 0 && this._active) {
-    const item = this._queue.shift();
-    if (!this._objectMode) this._readableSize -= sizeOf(item);
-    this.readableDidRead = true;
-    this.emit("data", item);
+  try {
+    while (this._queue.length > 0 && this._active) {
+      const item = this._queue.shift();
+      if (!this._objectMode) this._readableSize -= sizeOf(item);
+      this.readableDidRead = true;
+      this.emit("data", item);
+    }
+  } finally {
+    // (a listener that throws doesn't stop the stream)
+    this._draining = false;
   }
-  this._draining = false;
   endReading(this);
   if (this._active && !this._terminated && this._queue.length === 0) keepReading(this);
 };
@@ -597,11 +627,20 @@ function take(stream: any, amount: number | undefined): any {
   return item;
 }
 
+// A little later, as in Node: who listens for 'data' can add other listeners first.
 Readable.prototype.resume = function resume(): any {
-  if (!this._active && this.listenerCount("resume")) queueMicrotask(() => this.emit("resume"));
+  if (this._active) return this;
+  // (who waits for 'readable' reads it)
+  if (this.listenerCount("readable")) return this;
   this._active = true;
   this.readableFlowing = true;
-  this._drain();
+  if (this._resuming) return this;
+  this._resuming = true;
+  queueMicrotask(() => {
+    this._resuming = false;
+    this.emit("resume");
+    this._drain();
+  });
   return this;
 };
 
@@ -629,7 +668,9 @@ Readable.prototype.pipe = function pipe(target: any, options?: { end?: boolean }
   const full: Set<unknown> = (source._fullTargets ??= new Set());
 
   const onDrain = () => {
-    if (full.delete(target) && full.size === 0) source.resume();
+    if (!full.delete(target) || full.size > 0) return;
+    source._active = source.readableFlowing = true;
+    source._drain();
   };
   const wait = () => {
     full.add(target);
@@ -1198,6 +1239,7 @@ export interface Writable extends Stream {
   _writev?(chunks: Array<{ chunk: any; encoding: string }>, callback: Callback): void;
   _final(callback: Callback): void;
   _destroy(err: Error | null, cb: Callback): void;
+  _undestroy(): void;
   _construct?(cb: Callback): void;
   readonly writableLength: number;
   write(chunk: any, encOrCb?: any, cb?: any): boolean;
@@ -1256,6 +1298,8 @@ addWritingTo(Writable.prototype);
 Writable.prototype._destroy = function _destroy(err: Error | null, callback: Callback): void {
   callback(err);
 };
+
+Writable.prototype._undestroy = undestroy;
 
 // (it can only be written to, but what has pipe() counts as a stream)
 Writable.prototype.pipe = function pipe(): void {
@@ -1415,6 +1459,7 @@ export const Transform = function Transform(this: any, opts?: any) {
   if (opts?.transform) this._transform = opts.transform;
   if (opts?.flush) this._flush = opts.flush;
   Duplex.call(this, opts);
+  this._started = true;
 } as unknown as TransformConstructor;
 
 Object.setPrototypeOf(Transform.prototype, Duplex.prototype);

@@ -8,12 +8,15 @@ These files follow code of Node.js 22:
 | --- | --- | --- |
 | `src/polyfills/inspect.ts` | `util.inspect` and `util.format` | `lib/internal/util/inspect.js` |
 | `src/polyfills/legacy-url.ts` | `url.parse`, `url.resolve` and `url.format` | `lib/url.js` |
+| `src/polyfills/readline.ts` | the classes of `readline` and `readline/promises` | `lib/readline.js` and `lib/readline/promises.js` |
 | `src/helpers/array-diff.ts` | `util.diff` | `lib/internal/assert/myers_diff.js` |
 | `src/helpers/call-tracker.ts` | `assert.CallTracker` | `lib/internal/assert/calltracker.js` |
 | `src/helpers/deep-equal.ts` | deep equality of `assert` and `util` | `lib/internal/util/comparisons.js` |
 | `src/helpers/env-file.ts` | `util.parseEnv` | `src/node_dotenv.cc` |
 | `src/helpers/event-waiting.ts` | `events.once`, `events.on` | `lib/events.js` |
 | `src/helpers/mime-type.ts` | `util.MIMEType` and `util.MIMEParams` | `lib/internal/mime.js` |
+| `src/helpers/readline-interface.ts` | the line editor of `readline` | `lib/internal/readline/interface.js` |
+| `src/helpers/readline-keys.ts` | the keys a terminal sends | `utils.js` and `emitKeypressEvents.js` in `lib/internal/readline` |
 | `src/helpers/server-identity.ts` | `tls.checkServerIdentity` | `lib/tls.js` |
 | `src/helpers/stream-checks.ts` | what kind of stream something is | `lib/internal/streams/utils.js` |
 | `src/helpers/stream-compose.ts` | `stream.compose`, `Duplex.from` and `Readable.from` | `compose.js`, `duplexify.js` and `from.js` in `lib/internal/streams` |
@@ -21,6 +24,9 @@ These files follow code of Node.js 22:
 | `src/helpers/stream-operators.ts` | `map`, `filter` and the others of a stream | `lib/internal/streams/operators.js` |
 | `src/helpers/stream-pipeline.ts` | `stream.pipeline` | `lib/internal/streams/pipeline.js` |
 | `src/helpers/stream-web.ts` | `toWeb` and `fromWeb` | `lib/internal/webstreams/adapters.js` |
+| `src/helpers/terminal-colors.ts` | how many colours the terminal has | `lib/internal/tty.js` |
+| `src/helpers/terminal-cursor.ts` | the cursor functions of `readline` and `tty` | `callbacks.js` and `promises.js` in `lib/internal/readline` |
+| `src/helpers/terminal-streams.ts` | the streams of `tty` and of a process | `lib/tty.js` and `lib/internal/bootstrap/switches/is_main_thread.js` |
 
 Node.js comes under this licence:
 
