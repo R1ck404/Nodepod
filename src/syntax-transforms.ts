@@ -129,6 +129,21 @@ function exportMember(target: string, exported: any): string {
     : `${target}[${JSON.stringify(exported.value)}]`;
 }
 
+// What `import x from` gives for the exports `m`: an ES module's default, or
+// everything a CommonJS module exports. One compiled from an ES module counts
+// as that, unless it has no default (uuid, tslib).
+function defaultOf(m: string): string {
+  return `${m} && ${m}.__esModule && "default" in ${m} ? ${m}.default : ${m}`;
+}
+
+/** `import x from`, or `import { default as x } from`. */
+function importsDefault(specifier: any): boolean {
+  return (
+    specifier.type === "ImportDefaultSpecifier" ||
+    (specifier.type === "ImportSpecifier" && (specifier.imported.name ?? specifier.imported.value) === "default")
+  );
+}
+
 // An export that reads its binding each time: the value may still change.
 // No `Object` reference, as above.
 function liveExport(target: string, exported: any, local: string): string {
@@ -309,30 +324,26 @@ export function collectEsmCjsPatches(
       if (specs.length === 0) {
         replaceImport(node, `${importCall}(${JSON.stringify(src)});`);
       } else {
-        const defSpec = specs.find(
-          (s: any) => s.type === "ImportDefaultSpecifier",
-        );
+        const defSpecs = specs.filter(importsDefault);
         const nsSpec = specs.find(
           (s: any) => s.type === "ImportNamespaceSpecifier",
         );
         const namedSpecs = specs.filter(
-          (s: any) => s.type === "ImportSpecifier",
+          (s: any) => s.type === "ImportSpecifier" && !importsDefault(s),
         );
 
         const lines: string[] = [];
         const tmpVar = `__import_${node.start}`;
-        const needsTmp = defSpec && (namedSpecs.length > 0 || nsSpec);
+        const needsTmp = defSpecs.length > 0 && specs.length > 1;
         // live bindings are reassigned once a circular exporter finishes
         const bind = options.liveImports ? "let" : "const";
 
         if (needsTmp) {
           lines.push(`const ${tmpVar} = ${importCall}(${JSON.stringify(src)})`);
+          for (const s of defSpecs) lines.push(`${bind} ${s.local.name} = ${defaultOf(tmpVar)}`);
+        } else if (defSpecs.length > 0) {
           lines.push(
-            `${bind} ${defSpec.local.name} = ${tmpVar} && ${tmpVar}.__esModule ? ${tmpVar}.default : ${tmpVar}`,
-          );
-        } else if (defSpec) {
-          lines.push(
-            `${bind} ${defSpec.local.name} = (function(m) { return m && m.__esModule ? m.default : m; })(${importCall}(${JSON.stringify(src)}))`,
+            `${bind} ${defSpecs[0].local.name} = (function(m) { return ${defaultOf("m")}; })(${importCall}(${JSON.stringify(src)}))`,
           );
         }
 
@@ -368,17 +379,15 @@ export function collectEsmCjsPatches(
         // astro's manifest/serialized.js <-> build/plugins/plugin-manifest.js).
         // The update's parameter is named per import, like tmpVar, so it
         // can't shadow a binding it assigns (`import { m } from ...`).
-        if (options.liveImports && (defSpec || namedSpecs.length > 0)) {
+        if (options.liveImports && defSpecs.length + namedSpecs.length > 0) {
           const m = `__live_${node.start}`;
           const updates: string[] = [];
-          if (defSpec) {
-            updates.push(`${defSpec.local.name} = ${m} && ${m}.__esModule ? ${m}.default : ${m}`);
-          }
+          for (const s of defSpecs) updates.push(`${s.local.name} = ${defaultOf(m)}`);
           for (const s of namedSpecs) {
             updates.push(`${s.local.name} = ${exportMember(m, s.imported)}`);
           }
           const passedOn = updates.length;
-          for (const s of defSpec ? [defSpec, ...namedSpecs] : namedSpecs) {
+          for (const s of [...defSpecs, ...namedSpecs]) {
             for (const exported of exportedAs.get(s.local.name) ?? []) {
               updates.push(`${exportMember(namedTarget, exported)} = ${s.local.name}`);
             }
@@ -477,7 +486,7 @@ export function collectEsmCjsPatches(
         const reexport = `__reexport_${node.start}`;
         const copies = node.specifiers.map((spec: any) =>
           spec.local.name === "default"
-            ? `${exportMember(namedTarget, spec.exported)} = m && m.__esModule ? m.default : m;`
+            ? `${exportMember(namedTarget, spec.exported)} = ${defaultOf("m")};`
             : `${exportMember(namedTarget, spec.exported)} = ${exportMember("m", spec.local)};`,
         );
         const from = JSON.stringify(src);
@@ -893,7 +902,7 @@ function esmToCjsViaRegex(
     (_m, def, named, src) => {
       const tmp = `__import_${def}`;
       const fixed = named.replace(RE_AS_RENAME, "$1: $2");
-      return `const ${tmp} = require("${src}"); const ${def} = ${tmp} && ${tmp}.__esModule ? ${tmp}.default : ${tmp}; const {${fixed}} = ${tmp};`;
+      return `const ${tmp} = require("${src}"); const ${def} = ${defaultOf(tmp)}; const {${fixed}} = ${tmp};`;
     },
   );
   replace(RE_IMPORT_DEFAULT, 'const $1 = require("$2");');

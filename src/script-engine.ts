@@ -174,7 +174,8 @@ import {
 } from "./helpers/module-lexer.js";
 import { blankShebang, keepLines } from "./helpers/keep-lines.js";
 import { findLateAssignments } from "./helpers/late-assignments.js";
-import { followExports, isLive, liveExporter, makeLive, updateImporter } from "./helpers/live-bindings.js";
+import { importedFrom, isModuleNamespace, startNamespace } from "./helpers/module-namespace.js";
+import { followExports, liveExporter, makeLive, updateImporter } from "./helpers/live-bindings.js";
 
 // CSS files must never go through stripTypeScript
 function isCSSFile(filename: string): boolean {
@@ -402,7 +403,8 @@ function convertViaAst(
   // apply all patches in one pass
   let output = applyPatches(source, patches);
 
-  if (hasExportDecl) {
+  // (one that only imports may still be CommonJS for the rest)
+  if (hasExportDecl || (hasImportDecl && !/\bexports\b/.test(source))) {
     // wrapper sets __esModule in outer scope (see ESM_SENTINEL). doing it
     // here breaks if user code shadows Object (eg typebox 1.x). #56
     output = ESM_SENTINEL + output;
@@ -459,6 +461,17 @@ function moduleAstHasTopLevelAwait(ast: any): boolean {
 
 // stamped by convertModuleSyntax, stripped by buildModuleWrapper. #56
 const ESM_SENTINEL = "/*@nodepod-esm*/\n";
+
+/**
+ * Whether a file is an ES module, going by its converted code. One without
+ * imports and exports is when its name or package says so (`byDefault`).
+ */
+function isEsModule(code: string, filename: string, byDefault = false): boolean {
+  return (
+    code.startsWith(ESM_SENTINEL) ||
+    ((filename.endsWith(".mjs") || (byDefault && !filename.endsWith(".cjs"))) && !/\bexports\b/.test(code))
+  );
+}
 
 const RE_AWAIT_WORD = /\bawait\b/;
 // `await (x)` / `await [x]` at the start of a line, outside any function:
@@ -1725,18 +1738,16 @@ function toImportNamespace(loaded: unknown): Record<string, unknown> {
   }
 
   const mod = loaded as Record<string, unknown>;
+  if (isModuleNamespace(mod)) return mod;
+
   const ns: Record<string, unknown> = {};
-  const live = isLive(mod);
-  for (const key of Object.getOwnPropertyNames(mod)) {
-    if (live) Object.defineProperty(ns, key, { get: () => mod[key], enumerable: true, configurable: true });
-    else ns[key] = mod[key];
-  }
+  for (const key of Object.getOwnPropertyNames(mod)) ns[key] = mod[key];
 
   // native import() exposes CommonJS module.exports as default. without this,
   // dynamic imports of callable CJS modules become a namespace of the function's
   // own properties (length, name, ...), so vite's react plugin passes that
   // namespace to babel as a plugin object.
-  if ((mod as any).__esModule !== true) {
+  if ((mod as any).__esModule !== true || !("default" in mod)) {
     ns.default = loaded;
     return ns;
   }
@@ -1786,7 +1797,7 @@ function makeDynamicLoader(resolver: ResolverFn): DynamicLoader {
     // the import has to settle on the spot, so it loads the synchronous way
     if (resolver.importDynamic && syncScopeDepth() === 0) {
       const { record, exports, pending } = resolver.importDynamic(specifier);
-      if (pending) return pending.then(() => toImportNamespace(record!.exports));
+      if (pending) return pending.then(() => toImportNamespace(importedFrom(record!)));
       return new SyncThenable(toImportNamespace(exports));
     }
     const exports = resolver.importSync ? resolver.importSync(specifier) : resolver(specifier);
@@ -2902,6 +2913,7 @@ function buildResolver(
       }
 
       const asyncLoader = makeDynamicLoader(childResolver);
+      if (isEsModule(processedCode!, resolved, isTypeModuleDir(dir))) startNamespace(record);
       const evaluate = (): unknown =>
         fn(
           record.exports,
@@ -3331,15 +3343,20 @@ function buildResolver(
   // modules and polyfills): how an import finds out it has to wait
   let lastLoaded: ModuleRecord | null = null;
   let lastLoadedId = "";
-  const importRecord = (id: string): { record: ModuleRecord | null; exports: unknown; pending: Promise<void> | null } => {
+  const importRecord = (
+    id: string,
+    canWait = true,
+  ): { record: ModuleRecord | null; exports: unknown; pending: Promise<void> | null } => {
     lastLoaded = null;
-    const exports = requireFrom(id, true);
+    let exports = requireFrom(id, canWait, true);
     const record = lastLoaded as ModuleRecord | null;
+    // (not when it gave something in place of the exports, see __wasmReady)
+    if (record && Object.is(exports, record.exports)) exports = importedFrom(record);
     return { record, exports, pending: record ? pendingEvaluations.get(record) ?? null : null };
   };
 
   const resolver = ((id: string): unknown => requireFrom(id, false)) as ResolverFn;
-  resolver.importSync = (id: string): unknown => requireFrom(id, false, true);
+  resolver.importSync = (id: string): unknown => importRecord(id, false).exports;
 
   resolver.preloadImports = (specifiers: string[]): Promise<void> | null => {
     let waits: Promise<void>[] | null = null;
@@ -3349,7 +3366,7 @@ function buildResolver(
     }
     return waits && Promise.all(waits).then(() => {});
   };
-  if (!deAsyncImports) resolver.importDynamic = importRecord;
+  if (!deAsyncImports) resolver.importDynamic = (id) => importRecord(id);
   if (asyncImports) {
     resolver.esm = (id: string): unknown => {
       const { exports, pending } = importRecord(id);
@@ -3387,7 +3404,7 @@ function buildResolver(
     if (!rec || id !== lastLoadedId) return;
     const own = passesOn ? (resolver._ownerRecord?.exports as object) ?? null : null;
     if (rec.loaded) {
-      followExports(rec.exports, update, own);
+      followExports(importedFrom(rec), update, own);
       return;
     }
     // whoever imports this module has to hear of it too
@@ -3440,11 +3457,12 @@ const pendingLiveImports = new WeakMap<
 
 // run once `mod` has finished loading
 function settleLiveImports(mod: ModuleRecord): void {
+  const exports = importedFrom(mod);
   const updates = pendingLiveImports.get(mod);
   if (!updates) return;
   pendingLiveImports.delete(mod);
-  if (mod.exports == null) return;
-  for (const update of updates) update(mod.exports);
+  if (exports == null) return;
+  for (const update of updates) update(exports);
 }
 
 // ── ScriptEngine class ──
@@ -4174,6 +4192,7 @@ export class ScriptEngine {
         throw syntaxErr;
       }
 
+      if (isEsModule(processed, filename)) startNamespace(mod);
       fn(
         mod.exports,
         resolver,
@@ -4320,6 +4339,7 @@ export class ScriptEngine {
       });
       const asyncLoader = makeDynamicLoader(resolver);
       const fn = (0, eval)(wrapper);
+      if (isEsModule(processed, filename)) startNamespace(mod);
       const evaluating = runModuleBody(
         () =>
           fn(

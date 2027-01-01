@@ -19,9 +19,6 @@ interface Importer {
 
 const importersOf = new WeakMap<object, Importer[]>();
 
-/** Whether the values of a module's exports may still change. */
-export const isLive = (exports: unknown): boolean => importersOf.has(exports as object);
-
 export function makeLive(exports: object): Importer[] {
   let importers = importersOf.get(exports);
   if (!importers) importersOf.set(exports, (importers = []));
