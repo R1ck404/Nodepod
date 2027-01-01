@@ -1,5 +1,6 @@
 // TCP / net polyfill -- all networking is simulated, no real kernel sockets
 
+import { asyncDisposeSymbol } from "../helpers/dispose-symbols.js";
 import { EventEmitter, type EventHandler } from "./events.js";
 import { Duplex } from "./stream.js";
 import { Buffer } from "./buffer.js";
@@ -419,7 +420,7 @@ TcpServer.prototype._addConnection = function _addConnection(sock: TcpSocket): v
   this.emit("connection", sock);
 };
 
-Object.defineProperty(TcpServer.prototype, Symbol.asyncDispose ?? Symbol.for("nodejs.asyncDispose"), {
+Object.defineProperty(TcpServer.prototype, asyncDisposeSymbol, {
   value(this: TcpServer): Promise<void> {
     return new Promise((resolve, reject) => this.close((error) => (error ? reject(error) : resolve())));
   },

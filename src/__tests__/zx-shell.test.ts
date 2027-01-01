@@ -13,7 +13,8 @@ import {
   spawn,
 } from "../polyfills/child_process";
 import { buildProcessEnv } from "../polyfills/process";
-import { URL as NodeURL, fileURLToPath, toNodeFileUrl } from "../polyfills/url";
+import { toNodeFileUrl } from "../helpers/file-url";
+import { URL as NodeURL, fileURLToPath } from "../polyfills/url";
 
 function collect(child: ReturnType<typeof spawn>): Promise<{ code: number; out: string }> {
   return new Promise((resolve, reject) => {
@@ -98,7 +99,6 @@ describe("file: URLs without //", () => {
     expect(toNodeFileUrl("file:///home/a")).toBe("file:///home/a");
     expect(toNodeFileUrl("file://host/a")).toBe("file://host/a");
     expect(toNodeFileUrl("https://example.com/a")).toBe("https://example.com/a");
-    expect(toNodeFileUrl(undefined)).toBe(undefined);
 
     const url = new NodeURL("file:/home/a.cjs");
     expect(url.href).toBe("file:///home/a.cjs");

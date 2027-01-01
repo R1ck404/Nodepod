@@ -11,6 +11,22 @@ type StreamClass = new (options?: object) => any;
 
 const nothing = () => {};
 
+/** What `stream/web` has, as far as the browser has it. */
+export function webStreamClasses(): Record<string, unknown> {
+  const found: Record<string, unknown> = {};
+  for (const name of [
+    "ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamBYOBReader", "ReadableStreamBYOBRequest",
+    "ReadableByteStreamController", "ReadableStreamDefaultController", "TransformStream",
+    "TransformStreamDefaultController", "WritableStream", "WritableStreamDefaultController",
+    "WritableStreamDefaultWriter", "ByteLengthQueuingStrategy", "CountQueuingStrategy", "TextEncoderStream",
+    "TextDecoderStream", "CompressionStream", "DecompressionStream",
+  ]) {
+    const value = (globalThis as unknown as Record<string, unknown>)[name];
+    if (value) found[name] = value;
+  }
+  return found;
+}
+
 /** Calls `callback` when the stream is done: with what a web stream says is wrong. */
 function whenDone(stream: any, callback: (error?: Error | null) => void): void {
   const cleanup = endOfStream(stream, null, (error) => {

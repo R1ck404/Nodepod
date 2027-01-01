@@ -573,8 +573,13 @@ export const constants = Object.freeze({
 /*  Default export                                                     */
 /* ------------------------------------------------------------------ */
 
+export function createScript(code: string, options?: ConstructorParameters<typeof Script>[1]): Script {
+  return new Script(code, options);
+}
+
 export default {
   Script,
+  createScript,
   createContext,
   isContext,
   runInThisContext,

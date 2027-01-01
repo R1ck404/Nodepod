@@ -45,7 +45,7 @@ function removeTree(vol: MemoryVolume, root: string): void {
 /** Returns safe absolute path if relative stays inside destDir, else null (zip-slip guard). */
 export function safeJoin(destDir: string, relative: string): string | null {
   const base = path.normalize(destDir).replace(/\/+$/, "");
-  const abs = path.normalize(path.join(base, relative));
+  const abs = path.join(base, relative).replace(/(?<=.)\/+$/, "");
   if (abs === base) return abs;
   if (abs.startsWith(base + "/")) return abs;
   return null;

@@ -14,7 +14,7 @@ describe("disposeAllTimers", () => {
     const immediate = setImmediate(() => {});
     await new Promise<void>((resolve) => setImmediate(() => resolve()));
     const close = vi.spyOn(immediate._handle, "close");
-    expect(immediate._fired).toBe(true);
+    expect(immediate._destroyed).toBe(true);
     disposeAllTimers();
     expect(close).not.toHaveBeenCalled();
   });

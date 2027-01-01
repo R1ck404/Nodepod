@@ -95,6 +95,7 @@ export function setChildProcessPolyfill(mod: any): void {
   _initShellExec = mod.initShellExec;
 }
 import { getProxyInstance } from "./request-proxy.js";
+import { webStreamClasses } from "./helpers/stream-web.js";
 import * as watcherPolyfill from "./polyfills/chokidar.js";
 import * as wsPolyfill from "./polyfills/ws.js";
 import * as macEventsPolyfill from "./polyfills/fsevents.js";
@@ -1940,7 +1941,7 @@ const REQUIRE_FIRST_PACKAGES: ReadonlySet<string> = new Set(["svelte"]);
 
 // ── Core module registry ──
 const CORE_MODULES: Record<string, unknown> = {
-  path: pathPolyfill,
+  path: pathPolyfill.posix,
   http: shallowCopy(httpPolyfill as unknown as Record<string, unknown>),
   https: shallowCopy(httpsPolyfill as unknown as Record<string, unknown>),
   net: tcpPolyfill,
@@ -2028,18 +2029,12 @@ const CORE_MODULES: Record<string, unknown> = {
   // native packages (lightningcss, tailwindcss/oxide, rolldown, @node-rs/*) load via generic WASM fallback, no hardcoded polyfills
   sys: helpersPolyfill,
   "util/types": helpersPolyfill.types,
-  "path/posix": pathPolyfill,
+  "path/posix": pathPolyfill.posix,
   "path/win32": pathPolyfill.win32,
   "timers/promises": timersPromises,
   "stream/promises": streamPromises,
   "zlib/promises": zlibPolyfill.promises,
-  "stream/web": {
-    ReadableStream: globalThis.ReadableStream,
-    WritableStream: globalThis.WritableStream,
-    TransformStream: globalThis.TransformStream,
-    ByteLengthQueuingStrategy: globalThis.ByteLengthQueuingStrategy,
-    CountQueuingStrategy: globalThis.CountQueuingStrategy,
-  },
+  "stream/web": webStreamClasses(),
   "stream/consumers": {
     async arrayBuffer(stream: any): Promise<ArrayBuffer> {
       const chunks: Uint8Array[] = [];
@@ -2422,11 +2417,16 @@ function buildResolver(
       }
       return null;
     };
+    // a name can end in a slash: require("punycode/"), "main": "./lib/"
+    const inside = (dir: string, name: string): string => {
+      const path = pathPolyfill.join(dir, name);
+      return path.length > 1 && path.endsWith("/") ? path.slice(0, -1) : path;
+    };
     const tryIndex = (dir: string): string | null => firstFile(dir === "/" ? dir : dir + "/", INDEX_FILES);
     const tryDirectory = (dir: string): string | null => {
       const main = readManifest(pathPolyfill.join(dir, "package.json"))?.main;
       if (main && typeof main === "string") {
-        const path = pathPolyfill.join(dir, main);
+        const path = inside(dir, main);
         const kind = kindOf(path);
         if (kind === "file") return path;
         const found = firstFile(path, MAIN_FIELD_EXTENSIONS) ?? (kind === "directory" ? tryIndex(path) : null);
@@ -2531,7 +2531,7 @@ function buildResolver(
             try {
               const resolved = resolveExports(manifest, subpath, conds);
               if (resolved?.length) {
-                const full = pathPolyfill.join(pkgRoot, resolved[0]);
+                const full = inside(pkgRoot, resolved[0]);
                 const found = tryFile(full);
                 if (found) {
                   if (found.endsWith(".cjs")) {
@@ -2565,13 +2565,13 @@ function buildResolver(
           // anything else.
           for (const entry of [manifest.main, "index.js", manifest.module, manifest.browser]) {
             if (typeof entry !== "string") continue;
-            const found = tryFile(pathPolyfill.join(pkgRoot, entry));
+            const found = tryFile(inside(pkgRoot, entry));
             if (found) return found;
           }
         }
       }
 
-      const directPath = pathPolyfill.join(nmDir, moduleId);
+      const directPath = inside(nmDir, moduleId);
       return tryFile(directPath);
     };
 
@@ -3749,36 +3749,8 @@ export class ScriptEngine {
       });
     }
 
-    // bundlers (rolldown, rollup, Vite) prefix virtual module paths with null bytes (\0module, %00module), but Chrome's URL constructor rejects those — sanitize while keeping the virtual semantics
-    // Chrome also reads `file:/abs` as host "abs": parse file: URLs like node
-    if (!(globalThis.URL as any).__nodepodPatched) {
-      const OrigURL = globalThis.URL;
-      const PatchedURL = function URL(this: any, url: string, base?: string) {
-        url = urlPolyfill.toNodeFileUrl(url);
-        base = urlPolyfill.toNodeFileUrl(base);
-        try {
-          if (base !== undefined) return new OrigURL(url, base);
-          return new OrigURL(url);
-        } catch (e: any) {
-          if (typeof url === "string" && (url.includes("%00") || url.includes("\0"))) {
-            const sanitized = url
-              .replace(/%00/g, "__v_nul__")
-              .replace(/\0/g, "__v_nul__")
-              // file:// absolute paths need three slashes
-              .replace(/^file:\/\/([^/])/, "file:///$1");
-            if (base !== undefined) return new OrigURL(sanitized, base);
-            return new OrigURL(sanitized);
-          }
-          throw e;
-        }
-      } as any;
-      PatchedURL.prototype = OrigURL.prototype;
-      PatchedURL.createObjectURL = OrigURL.createObjectURL?.bind(OrigURL);
-      PatchedURL.revokeObjectURL = OrigURL.revokeObjectURL?.bind(OrigURL);
-      PatchedURL.canParse = (OrigURL as any).canParse?.bind(OrigURL);
-      (PatchedURL as any).__nodepodPatched = true;
-      (globalThis as any).URL = PatchedURL;
-    }
+    // one class for programs: URL and require("url").URL
+    globalThis.URL = urlPolyfill.URL;
 
     // Browsers disallow sync WebAssembly.Module() for >8MB buffers — serve from cache
     if (

@@ -4,14 +4,20 @@
 // the timer is cleared. script-engine's globalThis patch routes through
 // here too, so `node:timers` and bare setTimeout share the same path.
 
-import { invalidArgType, outOfRange } from "../helpers/argument-errors.js";
-import { withName } from "../helpers/class-names.js";
 import {
-  getRegistry,
-  isExitSentinel,
-  type Handle,
-  type HandleType,
-} from "../helpers/event-loop.js";
+  invalidArgType,
+  nodeError,
+  outOfRange,
+  requireBoolean,
+  requireFunction,
+  requireNumber,
+  requireObject,
+  requireSignal,
+} from "../helpers/argument-errors.js";
+import { nameClasses } from "../helpers/class-names.js";
+import { disposeSymbol } from "../helpers/dispose-symbols.js";
+import { getRegistry, isExitSentinel, type Handle } from "../helpers/event-loop.js";
+import { abortError, onAbort } from "../helpers/stream-checks.js";
 
 // keep references to the raw browser timer functions. captured at import
 // so later patches of globalThis.setTimeout don't recurse through us.
@@ -20,37 +26,19 @@ const _rawSetInterval = globalThis.setInterval.bind(globalThis);
 const _rawClearTimeout = globalThis.clearTimeout.bind(globalThis);
 const _rawClearInterval = globalThis.clearInterval.bind(globalThis);
 
+type Callback = (...args: any[]) => unknown;
+
 // tracked timers so process teardown can cancel the underlying browser ids.
 // closeAll() only drops registry handles; without this, intervals keep firing
 // in persistent shell workers after Ctrl+C.
-const _activeTimers = new Set<TimeoutLike>();
+const _activeTimers = new Set<Timeout | Immediate>();
 
-function trackTimer(timer: TimeoutLike): void {
-  _activeTimers.add(timer);
-}
-
-function untrackTimer(timer: TimeoutLike): void {
-  _activeTimers.delete(timer);
-}
+// the timers somebody asked the number of: clearTimeout() takes that as well
+const _timersById = new Map<number, Timeout>();
 
 /** Cancel every tracked timer. Called from child_process cleanup on exit/abort. */
 export function disposeAllTimers(): void {
-  for (const timer of Array.from(_activeTimers)) {
-    if (timer._isInterval) {
-      _rawClearInterval(timer._id);
-    } else {
-      const id = timer._id as unknown;
-      if (id && typeof id === "object" && "cleared" in (id as object)) {
-        (id as ImmediateEntry).cleared = true;
-      } else {
-        _rawClearTimeout(timer._id);
-      }
-    }
-    timer._handle.close();
-    timer._fired = true;
-    if (timer instanceof Timeout) timer._cleared = true;
-  }
-  _activeTimers.clear();
+  for (const timer of Array.from(_activeTimers)) timer._cancel();
 }
 
 // node's TIMEOUT_MAX = 2^31 - 1. anything outside [1, TIMEOUT_MAX] (NaN,
@@ -59,64 +47,68 @@ export function disposeAllTimers(): void {
 const TIMEOUT_MAX = 2147483647;
 
 function normalizeDelay(ms: unknown): number {
-  const n = typeof ms === "number" ? ms : Number(ms);
-  if (!Number.isFinite(n) || n < 1) return 1;
-  if (n > TIMEOUT_MAX) return 1;
-  return n;
+  const n = Number(ms);
+  return n >= 1 && n <= TIMEOUT_MAX ? Math.trunc(n) : 1;
 }
 
-export interface TimeoutLike {
-  _id: ReturnType<typeof _rawSetTimeout>;
+export class Timeout {
+  _idleTimeout: number;
+  _onTimeout: Callback | null;
+  _timerArgs: unknown[];
+  _repeat: number | null;
+  _destroyed = false;
   _handle: Handle;
-  _isInterval: boolean;
-  _fired: boolean;
-  ref(): TimeoutLike;
-  unref(): TimeoutLike;
-  hasRef(): boolean;
-  refresh(): TimeoutLike;
-  [Symbol.toPrimitive](): number;
-}
-
-// the timer object: node's Timeout, methods on the prototype instead of a
-// set of closures per timer (debounces and heartbeats create many)
-class Timeout implements TimeoutLike {
-  _id!: ReturnType<typeof _rawSetTimeout>;
-  _handle: Handle;
-  _isInterval: boolean;
-  _fired = false;
-  // set by clearTimeout/clearInterval: a cleared timer stays dead, even on
-  // refresh(); a timer that merely fired can be re-armed
-  _cleared = false;
+  private _raw: ReturnType<typeof _rawSetTimeout>;
+  private _number = 0;
   // the ref state the user asked for, kept across a refresh() re-arm (a
   // closed handle always reads as unrefed)
-  _wantRef = true;
-  _callback: (...args: unknown[]) => void;
-  _args: unknown[];
-  _ms: number;
+  private _wantRef: boolean;
 
-  constructor(
-    handle: Handle,
-    callback: (...args: unknown[]) => void,
-    ms: number,
-    args: unknown[],
-    isInterval: boolean,
-  ) {
-    this._handle = handle;
-    this._isInterval = isInterval;
-    this._callback = callback;
-    this._args = args;
-    this._ms = ms;
+  constructor(callback: Callback, ms: unknown, args: unknown[], isInterval: boolean, isRef = true) {
+    this._idleTimeout = normalizeDelay(ms);
+    this._onTimeout = callback;
+    this._timerArgs = args;
+    this._repeat = isInterval ? this._idleTimeout : null;
+    this._wantRef = isRef;
+    this._handle = getRegistry().register(isInterval ? "Interval" : "Timeout", { refed: isRef });
+    this._raw = this._start();
+  }
+
+  private _start(): ReturnType<typeof _rawSetTimeout> {
+    _activeTimers.add(this);
+    // (the browser hands the extra argument to the callback)
+    return this._repeat ? _rawSetInterval(fireTimeout, this._idleTimeout, this) : _rawSetTimeout(fireTimeout, this._idleTimeout, this);
+  }
+
+  private _stop(): void {
+    if (this._repeat) _rawClearInterval(this._raw);
+    else _rawClearTimeout(this._raw);
+  }
+
+  /** It won't fire any more, unless refresh() starts it again. */
+  _finish(): void {
+    this._destroyed = true;
+    this._handle.close();
+    _activeTimers.delete(this);
+    if (this._number) _timersById.delete(this._number);
+  }
+
+  /** It stays dead, even on refresh(). */
+  _cancel(): void {
+    this._stop();
+    this._onTimeout = null;
+    this._finish();
   }
 
   ref(): this {
     this._wantRef = true;
-    if (!this._fired) this._handle.ref();
+    this._handle?.ref();
     return this;
   }
 
   unref(): this {
     this._wantRef = false;
-    this._handle.unref();
+    this._handle?.unref();
     return this;
   }
 
@@ -128,79 +120,60 @@ class Timeout implements TimeoutLike {
   // any pending fire. undici, ws heartbeats, node-fetch, socket.io and many
   // others rely on this; a no-op here breaks those libraries silently.
   refresh(): this {
-    if (this._cleared) return this;
-    if (this._isInterval) {
-      if (this._handle.closed) return this;
-      _rawClearInterval(this._id);
-      this._id = _rawSetInterval(fireTimeout, this._ms, this);
-    } else {
-      _rawClearTimeout(this._id);
-      // refresh resurrects a one-shot Timeout that already fired (common:
-      // a heartbeat calling this.refresh() from its own callback). Firing
-      // closed its handle, so register a fresh one for the loop to count.
-      if (this._fired || this._handle.closed) {
-        this._fired = false;
-        this._handle = getRegistry().register(this._handle.type);
-        if (!this._wantRef) this._handle.unref();
-        trackTimer(this);
-      }
-      this._id = _rawSetTimeout(fireTimeout, this._ms, this);
+    if (!this._onTimeout) return this;
+    this._stop();
+    // refresh resurrects a one-shot Timeout that already fired (common:
+    // a heartbeat calling this.refresh() from its own callback). Firing
+    // closed its handle, so register a fresh one for the loop to count.
+    if (this._handle.closed) {
+      this._destroyed = false;
+      this._handle = getRegistry().register(this._handle.type, { refed: this._wantRef });
+      if (this._number) _timersById.set(this._number, this);
     }
+    this._raw = this._start();
+    return this;
+  }
+
+  close(): this {
+    clearTimeout(this);
     return this;
   }
 
   [Symbol.toPrimitive](): number {
-    return this._id as unknown as number;
+    if (!this._number) {
+      // (the browser's own numbers, so none of its timers has the same)
+      this._number = Number(this._raw);
+      if (!this._destroyed) _timersById.set(this._number, this);
+    }
+    return this._number;
   }
 }
 
-function fireTimeout(self: Timeout): void {
-  if (!self._isInterval) {
-    self._fired = true;
-    self._handle.close();
-    untrackTimer(self);
-  }
-  const callback = self._callback;
+function fireTimeout(timer: Timeout): void {
+  const callback = timer._onTimeout;
+  if (!callback) return;
+  if (!timer._repeat) timer._finish();
+  call(timer, callback, timer._timerArgs);
+}
+
+// A promise that the callback returns isn't looked at, as in node: when it's
+// rejected and nobody handles that, it's an unhandled rejection. But an async
+// callback that called process.exit() is no error. In a browser the process
+// ignores that rejection; outside one (the Node host) it has to happen here.
+const ignoresExitItself = typeof globalThis.addEventListener === "function";
+
+function call(timer: Timeout | Immediate, callback: Callback, args: unknown[]): void {
   try {
-    // widen the declared void return so we can duck-type async callbacks.
-    // setTimeout(async () => {...}) returns a Promise and plenty of user
-    // code depends on that even though node's types say void.
-    const r: unknown = callback(...self._args);
-    // if the callback is async, a process.exit() inside it becomes a
-    // Promise rejection, not a sync throw, so the try/catch below can't
-    // see it. filter the sentinel out of the rejection path to match
-    // node (process.exit inside a timer doesn't surface as an unhandled
-    // rejection). other rejections propagate normally.
-    if (r && typeof (r as { then?: unknown }).then === "function") {
-      (r as Promise<unknown>).then(undefined, (e: unknown) => {
-        if (isExitSentinel(e)) return;
-        // re-raise on the next microtask so it reaches the global
-        // unhandledrejection handler, same as node.
-        queueMicrotask(() => { throw e as Error; });
+    // (functions can have an `apply` of their own)
+    const result = Reflect.apply(callback, timer, args);
+    if (!ignoresExitItself && result instanceof Promise) {
+      result.then(undefined, (e: unknown) => {
+        if (!isExitSentinel(e)) throw e;
       });
     }
   } catch (e) {
-    if (isExitSentinel(e)) return;
-    throw e;
+    if (!isExitSentinel(e)) throw e;
   }
-}
-
-function makeTimeout(
-  kind: HandleType,
-  callback: (...args: unknown[]) => void,
-  msRaw: number,
-  args: unknown[],
-  isInterval: boolean,
-): TimeoutLike {
-  const ms = normalizeDelay(msRaw);
-  const handle = getRegistry().register(kind);
-  const self = new Timeout(handle, callback, ms, args, isInterval);
-  // (the browser hands the extra argument to the callback)
-  self._id = isInterval
-    ? _rawSetInterval(fireTimeout, ms, self)
-    : _rawSetTimeout(fireTimeout, ms, self);
-  trackTimer(self);
-  return self;
 }
 
 // setImmediate approximation of node's check phase. node runs setImmediate
@@ -211,15 +184,56 @@ function makeTimeout(
 // a flush run in the next cycle, not the current one, which preserves the
 // scheduling order without collapsing into setTimeout(0).
 
-interface ImmediateEntry {
-  handle: Handle;
-  timer: TimeoutLike;
-  cb: (...args: unknown[]) => void;
-  args: unknown[];
-  cleared: boolean;
+export class Immediate {
+  _onImmediate: Callback | null;
+  _argv: unknown[];
+  _destroyed = false;
+  _handle: Handle;
+
+  constructor(callback: Callback, args: unknown[], isRef = true) {
+    this._onImmediate = callback;
+    this._argv = args;
+    this._handle = getRegistry().register("Immediate", { refed: isRef });
+    _activeTimers.add(this);
+    _immediateQueue.push(this);
+    if (!_immediateScheduled) {
+      _immediateScheduled = true;
+      _scheduleCheck();
+    }
+  }
+
+  _cancel(): void {
+    this._destroyed = true;
+    this._onImmediate = null;
+    this._handle.close();
+    _activeTimers.delete(this);
+  }
+
+  ref(): this {
+    this._handle.ref();
+    return this;
+  }
+
+  unref(): this {
+    this._handle.unref();
+    return this;
+  }
+
+  hasRef(): boolean {
+    return this._handle.refed;
+  }
 }
 
-const _immediateQueue: ImmediateEntry[] = [];
+for (const Type of [Timeout, Immediate]) {
+  Object.defineProperty(Type.prototype, disposeSymbol, {
+    value: function (this: Timeout | Immediate) { this._cancel(); },
+    configurable: true,
+    writable: true,
+  });
+}
+nameClasses({ Timeout, Immediate });
+
+const _immediateQueue: Immediate[] = [];
 let _immediateScheduled = false;
 
 // MessageChannel is the "check" trampoline. falls back to queueMicrotask
@@ -251,22 +265,14 @@ function _flushImmediates(): void {
   _immediateScheduled = false;
   // snapshot: entries added during flush run in the next cycle
   const batch = _immediateQueue.splice(0);
-  for (const entry of batch) {
-    if (entry.cleared) continue;
-    entry.timer._fired = true;
-    untrackTimer(entry.timer);
-    entry.handle.close();
+  for (const immediate of batch) {
+    const callback = immediate._onImmediate;
+    if (!callback) continue;
+    immediate._cancel();
     try {
-      const r: unknown = entry.cb(...entry.args);
-      if (r && typeof (r as { then?: unknown }).then === "function") {
-        (r as Promise<unknown>).then(undefined, (e: unknown) => {
-          if (isExitSentinel(e)) return;
-          queueMicrotask(() => { throw e as Error; });
-        });
-      }
+      call(immediate, callback, immediate._argv);
     } catch (e) {
-      if (isExitSentinel(e)) continue;
-      // surface other throws as unhandled errors like node does
+      // surface throws as uncaught errors like node does, and go on
       queueMicrotask(() => { throw e as Error; });
     }
   }
@@ -276,237 +282,142 @@ function _flushImmediates(): void {
   }
 }
 
-function makeImmediate(
-  cb: (...args: unknown[]) => void,
-  args: unknown[],
-): TimeoutLike {
-  const handle = getRegistry().register("Immediate");
-  const self = {} as TimeoutLike;
-  const entry: ImmediateEntry = { handle, timer: self, cb, args, cleared: false };
-  self._isInterval = false;
-  self._fired = false;
-  self._handle = handle;
-  // no raw timer id here, stash the entry pointer for clearImmediate
-  self._id = entry as unknown as ReturnType<typeof _rawSetTimeout>;
-  trackTimer(self);
-  self.ref = () => {
-    if (!entry.cleared) handle.ref();
-    return self;
-  };
-  self.unref = () => {
-    handle.unref();
-    return self;
-  };
-  self.hasRef = () => handle.refed;
-  self.refresh = () => self; // setImmediate handles have no meaningful refresh
-  self[Symbol.toPrimitive] = () => 0 as number;
-  _immediateQueue.push(entry);
-  if (!_immediateScheduled) {
-    _immediateScheduled = true;
-    _scheduleCheck();
+export function setTimeout(callback: Callback, ms?: number, ...args: unknown[]): Timeout {
+  requireFunction(callback, "callback");
+  return new Timeout(callback, ms, args, false);
+}
+
+export function setInterval(callback: Callback, ms?: number, ...args: unknown[]): Timeout {
+  requireFunction(callback, "callback");
+  return new Timeout(callback, ms, args, true);
+}
+
+export function setImmediate(callback: Callback, ...args: unknown[]): Immediate {
+  requireFunction(callback, "callback");
+  return new Immediate(callback, args);
+}
+
+/** Takes the object or its number, of any kind of timer. */
+export function clearTimeout(timer: unknown): void {
+  if (timer instanceof Timeout || timer instanceof Immediate) timer._cancel();
+  else if (typeof timer === "number" || typeof timer === "string") {
+    const known = _timersById.get(Number(timer));
+    if (known) known._cancel();
+    // the number of a timer that the browser itself made
+    else _rawClearTimeout(Number(timer));
   }
-  return self;
 }
 
-withName("Timeout", Timeout);
-
-export function setTimeout(
-  callback: (...args: unknown[]) => void,
-  ms?: number,
-  ...args: unknown[]
-): TimeoutLike {
-  return makeTimeout("Timeout", callback, ms ?? 0, args, false);
+export function clearInterval(timer: unknown): void {
+  clearTimeout(timer);
 }
 
-export function setInterval(
-  callback: (...args: unknown[]) => void,
-  ms?: number,
-  ...args: unknown[]
-): TimeoutLike {
-  return makeTimeout("Interval", callback, ms ?? 0, args, true);
+export function clearImmediate(immediate: unknown): void {
+  if (immediate instanceof Immediate) immediate._cancel();
 }
 
-export function setImmediate(
-  callback: (...args: unknown[]) => void,
-  ...args: unknown[]
-): TimeoutLike {
-  return makeImmediate(callback, args);
+interface PromiseOptions {
+  signal?: AbortSignal;
+  ref?: boolean;
 }
 
-export function clearTimeout(t: unknown): void {
-  if (t && typeof t === "object" && "_id" in t && "_handle" in t) {
-    const timer = t as TimeoutLike;
-    untrackTimer(timer);
-    if (timer instanceof Timeout) timer._cleared = true;
-    // setImmediate handles use the ImmediateEntry as _id; detect and mark
-    const id = timer._id as unknown;
-    if (id && typeof id === "object" && "cleared" in (id as object)) {
-      (id as ImmediateEntry).cleared = true;
-    } else {
-      _rawClearTimeout(timer._id);
+function checkOptions(options: PromiseOptions): void {
+  requireObject(options, "options");
+  requireSignal(options.signal, "options.signal");
+  if (options.ref !== undefined) requireBoolean(options.ref, "options.ref");
+}
+
+/** Resolves with `value` when the timer that `start` makes has fired, unless the signal stops it. */
+function timerPromise<T>(
+  options: PromiseOptions,
+  value: T,
+  start: (done: (value: T) => void, isRef?: boolean) => Timeout | Immediate,
+): Promise<T> {
+  const { signal, ref } = options;
+  if (signal?.aborted) return Promise.reject(abortError(signal.reason));
+  return new Promise((resolve, reject) => {
+    const timer = start((result) => {
+      stopWaiting?.();
+      resolve(result);
+    }, ref);
+    const stopWaiting = signal && onAbort(signal, () => {
+      timer._cancel();
+      reject(abortError(signal.reason));
+    });
+  });
+}
+
+// (an async function: what's wrong with the arguments is a rejection)
+async function timeoutPromise<T = void>(ms?: number, value?: T, options: PromiseOptions = {}): Promise<T> {
+  if (ms !== undefined) requireNumber(ms, "delay");
+  checkOptions(options);
+  return timerPromise(options, value as T, (done, isRef) => new Timeout(done, ms, [value], false, isRef));
+}
+
+async function immediatePromise<T = void>(value?: T, options: PromiseOptions = {}): Promise<T> {
+  checkOptions(options);
+  return timerPromise(options, value as T, (done, isRef) => new Immediate(done, [value], isRef));
+}
+
+/** Gives the value for every tick, those that passed while nobody asked too. */
+async function* intervalIterator<T = void>(ms?: number, value?: T, options: PromiseOptions = {}): AsyncGenerator<T, void> {
+  if (ms !== undefined) requireNumber(ms, "delay");
+  checkOptions(options);
+  const { signal, ref } = options;
+  if (signal?.aborted) throw abortError(signal.reason);
+  let ticks = 0;
+  let wake: (() => void) | undefined;
+  const interval = new Timeout(() => {
+    ticks++;
+    wake?.();
+  }, ms, [], true, ref);
+  const stopWaiting = signal && onAbort(signal, () => {
+    interval._cancel();
+    wake?.();
+  });
+  try {
+    while (!signal?.aborted) {
+      if (ticks === 0) await new Promise<void>((resolve) => { wake = resolve; });
+      for (; ticks > 0; ticks--) yield value as T;
     }
-    timer._handle.close();
-    return;
+    throw abortError(signal.reason);
+  } finally {
+    interval._cancel();
+    stopWaiting?.();
   }
-  // plain numeric id passthrough (legacy code paths)
-  _rawClearTimeout(t as number);
 }
 
-export function clearInterval(t: unknown): void {
-  if (t && typeof t === "object" && "_id" in t && "_handle" in t) {
-    const timer = t as TimeoutLike;
-    untrackTimer(timer);
-    if (timer instanceof Timeout) timer._cleared = true;
-    _rawClearInterval(timer._id);
-    timer._handle.close();
-    return;
+const schedulers = new WeakSet<object>();
+
+class Scheduler {
+  constructor() {
+    throw nodeError(TypeError, "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor");
   }
-  _rawClearInterval(t as number);
+  yield(): Promise<void> {
+    requireScheduler(this);
+    return immediatePromise();
+  }
+  wait(delay: number, options?: PromiseOptions): Promise<void> {
+    requireScheduler(this);
+    return timeoutPromise(delay, undefined, options);
+  }
+}
+nameClasses({ Scheduler });
+
+function requireScheduler(value: object): void {
+  if (!schedulers.has(value)) {
+    throw nodeError(TypeError, "ERR_INVALID_THIS", 'Value of "this" must be of type Scheduler');
+  }
 }
 
-export function clearImmediate(t: unknown): void {
-  // clearTimeout handles the ImmediateEntry path. kept as a separate export
-  // for consumers that pattern-match on the name.
-  clearTimeout(t);
-}
+const scheduler: Scheduler = Object.create(Scheduler.prototype);
+schedulers.add(scheduler);
 
-// timers/promises API. each awaited call owns a Handle for the life of the
-// Promise. aborted promises release via the abort path.
 export const promises = {
-  setTimeout: (ms: number, value?: unknown, opts?: { signal?: AbortSignal }) =>
-    new Promise((resolve, reject) => {
-      const handle = getRegistry().register("Timeout");
-      const id = _rawSetTimeout(() => {
-        handle.close();
-        resolve(value);
-      }, normalizeDelay(ms));
-      if (opts?.signal) {
-        if (opts.signal.aborted) {
-          _rawClearTimeout(id);
-          handle.close();
-          reject(new DOMException("The operation was aborted", "AbortError"));
-          return;
-        }
-        opts.signal.addEventListener(
-          "abort",
-          () => {
-            _rawClearTimeout(id);
-            handle.close();
-            reject(new DOMException("The operation was aborted", "AbortError"));
-          },
-          { once: true },
-        );
-      }
-    }),
-
-  // Node's timers/promises.setInterval returns an async iterable that yields
-  // on each tick (optionally a fixed value). AbortSignal stops the loop.
-  setInterval: (ms?: number, value?: unknown, opts?: { signal?: AbortSignal }) => {
-    const delay = normalizeDelay(ms ?? 0);
-    const signal = opts?.signal;
-    return {
-      [Symbol.asyncIterator](): AsyncIterator<unknown> {
-        let timer: TimeoutLike | null = null;
-        let pending: {
-          resolve: (r: IteratorResult<unknown>) => void;
-          reject: (e: unknown) => void;
-        } | null = null;
-        let done = false;
-
-        const finish = (err?: unknown) => {
-          done = true;
-          if (timer) {
-            clearInterval(timer);
-            timer = null;
-          }
-          if (pending) {
-            const p = pending;
-            pending = null;
-            if (err) p.reject(err);
-            else p.resolve({ value: undefined, done: true });
-          }
-        };
-
-        if (signal) {
-          if (signal.aborted) {
-            return {
-              next: () =>
-                Promise.reject(
-                  new DOMException("The operation was aborted", "AbortError"),
-                ),
-              return: () => Promise.resolve({ value: undefined, done: true }),
-            };
-          }
-          signal.addEventListener(
-            "abort",
-            () => {
-              finish(new DOMException("The operation was aborted", "AbortError"));
-            },
-            { once: true },
-          );
-        }
-
-        timer = setInterval(() => {
-          if (pending) {
-            const p = pending;
-            pending = null;
-            p.resolve({ value, done: false });
-          }
-        }, delay);
-
-        return {
-          next() {
-            if (done) {
-              return Promise.resolve({ value: undefined, done: true });
-            }
-            if (signal?.aborted) {
-              return Promise.reject(
-                new DOMException("The operation was aborted", "AbortError"),
-              );
-            }
-            return new Promise((resolve, reject) => {
-              pending = { resolve, reject };
-            });
-          },
-          return() {
-            finish();
-            return Promise.resolve({ value: undefined, done: true });
-          },
-        };
-      },
-    };
-  },
-
-  // routes through the real check-phase queue so ordering matches setImmediate
-  setImmediate: (value?: unknown, opts?: { signal?: AbortSignal }) =>
-    new Promise((resolve, reject) => {
-      if (opts?.signal?.aborted) {
-        reject(new DOMException("The operation was aborted", "AbortError"));
-        return;
-      }
-      const im = makeImmediate(() => resolve(value), []);
-      if (opts?.signal) {
-        opts.signal.addEventListener(
-          "abort",
-          () => {
-            clearImmediate(im);
-            reject(new DOMException("The operation was aborted", "AbortError"));
-          },
-          { once: true },
-        );
-      }
-    }),
-
-  scheduler: {
-    wait: (ms: number) =>
-      new Promise((resolve) => {
-        const handle = getRegistry().register("Timeout");
-        _rawSetTimeout(() => {
-          handle.close();
-          resolve(undefined);
-        }, normalizeDelay(ms));
-      }),
-  },
+  setTimeout: timeoutPromise,
+  setImmediate: immediatePromise,
+  setInterval: intervalIterator,
+  scheduler,
 };
 
 // The functions of before Node 10, with which any object could be a timer: it
@@ -515,7 +426,7 @@ interface EnrolledItem {
   _idleTimeout?: number;
   _onTimeout?: () => void;
 }
-const _enrolled = new WeakMap<EnrolledItem, TimeoutLike>();
+const _enrolled = new WeakMap<EnrolledItem, Timeout>();
 
 export function enroll(item: EnrolledItem, msecs: number): void {
   if (typeof msecs !== "number") throw invalidArgType("msecs", "of type number", msecs);

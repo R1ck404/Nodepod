@@ -106,7 +106,7 @@ export function readWorkspacePatterns(manifest: PackageManifest): string[] {
 }
 
 export function discoverWorkspaces(volume: MemoryVolume, root = "/"): WorkspaceGraph {
-  const normalizedRoot = root === "/" ? "/" : path.normalize(root);
+  const normalizedRoot = root === "/" ? "/" : path.normalize(root).replace(/\/$/, "");
   const manifestPath = path.join(normalizedRoot, "package.json");
   if (!volume.existsSync(manifestPath)) {
     throw new Error(`Manifest not found at ${manifestPath}`);

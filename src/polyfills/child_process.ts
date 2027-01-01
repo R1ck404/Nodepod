@@ -134,6 +134,10 @@ function formatUncaught(e: unknown): string {
   return `${typeof e === "string" ? e : inspect(e)}\n`;
 }
 
+function ignoreExitRejection(event: PromiseRejectionEvent): void {
+  if (isExitSentinel(event.reason)) event.preventDefault();
+}
+
 /** And for a promise that is rejected with something else than an error. */
 function formatUnhandledRejection(reason: unknown): string {
   if (reason instanceof Error) return formatUncaught(reason);
@@ -1925,6 +1929,8 @@ export async function executeNodeBinary(
   // browser and Worker globalThis has addEventListener, node-test doesn't.
   const hasGlobalEvents = typeof (globalThis as any).addEventListener === "function";
   if (hasGlobalEvents) {
+    // (stays: an async function that called process.exit() rejects afterwards)
+    (globalThis as any).addEventListener("unhandledrejection", ignoreExitRejection);
     (globalThis as any).addEventListener("unhandledrejection", rejHandler);
     (globalThis as any).addEventListener("error", errHandler);
   }

@@ -1,264 +1,241 @@
-// stub - minimal diagnostics_channel for compatibility
+// node:diagnostics_channel: named channels on which libraries tell what they
+// do, for whoever wants to trace that. Ported from Node's lib/diagnostics_channel.js.
 
+import { invalidArgType, requireFunction } from "../helpers/argument-errors.js";
+import { nameClasses } from "../helpers/class-names.js";
 
-import { withName } from "../helpers/class-names.js";
+export type ChannelListener = (message: any, name: string | symbol) => void;
 
-export interface DiagChannel {
-  name: string;
-  readonly hasSubscribers: boolean;
-  subscribe(handler: (message: unknown, name: string) => void): void;
-  unsubscribe(handler: (message: unknown, name: string) => void): boolean;
-  publish(message: unknown): void;
+/** An AsyncLocalStorage, as far as a channel needs one. */
+interface Store {
+  run<R>(context: unknown, fn: () => R): R;
+}
+type Transform = (data: any) => unknown;
+type AnyFunction = (this: any, ...args: any[]) => any;
+
+// (the channels are kept as long as the process runs: a program has few, and
+// a subscriber must find the channel that was made before it)
+const channels = new Map<string | symbol, Channel>();
+
+// An error of a subscriber isn't the publisher's: it's an uncaught one.
+function throwLater(error: unknown): void {
+  queueMicrotask(() => { throw error; });
 }
 
-export const DiagChannel = function DiagChannel(this: any, name: string) {
-  if (!this) return;
-  this.name = name;
-  this._listeners = [];
-} as unknown as { new(name: string): DiagChannel; prototype: any };
-withName("Channel", DiagChannel);
+export class Channel {
+  name: string | symbol;
+  _subscribers: ChannelListener[] = [];
+  _stores = new Map<Store, Transform | undefined>();
 
-Object.defineProperty(DiagChannel.prototype, 'hasSubscribers', {
-  get(this: any) { return this._listeners.length > 0; },
-  configurable: true,
-});
-
-DiagChannel.prototype.subscribe = function subscribe(handler: (message: unknown, name: string) => void): void {
-  this._listeners.push(handler);
-};
-
-DiagChannel.prototype.unsubscribe = function unsubscribe(handler: (message: unknown, name: string) => void): boolean {
-  const idx = this._listeners.indexOf(handler);
-  if (idx === -1) return false;
-  this._listeners.splice(idx, 1);
-  return true;
-};
-
-DiagChannel.prototype.publish = function publish(this: any, message: unknown): void {
-  for (const handler of this._listeners) {
-    try {
-      handler(message, this.name);
-    } catch {
-      /* swallow */
-    }
-  }
-};
-
-const channels = new Map<string, DiagChannel>();
-
-export function channel(name: string): DiagChannel {
-  if (!channels.has(name)) channels.set(name, new DiagChannel(name));
-  return channels.get(name)!;
-}
-
-export function hasSubscribers(name: string): boolean {
-  return channels.get(name)?.hasSubscribers ?? false;
-}
-
-export function subscribe(
-  name: string,
-  handler: (message: unknown, name: string) => void,
-): void {
-  channel(name).subscribe(handler);
-}
-
-export function unsubscribe(
-  name: string,
-  handler: (message: unknown, name: string) => void,
-): boolean {
-  return channels.get(name)?.unsubscribe(handler) ?? false;
-}
-
-export { DiagChannel as Channel };
-
-// ---------------------------------------------------------------------------
-// TracingChannel — Node's higher-level trace API built on five sub-channels.
-// Real implementation (no AsyncLocalStorage / async_hooks needed). Semantics
-// match node:diagnostics_channel's TracingChannel for publish/subscribe and
-// for the three trace helpers (traceSync, tracePromise, traceCallback).
-// ---------------------------------------------------------------------------
-
-export interface TracingChannelSubscribers {
-  start?: (message: unknown, name: string) => void;
-  end?: (message: unknown, name: string) => void;
-  asyncStart?: (message: unknown, name: string) => void;
-  asyncEnd?: (message: unknown, name: string) => void;
-  error?: (message: unknown, name: string) => void;
-}
-
-export interface TracingChannelChannels {
-  start: DiagChannel;
-  end: DiagChannel;
-  asyncStart: DiagChannel;
-  asyncEnd: DiagChannel;
-  error: DiagChannel;
-}
-
-const TRACING_CHANNEL_EVENTS = ['start', 'end', 'asyncStart', 'asyncEnd', 'error'] as const;
-
-export class TracingChannel implements TracingChannelChannels {
-  start: DiagChannel;
-  end: DiagChannel;
-  asyncStart: DiagChannel;
-  asyncEnd: DiagChannel;
-  error: DiagChannel;
-
-  constructor(nameOrChannels: string | TracingChannelChannels) {
-    if (typeof nameOrChannels === 'string') {
-      const name = nameOrChannels;
-      this.start = channel(`tracing:${name}:start`);
-      this.end = channel(`tracing:${name}:end`);
-      this.asyncStart = channel(`tracing:${name}:asyncStart`);
-      this.asyncEnd = channel(`tracing:${name}:asyncEnd`);
-      this.error = channel(`tracing:${name}:error`);
-    } else if (nameOrChannels && typeof nameOrChannels === 'object') {
-      for (const evt of TRACING_CHANNEL_EVENTS) {
-        const ch = (nameOrChannels as TracingChannelChannels)[evt];
-        if (!ch || typeof (ch as DiagChannel).publish !== 'function') {
-          throw new TypeError(
-            `tracingChannel: channels.${evt} must be a Channel instance`,
-          );
-        }
-      }
-      this.start = nameOrChannels.start;
-      this.end = nameOrChannels.end;
-      this.asyncStart = nameOrChannels.asyncStart;
-      this.asyncEnd = nameOrChannels.asyncEnd;
-      this.error = nameOrChannels.error;
-    } else {
-      throw new TypeError(
-        'tracingChannel: argument must be a string name or an object of 5 Channel instances',
-      );
-    }
+  constructor(name: string | symbol) {
+    this.name = name;
+    channels.set(name, this);
   }
 
   get hasSubscribers(): boolean {
-    return (
-      this.start.hasSubscribers ||
-      this.end.hasSubscribers ||
-      this.asyncStart.hasSubscribers ||
-      this.asyncEnd.hasSubscribers ||
-      this.error.hasSubscribers
-    );
+    return this._subscribers.length > 0 || this._stores.size > 0;
   }
 
-  subscribe(subscribers: TracingChannelSubscribers): void {
-    for (const evt of TRACING_CHANNEL_EVENTS) {
-      const handler = subscribers[evt];
-      if (typeof handler === 'function') this[evt].subscribe(handler);
-    }
+  subscribe(subscription: ChannelListener): void {
+    requireFunction(subscription, "subscription");
+    // (a copy: publish() may be going through the list)
+    this._subscribers = [...this._subscribers, subscription];
   }
 
-  unsubscribe(subscribers: TracingChannelSubscribers): boolean {
-    let allRemoved = true;
-    for (const evt of TRACING_CHANNEL_EVENTS) {
-      const handler = subscribers[evt];
-      if (typeof handler === 'function') {
-        if (!this[evt].unsubscribe(handler)) allRemoved = false;
-      }
-    }
-    return allRemoved;
+  unsubscribe(subscription: ChannelListener): boolean {
+    const index = this._subscribers.indexOf(subscription);
+    if (index === -1) return false;
+    this._subscribers = this._subscribers.filter((_, i) => i !== index);
+    return true;
   }
 
-  traceSync<R>(
-    fn: (...a: unknown[]) => R,
-    context: Record<string, unknown> = {},
-    thisArg?: unknown,
-    ...args: unknown[]
-  ): R {
-    this.start.publish(context);
-    try {
-      const result = fn.apply(thisArg, args);
-      (context as { result?: unknown }).result = result;
-      return result;
-    } catch (err) {
-      (context as { error?: unknown }).error = err;
-      this.error.publish(context);
-      throw err;
-    } finally {
-      this.end.publish(context);
-    }
+  /** runStores() runs its function with the message, or what `transform` makes of it, in this store. */
+  bindStore(store: Store, transform?: Transform): void {
+    this._stores.set(store, transform);
   }
 
-  tracePromise<R>(
-    fn: (...a: unknown[]) => Promise<R> | R,
-    context: Record<string, unknown> = {},
-    thisArg?: unknown,
-    ...args: unknown[]
-  ): Promise<R> {
-    const onFulfilled = (result: R): R => {
-      (context as { result?: unknown }).result = result;
-      this.asyncStart.publish(context);
-      this.asyncEnd.publish(context);
-      return result;
-    };
-    const onRejected = (err: unknown): never => {
-      (context as { error?: unknown }).error = err;
-      this.error.publish(context);
-      this.asyncStart.publish(context);
-      this.asyncEnd.publish(context);
-      throw err;
-    };
-
-    this.start.publish(context);
-    try {
-      let promise = fn.apply(thisArg, args) as Promise<R> | R;
-      if (!(promise instanceof Promise)) promise = Promise.resolve(promise);
-      return (promise as Promise<R>).then(onFulfilled, onRejected);
-    } catch (err) {
-      (context as { error?: unknown }).error = err;
-      this.error.publish(context);
-      throw err;
-    } finally {
-      this.end.publish(context);
-    }
+  unbindStore(store: Store): boolean {
+    return this._stores.delete(store);
   }
 
-  traceCallback<R>(
-    fn: (...a: unknown[]) => R,
-    position: number = -1,
-    context: Record<string, unknown> = {},
-    thisArg?: unknown,
-    ...args: unknown[]
-  ): R {
-    const idx = position < 0 ? args.length + position : position;
-    const callback = args[idx];
-    if (typeof callback !== 'function') {
-      throw new TypeError('traceCallback: target argument is not a function');
-    }
-    const self = this;
-    function wrappedCallback(this: unknown, err: unknown, res: unknown): unknown {
-      if (err) {
-        (context as { error?: unknown }).error = err;
-        self.error.publish(context);
-      } else {
-        (context as { result?: unknown }).result = res;
-      }
-      self.asyncStart.publish(context);
+  publish(data: unknown): void {
+    for (const onMessage of this._subscribers) {
       try {
-        return (callback as (...a: unknown[]) => unknown).apply(this, arguments as unknown as unknown[]);
-      } finally {
-        self.asyncEnd.publish(context);
+        onMessage(data, this.name);
+      } catch (error) {
+        throwLater(error);
       }
     }
-    args[idx] = wrappedCallback;
+  }
 
-    this.start.publish(context);
-    try {
-      return fn.apply(thisArg, args);
-    } catch (err) {
-      (context as { error?: unknown }).error = err;
-      this.error.publish(context);
-      throw err;
-    } finally {
-      this.end.publish(context);
+  runStores<F extends AnyFunction>(data: unknown, fn: F, thisArg?: unknown, ...args: Parameters<F>): ReturnType<F> {
+    let run = (): ReturnType<F> => {
+      this.publish(data);
+      return Reflect.apply(fn, thisArg, args);
+    };
+    for (const [store, transform] of this._stores) {
+      const next = run;
+      run = () => {
+        let context: unknown;
+        try {
+          context = transform ? transform(data) : data;
+        } catch (error) {
+          throwLater(error);
+          return next();
+        }
+        return store.run(context, next);
+      };
     }
+    return run();
   }
 }
 
-export function tracingChannel(
-  nameOrChannels: string | TracingChannelChannels,
-): TracingChannel {
+export function channel(name: string | symbol): Channel {
+  const known = channels.get(name);
+  if (known) return known;
+  if (typeof name !== "string" && typeof name !== "symbol") {
+    throw invalidArgType("channel", "one of type string or symbol", name);
+  }
+  return new Channel(name);
+}
+
+export function subscribe(name: string | symbol, subscription: ChannelListener): void {
+  channel(name).subscribe(subscription);
+}
+
+export function unsubscribe(name: string | symbol, subscription: ChannelListener): boolean {
+  return channel(name).unsubscribe(subscription);
+}
+
+export function hasSubscribers(name: string | symbol): boolean {
+  return channels.get(name)?.hasSubscribers ?? false;
+}
+
+const TRACE_EVENTS = ["start", "end", "asyncStart", "asyncEnd", "error"] as const;
+type TraceEvent = (typeof TRACE_EVENTS)[number];
+type TraceChannels = Record<TraceEvent, Channel>;
+type TraceListeners = Partial<Record<TraceEvent, ChannelListener>>;
+type TraceContext = { result?: unknown; error?: unknown };
+
+function tracingChannelFrom(nameOrChannels: string | TraceChannels, name: TraceEvent): Channel {
+  if (typeof nameOrChannels === "string") return channel(`tracing:${nameOrChannels}:${name}`);
+  if (typeof nameOrChannels !== "object" || nameOrChannels === null) {
+    throw invalidArgType("nameOrChannels", "of type string or an instance of TracingChannel or Object", nameOrChannels);
+  }
+  const given = nameOrChannels[name];
+  if (!(given instanceof Channel)) throw invalidArgType(`nameOrChannels.${name}`, "an instance of Channel", given);
+  return given;
+}
+
+/** Five channels that together follow calls: before and after each, their callback or promise, and errors. */
+export class TracingChannel implements TraceChannels {
+  declare readonly start: Channel;
+  declare readonly end: Channel;
+  declare readonly asyncStart: Channel;
+  declare readonly asyncEnd: Channel;
+  declare readonly error: Channel;
+
+  constructor(nameOrChannels: string | TraceChannels) {
+    for (const name of TRACE_EVENTS) Object.defineProperty(this, name, { value: tracingChannelFrom(nameOrChannels, name) });
+  }
+
+  get hasSubscribers(): boolean {
+    return TRACE_EVENTS.some((name) => this[name].hasSubscribers);
+  }
+
+  subscribe(handlers: TraceListeners): void {
+    for (const name of TRACE_EVENTS) if (handlers[name]) this[name].subscribe(handlers[name]);
+  }
+
+  unsubscribe(handlers: TraceListeners): boolean {
+    let done = true;
+    for (const name of TRACE_EVENTS) {
+      if (handlers[name] && !this[name].unsubscribe(handlers[name])) done = false;
+    }
+    return done;
+  }
+
+  // Calls `fn` between 'start' and 'end', and tells about what it throws.
+  private trace<R>(context: TraceContext, call: () => R): R {
+    return this.start.runStores(context, () => {
+      try {
+        return call();
+      } catch (error) {
+        context.error = error;
+        this.error.publish(context);
+        throw error;
+      } finally {
+        this.end.publish(context);
+      }
+    });
+  }
+
+  traceSync<F extends AnyFunction>(fn: F, context: TraceContext = {}, thisArg?: unknown, ...args: Parameters<F>): ReturnType<F> {
+    if (!this.hasSubscribers) return Reflect.apply(fn, thisArg, args);
+    return this.trace(context, () => (context.result = Reflect.apply(fn, thisArg, args)) as ReturnType<F>);
+  }
+
+  tracePromise<F extends AnyFunction>(fn: F, context: TraceContext = {}, thisArg?: unknown, ...args: Parameters<F>): ReturnType<F> {
+    if (!this.hasSubscribers) return Reflect.apply(fn, thisArg, args);
+    const settled = () => {
+      this.asyncStart.publish(context);
+      this.asyncEnd.publish(context);
+    };
+    return this.trace(context, () => {
+      let promise = Reflect.apply(fn, thisArg, args);
+      if (!(promise instanceof Promise)) promise = Promise.resolve(promise);
+      return promise.then(
+        (result: unknown) => {
+          context.result = result;
+          settled();
+          return result;
+        },
+        (error: unknown) => {
+          context.error = error;
+          this.error.publish(context);
+          settled();
+          throw error;
+        },
+      );
+    });
+  }
+
+  /** `position` is that of the callback among the arguments. */
+  traceCallback<F extends AnyFunction>(
+    fn: F,
+    position = -1,
+    context: TraceContext = {},
+    thisArg?: unknown,
+    ...args: any[]
+  ): ReturnType<F> {
+    if (!this.hasSubscribers) return Reflect.apply(fn, thisArg, args);
+    const callback = args.at(position);
+    requireFunction(callback, "callback");
+    const tracing = this;
+    args.splice(position, 1, function wrappedCallback(this: unknown, ...results: unknown[]): void {
+      const [error, result] = results;
+      if (error) {
+        context.error = error;
+        tracing.error.publish(context);
+      } else {
+        context.result = result;
+      }
+      // (with the stores: what was current when the callback is called can be something else)
+      tracing.asyncStart.runStores(context, () => {
+        try {
+          return Reflect.apply(callback, this, results);
+        } finally {
+          tracing.asyncEnd.publish(context);
+        }
+      });
+    });
+    return this.trace(context, () => Reflect.apply(fn, thisArg, args));
+  }
+}
+
+nameClasses({ Channel, TracingChannel });
+
+export function tracingChannel(nameOrChannels: string | TraceChannels): TracingChannel {
   return new TracingChannel(nameOrChannels);
 }
 
@@ -266,8 +243,7 @@ export default {
   channel,
   hasSubscribers,
   subscribe,
-  unsubscribe,
   tracingChannel,
-  Channel: DiagChannel,
-  TracingChannel,
+  unsubscribe,
+  Channel,
 };

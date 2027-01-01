@@ -116,8 +116,7 @@ export const DAYS_LONG = [
 /* ------------------------------------------------------------------ */
 
 export function resolvePath(p: string, cwd: string): string {
-  if (p.startsWith("/")) return pathModule.normalize(p);
-  return pathModule.normalize(`${cwd}/${p}`);
+  return pathModule.resolve("/", cwd, p);
 }
 
 export { pathModule };

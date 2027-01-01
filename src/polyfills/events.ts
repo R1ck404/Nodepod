@@ -2,6 +2,7 @@
 // EventEmitter.call(this) and Object.create(EventEmitter.prototype) work.
 // ES6 classes forbid calling without `new`, which breaks tons of npm packages.
 
+import { disposeSymbol } from "../helpers/dispose-symbols.js";
 import { isExitSentinel } from "../helpers/event-loop.js";
 import { isInternalVfsPath } from "../constants/internal-vfs-paths.js";
 import { inspect } from "./inspect.js";
@@ -544,7 +545,7 @@ export function getMaxListeners(emitter: unknown): number {
 }
 
 /** Calls `listener` once when `signal` aborts, also if something stops the event's propagation. */
-export function addAbortListener(signal: AbortSignal, listener: (event?: Event) => void): { [Symbol.dispose](): void } {
+export function addAbortListener(signal: AbortSignal, listener: (event?: Event) => void): { [disposeSymbol](): void } {
   if (!isAbortSignal(signal)) throw invalidArgType("signal", "an instance of AbortSignal", signal);
   requireFunction(listener, "listener");
   let remove: (() => void) | undefined;
@@ -555,7 +556,7 @@ export function addAbortListener(signal: AbortSignal, listener: (event?: Event) 
     remove = () => signal.removeEventListener("abort", listener);
   }
   return {
-    [Symbol.dispose]() {
+    [disposeSymbol]() {
       remove?.();
     },
   };

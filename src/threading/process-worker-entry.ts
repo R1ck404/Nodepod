@@ -9,7 +9,7 @@ import {
   installNodeFetchClassParity,
 } from "../polyfills/fetch-response.js";
 import { installWasmWorkLifetime } from "../helpers/event-loop.js";
-import { decodeTransfer, encodeTransfer } from "../polyfills/worker_threads.js";
+import { allEnvironmentData, decodeTransfer, encodeTransfer } from "../polyfills/worker_threads.js";
 import { ScriptEngine, setChildProcessPolyfill } from "../script-engine.js";
 import {
   canFetchWasmBytesSync,
@@ -663,7 +663,8 @@ async function handleFileExec(msg: MainToWorker_Exec): Promise<void> {
     } | undefined;
 
     if (msg.isWorkerThread) {
-      const { MessagePort, prepareWorkerMessage } = await import("../polyfills/worker_threads.js");
+      const { MessagePort, prepareWorkerMessage, receiveEnvironmentData } = await import("../polyfills/worker_threads.js");
+      if (msg.environmentData) receiveEnvironmentData(msg.environmentData);
       const pp = new MessagePort();
       const pendingParentMessages: unknown[] = [];
       const flushParentMessages = () => {
@@ -1265,6 +1266,7 @@ function workerThreadFork(
       env: opts.env,
       workerData: opts.workerData,
       threadId: opts.threadId,
+      environmentData: allEnvironmentData(),
     } as any);
   }
 
