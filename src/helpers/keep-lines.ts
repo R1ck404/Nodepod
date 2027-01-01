@@ -2,7 +2,7 @@
 // keep every statement on its line, so a stack trace names the line the file
 // has. Generated code goes on the line of what it replaces.
 
-export function countLineBreaks(text: string): number {
+function countLineBreaks(text: string): number {
   let count = 0;
   for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) count++;
   return count;
