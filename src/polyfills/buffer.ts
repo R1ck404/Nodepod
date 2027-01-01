@@ -85,8 +85,11 @@ const KNOWN_ENCODINGS = new Set([
 class BufferPolyfill extends Uint8Array {
   static readonly BYTES_PER_ELEMENT = 1;
 
+  // Plain functions, as in Node, for the many old packages that write
+  // `new Buffer.alloc(0)` or `new Buffer.from("x")` (form-data does).
+
   // Overloads matching Node.js Buffer.from
-  static from(
+  static readonly from = function from(
     source: string | ArrayBuffer | SharedArrayBuffer | Uint8Array | number[] | ArrayLike<number> | Iterable<number>,
     encOrMapper?: string | number | ((v: unknown, i: number) => number),
     ctx?: unknown
@@ -175,9 +178,9 @@ class BufferPolyfill extends Uint8Array {
     }
 
     return new BufferPolyfill(source as Uint8Array);
-  }
+  };
 
-  static alloc(
+  static readonly alloc = function alloc(
     len: number,
     fillValue?: number | string | Uint8Array,
     encoding?: string,
@@ -202,17 +205,17 @@ class BufferPolyfill extends Uint8Array {
       buf[i] = fillBytes[i % fillBytes.length];
     }
     return buf;
-  }
+  };
 
-  static allocUnsafe(len: number): BufferPolyfill {
+  static readonly allocUnsafe = function allocUnsafe(len: number): BufferPolyfill {
     return new BufferPolyfill(len);
-  }
+  };
 
-  static allocUnsafeSlow(len: number): BufferPolyfill {
+  static readonly allocUnsafeSlow = function allocUnsafeSlow(len: number): BufferPolyfill {
     return new BufferPolyfill(len);
-  }
+  };
 
-  static concat(
+  static readonly concat = function concat(
     list: (Uint8Array | BufferPolyfill)[],
     totalLength?: number,
   ): BufferPolyfill {
@@ -232,7 +235,7 @@ class BufferPolyfill extends Uint8Array {
       pos += copyLen;
     }
     return merged;
-  }
+  };
 
   static compare(a: Uint8Array, b: Uint8Array): number {
     const bound = Math.min(a.length, b.length);

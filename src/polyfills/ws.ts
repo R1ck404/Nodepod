@@ -156,7 +156,9 @@ interface WebSocketConstructor {
   readonly CLOSED: number;
   /** Node `ws` package attaches Server on the default export. */
   Server: any;
+  WebSocketServer: any;
   WebSocket: any;
+  default: any;
   createWebSocketStream: (...args: never[]) => never;
 }
 
@@ -729,6 +731,9 @@ export const createWebSocketStream = (): never => {
 // callback throws after onReady and never attaches Expo HTML middleware.
 (WebSocket as WebSocketConstructor).Server = WebSocketServer;
 (WebSocket as WebSocketConstructor).WebSocket = WebSocket as WebSocketConstructor;
+(WebSocket as WebSocketConstructor).WebSocketServer = WebSocketServer;
 (WebSocket as WebSocketConstructor).createWebSocketStream = createWebSocketStream;
+// (for interop helpers; not part of the package)
+Object.defineProperty(WebSocket, "default", { value: WebSocket, configurable: true, writable: true });
 
 export default WebSocket;

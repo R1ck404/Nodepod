@@ -28,6 +28,8 @@ installNodeFetchClassParity();
 installBodyReadLifetime();
 // before the memory clamp (handleInit) wraps these, so its paths are held too
 installWasmWorkLifetime();
+// Node has none, and packages take it for the sign of a browser (sqlite.ts keeps its own)
+delete (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest;
 import { SyncChannelWorker } from "./sync-channel.js";
 import { createLazyFsClient, createSharedTransformClient } from "./lazy-fs-client.js";
 import { installWasmMemoryClamp } from "../helpers/wasm-memory-clamp.js";
