@@ -301,20 +301,32 @@ export function _extend(target: any, source: any): any {
   return target;
 }
 
+// process -> codes it has warned about: each is given once
+const warnedCodes = new WeakMap<object, Set<string>>();
+
 export function deprecate<T extends Function>(
   fn: T,
   message: string,
   code?: string,
 ): T {
-  let alerted = false;
-  const wrapper = function (this: unknown, ...args: unknown[]) {
-    if (!alerted) {
-      console.warn(`DeprecationWarning: ${message}${code ? ` (${code})` : ""}`);
-      alerted = true;
+  let warned = false;
+  function deprecated(this: unknown, ...args: unknown[]): unknown {
+    const process = warned ? null : (globalThis as any).process;
+    warned = true;
+    if (process?.emitWarning) {
+      let codes = warnedCodes.get(process);
+      if (!codes) warnedCodes.set(process, (codes = new Set()));
+      if (code === undefined || !codes.has(code)) {
+        if (code !== undefined) codes.add(code);
+        process.emitWarning(message, "DeprecationWarning", code, deprecated);
+      }
     }
-    return fn.apply(this, args);
-  };
-  return wrapper as unknown as T;
+    return new.target ? Reflect.construct(fn, args, new.target) : Reflect.apply(fn, this, args);
+  }
+  Object.setPrototypeOf(deprecated, fn);
+  if (fn.prototype) deprecated.prototype = fn.prototype;
+  Object.defineProperty(deprecated, "length", { value: fn.length, configurable: true });
+  return deprecated as unknown as T;
 }
 
 const kPromisifyCustom = Symbol.for("nodejs.util.promisify.custom");

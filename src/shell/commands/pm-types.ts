@@ -41,8 +41,8 @@ export interface PmDeps {
     ctx: ShellContext,
     opts?: { isFork?: boolean; execArgv?: string[] },
   ) => Promise<ShellResult>;
-  evalCode: (code: string, ctx: ShellContext) => Promise<ShellResult>;
-  printCode: (code: string, ctx: ShellContext) => Promise<ShellResult>;
+  evalCode: (code: string, ctx: ShellContext, opts?: { execArgv?: string[] }) => Promise<ShellResult>;
+  printCode: (code: string, ctx: ShellContext, opts?: { execArgv?: string[] }) => Promise<ShellResult>;
   removeNodeModules: (cwd: string) => void;
   formatErr: (msg: string, pm: PkgManager) => string;
   formatWarn: (msg: string, pm: PkgManager) => string;
