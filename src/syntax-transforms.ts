@@ -1,6 +1,7 @@
 // ESM-to-CJS conversion via acorn AST, with regex fallback
 
 import * as acorn from "acorn";
+import { blank, keepLines } from "./helpers/keep-lines.js";
 
 // Pre-compiled regex patterns for fallback paths (avoid per-call compilation)
 const RE_AWAIT_QUICK = /\bawait\b/;
@@ -131,6 +132,11 @@ export function collectEsmCjsPatches(
       n.type === "ExportNamedDeclaration" || n.type === "ExportAllDeclaration",
   );
   const mixedExports = hasDefaultExport && hasNamedExport;
+  // generated statements share the line of the code they replace, so the
+  // statements after them stay on theirs
+  const replace = (start: number, end: number, replacement: string): void => {
+    patches.push([start, end, keepLines(code.slice(start, end), replacement)]);
+  };
   const defaultExportTarget = options.exportTarget ?? "module.exports";
   const namedTarget = options.exportTarget ?? "exports";
   const importCall = options.importCall ?? "require";
@@ -150,11 +156,7 @@ export function collectEsmCjsPatches(
       const specs = node.specifiers;
 
       if (specs.length === 0) {
-        patches.push([
-          node.start,
-          node.end,
-          `${importCall}(${JSON.stringify(src)});`,
-        ]);
+        replace(node.start, node.end, `${importCall}(${JSON.stringify(src)});`);
       } else {
         const defSpec = specs.find(
           (s: any) => s.type === "ImportDefaultSpecifier",
@@ -228,7 +230,7 @@ export function collectEsmCjsPatches(
             `typeof __liveImport === "function" && __liveImport(${JSON.stringify(src)}, function (${m}) { ${updates.join("; ")}; })`,
           );
         }
-        patches.push([node.start, node.end, lines.join(";\n") + ";"]);
+        replace(node.start, node.end, lines.join("; ") + ";");
       }
     } else if (node.type === "ExportDefaultDeclaration") {
       const decl = node.declaration;
@@ -242,15 +244,11 @@ export function collectEsmCjsPatches(
         decl.id?.name
       ) {
         // Non-overlapping: remove "export default ", append binding
-        patches.push([node.start, decl.start, ""]);
-        patches.push([
-          node.end,
-          node.end,
-          `;\n${exportTarget} = ${decl.id.name};`,
-        ]);
+        patches.push([node.start, decl.start, blank(code.slice(node.start, decl.start))]);
+        replace(node.end, node.end, `;${exportTarget} = ${decl.id.name};`);
       } else {
         // Replace "export default " with assignment target
-        patches.push([node.start, decl.start, `${exportTarget} = `]);
+        replace(node.start, decl.start, `${exportTarget} = `);
       }
     } else if (node.type === "ExportNamedDeclaration") {
       if (node.declaration) {
@@ -261,18 +259,14 @@ export function collectEsmCjsPatches(
           // function decls are value-hoisted so prepending exports.X = X
           // before the body works, which fixes circular ESM (typebox's
           // instantiate.mjs <-> awaited/instantiate.mjs). #56
-          patches.push([node.start, decl.start, ""]);
+          patches.push([node.start, decl.start, blank(code.slice(node.start, decl.start))]);
           hoistedFunctionExports.push(`${namedTarget}.${name} = ${name};`);
         } else if (decl.type === "ClassDeclaration") {
           const name = decl.id.name;
           // classes are TDZ, can't assign before the decl. keep trailing.
           // circular imports of class exports can still see undefined.
-          patches.push([node.start, decl.start, ""]);
-          patches.push([
-            node.end,
-            node.end,
-            `;\n${namedTarget}.${name} = ${name};`,
-          ]);
+          patches.push([node.start, decl.start, blank(code.slice(node.start, decl.start))]);
+          replace(node.end, node.end, `;${namedTarget}.${name} = ${name};`);
         } else if (decl.type === "VariableDeclaration") {
           const needsLiveBinding = decl.kind === "let" || decl.kind === "var";
           const hasDestructuring = decl.declarations.some(
@@ -280,7 +274,7 @@ export function collectEsmCjsPatches(
               d.id.type === "ObjectPattern" || d.id.type === "ArrayPattern",
           );
           // Remove "export " prefix
-          patches.push([node.start, decl.start, ""]);
+          patches.push([node.start, decl.start, blank(code.slice(node.start, decl.start))]);
           // Append export bindings after declaration
           const bindings: string[] = [];
           if (hasDestructuring) {
@@ -306,11 +300,7 @@ export function collectEsmCjsPatches(
               }
             }
           }
-          patches.push([
-            node.end,
-            node.end,
-            "\n" + bindings.join(";\n") + ";",
-          ]);
+          replace(node.end, node.end, ";" + bindings.join("; ") + ";");
         }
       } else if (node.source) {
         const src = node.source.value;
@@ -327,12 +317,12 @@ export function collectEsmCjsPatches(
             );
           }
         }
-        patches.push([node.start, node.end, lines.join(";\n") + ";"]);
+        replace(node.start, node.end, lines.join("; ") + ";");
       } else {
         const lines = node.specifiers.map(
           (s: any) => `${namedTarget}.${s.exported.name} = ${s.local.name}`,
         );
-        patches.push([node.start, node.end, lines.join(";\n") + ";"]);
+        replace(node.start, node.end, lines.join("; ") + ";");
         // `function f() {}` ... `export { f }` (bundler output puts the list
         // last): hoist like `export function f` so a circular importer sees
         // f during the partial load (astro's create-manifest.js <->
@@ -353,17 +343,17 @@ export function collectEsmCjsPatches(
       const src = node.source.value;
       if (node.exported) {
         const name = node.exported.name || node.exported.value;
-        patches.push([
+        replace(
           node.start,
           node.end,
-          `${namedTarget}[${JSON.stringify(name)}] = ${importCall}(${JSON.stringify(src)})`,
-        ]);
+          `${namedTarget}[${JSON.stringify(name)}] = ${importCall}(${JSON.stringify(src)});`,
+        );
       } else {
-        patches.push([
+        replace(
           node.start,
           node.end,
-          exportStarFrom(namedTarget, `${importCall}(${JSON.stringify(src)})`),
-        ]);
+          exportStarFrom(namedTarget, `${importCall}(${JSON.stringify(src)})`) + ";",
+        );
       }
     }
   }
@@ -372,8 +362,7 @@ export function collectEsmCjsPatches(
   // see populated exports during a partial load. function decls are
   // value-hoisted, classes/let/const arent (TDZ) so they stay trailing. #56
   if (hoistedFunctionExports.length > 0) {
-    const prefix = hoistedFunctionExports.join("\n") + "\n";
-    patches.push([0, 0, prefix]);
+    replace(0, 0, hoistedFunctionExports.join(" ") + " ");
   }
 }
 
@@ -508,7 +497,10 @@ function containsYield(node: any): boolean {
 // - scoped: top-level awaits are unwrapped and every async function keeps
 //   both bodies: called inside the sync scope (while a top-level await is
 //   unwrapped, `await f()`) it runs de-asynced so the await settles on the
-//   spot; called anywhere else it is still a native async function
+//   spot; called anywhere else it is still a native async function. The
+//   second copy of the body moves the lines after it down: the one case
+//   where a stack trace is off (a module with top-level await that is
+//   required, which Node refuses)
 export function stripTopLevelAwait(
   code: string,
   mode: "topLevelOnly" | "full" | "scoped" = "topLevelOnly",
@@ -623,11 +615,12 @@ export function stripTopLevelAwait(
           // unwrap synchronously like the rest of the sync fast-paths.
           // An arrow can't contain `yield` (await inside an async
           // generator), so those keep the plain call form.
+          const gap = code.slice(node.start, awaitEnd);
           if (containsYield(node.argument)) {
-            patches.push([node.start, awaitEnd, "__syncAwait("]);
+            patches.push([node.start, awaitEnd, keepLines(gap, "__syncAwait(")]);
             patches.push([node.end, node.end, ")"]);
           } else {
-            patches.push([node.start, awaitEnd, "__syncAwaitFn(() => ("]);
+            patches.push([node.start, awaitEnd, keepLines(gap, "__syncAwaitFn(() => (")]);
             patches.push([node.end, node.end, "))"]);
           }
         }
@@ -661,29 +654,41 @@ export function stripTopLevelAwait(
     return applyPatches(code, patches);
   } catch {
     if (mode === "full") {
-      let out = code.replace(RE_AWAIT_LOOKAHEAD_G, "");
-      out = out.replace(RE_ASYNC_FN_G, "");
-      out = out.replace(RE_ASYNC_PAREN_G, "");
-      out = out.replace(RE_ASYNC_ARROW_G, "");
+      let out = code.replace(RE_AWAIT_LOOKAHEAD_G, removed);
+      out = out.replace(RE_ASYNC_FN_G, removed);
+      out = out.replace(RE_ASYNC_PAREN_G, removed);
+      out = out.replace(RE_ASYNC_ARROW_G, removed);
       return out;
     }
-    return code.replace(RE_AWAIT_LOOKAHEAD_G, "");
+    return code.replace(RE_AWAIT_LOOKAHEAD_G, removed);
   }
 }
+
+// for String.replace: takes the match out, leaving its line breaks
+const removed = (match: string): string => keepLines(match, "");
 
 function esmToCjsViaRegex(
   code: string,
   options: ESMToCJSOptions,
 ): string {
   let out = code;
+  // `to` may use $1...$9; the line breaks of each match are kept
+  const replace = (re: RegExp, to: string | ((match: string, ...groups: string[]) => string)): void => {
+    out = out.replace(re, (match: string, ...groups: string[]) =>
+      keepLines(
+        match,
+        typeof to === "string" ? to.replace(/\$(\d)/g, (_m, n) => groups[n - 1]) : to(match, ...groups),
+      ),
+    );
+  };
   const exportTarget = options.exportTarget ?? "module.exports";
   const namedTarget = options.exportTarget ?? "exports";
   // strip TS type-only imports
-  out = out.replace(RE_TYPE_IMPORT_BRACES, "");
-  out = out.replace(RE_TYPE_IMPORT_DEFAULT, "");
-  out = out.replace(RE_TYPE_IMPORT_STAR, "");
+  replace(RE_TYPE_IMPORT_BRACES, "");
+  replace(RE_TYPE_IMPORT_DEFAULT, "");
+  replace(RE_TYPE_IMPORT_STAR, "");
   // remove inline type specifiers from mixed imports
-  out = out.replace(
+  replace(
     RE_MIXED_TYPE_IMPORT,
     (_m, specs: string, src: string) => {
       const kept = specs
@@ -697,10 +702,10 @@ function esmToCjsViaRegex(
     },
   );
   // strip TS type-only exports
-  out = out.replace(RE_TYPE_EXPORT_FROM, "");
-  out = out.replace(RE_TYPE_EXPORT, "");
-  out = out.replace(RE_IMPORT_STAR, 'const $1 = require("$2");');
-  out = out.replace(
+  replace(RE_TYPE_EXPORT_FROM, "");
+  replace(RE_TYPE_EXPORT, "");
+  replace(RE_IMPORT_STAR, 'const $1 = require("$2");');
+  replace(
     RE_IMPORT_DEFAULT_NAMED,
     (_m, def, named, src) => {
       const tmp = `__import_${def}`;
@@ -708,24 +713,24 @@ function esmToCjsViaRegex(
       return `const ${tmp} = require("${src}"); const ${def} = ${tmp} && ${tmp}.__esModule ? ${tmp}.default : ${tmp}; const {${fixed}} = ${tmp};`;
     },
   );
-  out = out.replace(RE_IMPORT_DEFAULT, 'const $1 = require("$2");');
-  out = out.replace(
+  replace(RE_IMPORT_DEFAULT, 'const $1 = require("$2");');
+  replace(
     RE_IMPORT_NAMED,
     (_m, specs, src) => {
       const fixed = specs.replace(RE_AS_RENAME, "$1: $2");
       return `const {${fixed}} = require("${src}");`;
     },
   );
-  out = out.replace(RE_IMPORT_SIDE_EFFECT, 'require("$1");');
+  replace(RE_IMPORT_SIDE_EFFECT, 'require("$1");');
   // export default
-  out = out.replace(RE_EXPORT_DEFAULT_CLASS, `${exportTarget} = class $1`);
-  out = out.replace(RE_EXPORT_DEFAULT_FN_NAMED, `${exportTarget} = function $1`);
-  out = out.replace(RE_EXPORT_DEFAULT_FN_ANON, `${exportTarget} = function(`);
-  out = out.replace(RE_EXPORT_DEFAULT, `${exportTarget} = `);
+  replace(RE_EXPORT_DEFAULT_CLASS, `${exportTarget} = class $1`);
+  replace(RE_EXPORT_DEFAULT_FN_NAMED, `${exportTarget} = function $1`);
+  replace(RE_EXPORT_DEFAULT_FN_ANON, `${exportTarget} = function(`);
+  replace(RE_EXPORT_DEFAULT, `${exportTarget} = `);
   // re-exports
-  out = out.replace(RE_EXPORT_STAR_AS, `${namedTarget}.$1 = require("$2");`);
-  out = out.replace(RE_EXPORT_STAR, (_m, src: string) => exportStarFrom(namedTarget, `require(${JSON.stringify(src)})`) + ";");
-  out = out.replace(
+  replace(RE_EXPORT_STAR_AS, `${namedTarget}.$1 = require("$2");`);
+  replace(RE_EXPORT_STAR, (_m, src: string) => exportStarFrom(namedTarget, `require(${JSON.stringify(src)})`) + ";");
+  replace(
     RE_EXPORT_NAMED_FROM,
     (_m, specs, src) => {
       const binds = specs
@@ -740,7 +745,7 @@ function esmToCjsViaRegex(
       return binds + ";";
     },
   );
-  out = out.replace(
+  replace(
     RE_EXPORT_NAMED,
     (_m, specs) => {
       const binds = specs
@@ -756,10 +761,10 @@ function esmToCjsViaRegex(
     },
   );
   // named exports
-  out = out.replace(RE_EXPORT_ASYNC_FN, `${namedTarget}.$1 = async function $1`);
-  out = out.replace(RE_EXPORT_FN, `${namedTarget}.$1 = function $1`);
-  out = out.replace(RE_EXPORT_CLASS, `${namedTarget}.$1 = class $1`);
-  out = out.replace(RE_EXPORT_VAR, `${namedTarget}.$1 =`);
+  replace(RE_EXPORT_ASYNC_FN, `${namedTarget}.$1 = async function $1`);
+  replace(RE_EXPORT_FN, `${namedTarget}.$1 = function $1`);
+  replace(RE_EXPORT_CLASS, `${namedTarget}.$1 = class $1`);
+  replace(RE_EXPORT_VAR, `${namedTarget}.$1 =`);
   return out;
 }
 
