@@ -145,12 +145,20 @@ function exportedLocals(body: any[]): Map<string, any[]> {
     else exported.set(local, [name]);
   };
   for (const node of body) {
+    if (node.type === "ExportDefaultDeclaration") {
+      if (/^(Function|Class)Declaration$/.test(node.declaration.type) && node.declaration.id) {
+        add(node.declaration.id.name, { type: "Identifier", name: "default" });
+      }
+      continue;
+    }
     if (node.type !== "ExportNamedDeclaration" || node.source) continue;
     for (const s of node.specifiers) add(s.local.name, s.exported);
-    if (node.declaration?.type !== "VariableDeclaration") continue;
-    for (const d of node.declaration.declarations) {
-      for (const name of extractBindingNames(d.id)) add(name, { type: "Identifier", name });
-    }
+    if (!node.declaration) continue;
+    const declared =
+      node.declaration.type === "VariableDeclaration"
+        ? node.declaration.declarations.flatMap((d: any) => extractBindingNames(d.id))
+        : [node.declaration.id.name];
+    for (const name of declared) add(name, { type: "Identifier", name });
   }
   return exported;
 }
@@ -244,10 +252,20 @@ export function collectEsmCjsPatches(
   const exportedAs = exportedLocals(ast.body);
   const bindings = exportedAs.size > 0 ? topLevelBindings(ast.body) : null;
   // one that isn't known is a `var` inside a block
-  const isVariable = (name: string): boolean => /^(let|var)$/.test(bindings!.get(name)?.kind ?? "var");
-  // where functions of the module assign the variables it exports
-  const variables = new Set(options.liveImports ? [...exportedAs.keys()].filter(isVariable) : []);
-  const late = variables.size > 0 ? findLateAssignments(code, ast.body, variables) : [];
+  const kindOf = (name: string): string => bindings!.get(name)?.kind ?? "var";
+  const isVariable = (name: string): boolean => /^(let|var)$/.test(kindOf(name));
+  // where the module assigns what it exports after it has loaded, or a
+  // function or class, which is exported as it was declared, at any time
+  const assignable = new Set<string>();
+  const declared = new Set<string>();
+  if (options.liveImports) {
+    for (const name of exportedAs.keys()) {
+      const kind = kindOf(name);
+      if (kind !== "const" && kind !== "import") assignable.add(name);
+      if (kind === "function" || kind === "class") declared.add(name);
+    }
+  }
+  const late = assignable.size > 0 ? findLateAssignments(code, ast.body, assignable, declared) : [];
   const changing = new Set(late.flatMap((a) => a.names));
   let lastEffect: number | null = null;
 
@@ -352,7 +370,14 @@ export function collectEsmCjsPatches(
       ) {
         // Non-overlapping: remove "export default ", append binding
         patches.push([node.start, decl.start, blank(code.slice(node.start, decl.start))]);
-        replace(node.end, node.end, `;${exportTarget} = ${decl.id.name};`);
+        const name = decl.id.name;
+        if (changing.has(name)) {
+          const statement = `${liveExport(namedTarget, { type: "Identifier", name: "default" }, name)};`;
+          if (decl.type === "FunctionDeclaration") hoistedFunctionExports.push(statement);
+          else replace(node.end, node.end, statement);
+        } else {
+          replace(node.end, node.end, `;${exportTarget} = ${name};`);
+        }
       } else {
         // Replace "export default " with assignment target
         replace(node.start, decl.start, `${exportTarget} = `);
@@ -367,13 +392,19 @@ export function collectEsmCjsPatches(
           // before the body works, which fixes circular ESM (typebox's
           // instantiate.mjs <-> awaited/instantiate.mjs). #56
           patches.push([node.start, decl.start, blank(code.slice(node.start, decl.start))]);
-          hoistedFunctionExports.push(`${namedTarget}.${name} = ${name};`);
+          hoistedFunctionExports.push(
+            changing.has(name) ? `${liveExport(namedTarget, decl.id, name)};` : `${namedTarget}.${name} = ${name};`,
+          );
         } else if (decl.type === "ClassDeclaration") {
           const name = decl.id.name;
           // classes are TDZ, can't assign before the decl. keep trailing.
           // circular imports of class exports can still see undefined.
           patches.push([node.start, decl.start, blank(code.slice(node.start, decl.start))]);
-          replace(node.end, node.end, `;${namedTarget}.${name} = ${name};`);
+          replace(
+            node.end,
+            node.end,
+            changing.has(name) ? `${liveExport(namedTarget, decl.id, name)};` : `;${namedTarget}.${name} = ${name};`,
+          );
         } else if (decl.type === "VariableDeclaration") {
           const needsLiveBinding = decl.kind === "let" || decl.kind === "var";
           const hasDestructuring = decl.declarations.some(
@@ -431,11 +462,16 @@ export function collectEsmCjsPatches(
         for (const s of node.specifiers) {
           const local = s.local.name;
           const assignment = `${exportMember(namedTarget, s.exported)} = ${local}`;
+          if (changing.has(local) && topLevelFunctions.has(local)) {
+            hoistedFunctionExports.push(`${liveExport(namedTarget, s.exported, local)};`);
+            continue;
+          }
           if (node.start > lastEffect) {
             lines.push(changing.has(local) ? liveExport(namedTarget, s.exported, local) : assignment);
             continue;
           }
-          const statement = isVariable(local) ? liveExport(namedTarget, s.exported, local) : assignment;
+          const isLive = isVariable(local) || changing.has(local);
+          const statement = isLive ? liveExport(namedTarget, s.exported, local) : assignment;
           // reading it before its declaration throws
           const { kind, end } = bindings!.get(local) ?? { kind: "var", end: -1 };
           if (end > node.start && kind !== "function") replace(end, end, `;${statement};`);
@@ -445,12 +481,12 @@ export function collectEsmCjsPatches(
         // `function f() {}` ... `export { f }` (bundler output puts the list
         // last): hoist like `export function f` so a circular importer sees
         // f during the partial load (astro's create-manifest.js <->
-        // assets/endpoint/config.js). the trailing assignment stays for a
-        // reassigned binding.
+        // assets/endpoint/config.js).
         for (const s of node.specifiers) {
           if (
             s.exported.type === "Identifier" &&
-            topLevelFunctions.has(s.local.name)
+            topLevelFunctions.has(s.local.name) &&
+            !changing.has(s.local.name)
           ) {
             hoistedFunctionExports.push(
               `${namedTarget}.${s.exported.name} = ${s.local.name};`,

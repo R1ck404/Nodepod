@@ -88,6 +88,26 @@ describe("live bindings", () => {
       "a.mjs": "export let n = 0\nlet o = 1\nexport const f = () => {\n  o\n  ++n\n  o\n  n = 2\n  ;[n] = [3]\n  return n\n}",
       "m.mjs": "import { n, f } from './a.mjs'\nexport const r = [f(), n]",
     }, [3, 3]],
+    ["other ways to write it", {
+      "a.mjs": [
+        "export let n = 0, é = 0, all = []",
+        "export const ways = [",
+        "  () => { ({ a: { n } } = { a: { n: 1 } }) },",
+        "  () => { [[n]] = [[2]] },",
+        "  () => { (n) = 3 },",
+        "  () => { (n)++ },",
+        "  () => { ++(n) },",
+        "  () => { n",
+        "    = 6 },",
+        "  () => { for (const a of [0]) for ([n] of [[7]]); },",
+        "  () => { for ({ n } of [{ n: 8 }]) {} },",
+        "  () => { [...all] = [1]; n = 9 },",
+        "  () => { n >>>= 1; n <<= 1; n ||= 5; n &&= n + 2 },",
+        "  () => { é = 11; n = é },",
+        "]",
+      ].join("\n"),
+      "m.mjs": "import { n, é, all, ways } from './a.mjs'\nexport const r = ways.map((f) => (f(), n)).concat(all, é)",
+    }, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 1, 11]],
     ["minified code", {
       "a.mjs": "let n=0,o=0;const f=a=>{if(a)return[n,o]=a;else[n]=[3];return++n},g=()=>{for(n of[1])o++;do--n;while(n>0)};export{n,o,f,g}",
       "m.mjs": "import { n, o, f, g } from './a.mjs'\nconst r = [f([1, 2]), n, o, f(), n]\ng()\nr.push(n, o)\nexport { r }",
@@ -199,12 +219,69 @@ describe("live bindings", () => {
   });
 });
 
+describe("an exported function or class that is assigned again", () => {
+  const exporters: Array<[name: string, source: string]> = [
+    ["export function", "export function f() { return 0 }\nexport const set = () => { f = () => 1 }"],
+    ["a list", "export { f, set }\nfunction f() { return 0 }\nfunction set() { f = () => 1 }"],
+    ["a list at the end", "function f() { return 0 }\nfunction set() { f = () => 1 }\nexport { f, set }"],
+    ["under two names", "export function f() { return 0 }\nexport const set = () => { f = () => 1 }\nexport { f as 'g-h', f as i }"],
+    ["a function that replaces itself", "export function f() { f = () => 1; return 0 }\nexport const set = () => f()"],
+    ["export class", "export class f { static call() { return 0 } }\nexport const set = () => { f = () => 1 }"],
+    ["a class in a list", "class f { static call() { return 0 } }\nconst set = () => { f = () => 1 }\nexport { f, set }"],
+  ];
+  const importers: Array<[name: string, files: Files]> = [
+    ["a named import", { "m.mjs": "import { f, set } from './a.mjs'\nconst r = [f.call()]\nset()\nr.push(f.call())\nexport { r }" }],
+    ["a namespace", { "m.mjs": "import * as a from './a.mjs'\nconst r = [a.f.call()]\na.set()\nr.push(a.f.call())\nexport { r }" }],
+    ["import()", { "m.mjs": "const a = await import('./a.mjs')\nconst r = [a.f.call()]\na.set()\nr.push(a.f.call())\nexport { r }" }],
+    ["other modules", {
+      "b.mjs": "export * from './a.mjs'",
+      "c.mjs": "export { f as x, set } from './b.mjs'",
+      "m.mjs": "import { x, set } from './c.mjs'\nconst r = [x.call()]\nset()\nr.push(x.call())\nexport { r }",
+    }],
+  ];
+  describe.each(exporters)("%s", (_name, source) => {
+    it.each(importers)("is seen by %s", async (_importer, files) => {
+      expect(await resultOf({ "a.mjs": source, ...files })).toEqual([0, 1]);
+    });
+  });
+
+  it.each([
+    ["the only export", "export default function f() { f = () => 1; return 0 }", ""],
+    ["next to others", "export default function f() { f = () => 1; return 0 }\nexport const a = 1", ""],
+    ["a class", "export default class f { static call() { f.next(); return 0 } static next() { set() } }\nconst set = () => { f = () => 1 }", ""],
+    ["passed on", "export default function f() { f = () => 1; return 0 }", "export { default } from './a.mjs'"],
+  ])("is seen by a default import: %s", async (_name, source, between) => {
+    const from = between ? "./b.mjs" : "./a.mjs";
+    const m = `import f from '${from}'\nimport * as ns from '${from}'\nexport const r = [f.call(), f.call(), ns.default === f]`;
+    expect(await resultOf({ "a.mjs": source, "b.mjs": between, "m.mjs": m })).toEqual([0, 1, true]);
+  });
+
+  it("while the module loads, and in a circular import", async () => {
+    expect(
+      await resultOf({
+        "a.mjs": "import { early, late } from './b.mjs'\nexport function f() { return 0 }\nf = ((old) => () => old() + 1)(f)\nexport { early, late }",
+        "b.mjs": "import { f } from './a.mjs'\nexport const early = f()\nexport const late = () => f()",
+        "m.mjs": "import { f, early, late } from './a.mjs'\nexport const r = [early, f(), late()]",
+      }),
+    ).toEqual([0, 1, 1]);
+  });
+
+  it("in vm modules", async () => {
+    const a = new SourceTextModule("export default function f() { f = () => 1; return 0 }\nexport { f };", { identifier: "a" });
+    const m = new SourceTextModule("import d, { f } from 'a'; export const r = [d(), d(), f()];", { identifier: "m" });
+    await m.link(() => a);
+    await m.evaluate();
+    expect((m.namespace as any).r).toEqual([0, 1, 1]);
+  });
+});
+
 describe("the conversion of other modules", () => {
   const convert = (code: string): string =>
     esmToCjs(code, { exportTarget: "m.exports", importCall: "imp", liveImports: true });
 
   it.each([
     ["a variable that only the module itself assigns", "let n = 0\nn = 1\nfor (n of [2]);\nexport { n }"],
+    ["a function with a local variable of the same name", "export function f() { let f; f = 1; return f }\nexport class A { f = 1; m(A) { A = 2; this.f = 3 } }"],
     ["a constant", "export const n = 0\nexport const f = (n) => { n = 1 }"],
     ["an assignment to another variable of that name", "export let n = 0\nexport const f = () => { let n; n = 1 }"],
     ["an assignment to a property", "export let n = {}\nexport const f = () => { n.a = 1; n[0]++ }"],
