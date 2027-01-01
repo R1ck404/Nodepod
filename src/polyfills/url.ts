@@ -1,151 +1,14 @@
-// URL module with legacy parse/format/resolve and fileURLToPath/pathToFileURL
-import { parse as parseQueryString, stringify as stringifyQuery } from "./querystring.js";
+// URL module: the WHATWG URL class, file URLs, and the legacy parse/format/resolve
+import { invalidArgType } from "../helpers/argument-errors.js";
+import { Buffer } from "./buffer.js";
+import { type FormatOptions, makeFormat, parse, resolve, resolveObject, Url } from "./legacy-url.js";
+import { toUnicode } from "./punycode.js";
 
-export interface Url {
-  protocol?: string | null;
-  slashes?: boolean | null;
-  auth?: string | null;
-  host?: string | null;
-  port?: string | null;
-  hostname?: string | null;
-  hash?: string | null;
-  search?: string | null;
-  query?: string | Record<string, string | string[]> | null;
-  pathname?: string | null;
-  path?: string | null;
-  href?: string;
-}
+export { parse, resolve, resolveObject, Url };
 
 function hasScheme(raw: string): boolean {
   // Absolute URL with a scheme (http:, https:, file:, etc.)
   return /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw);
-}
-
-function parsePathOnly(raw: string, parseQuery: boolean): Url {
-  let pathname = raw;
-  let search: string | null = null;
-  let hash: string | null = null;
-  const hashPos = pathname.indexOf("#");
-  if (hashPos >= 0) {
-    hash = pathname.substring(hashPos);
-    pathname = pathname.substring(0, hashPos);
-  }
-  const searchPos = pathname.indexOf("?");
-  if (searchPos >= 0) {
-    search = pathname.substring(searchPos);
-    pathname = pathname.substring(0, searchPos);
-  }
-  let query: string | Record<string, string | string[]> | null = parseQuery ? parseQueryString("") : null;
-  if (search) {
-    const qs = search.substring(1);
-    if (parseQuery) {
-      query = parseQueryString(qs);
-    } else {
-      query = qs;
-    }
-  }
-  return {
-    protocol: null,
-    slashes: null,
-    auth: null,
-    host: null,
-    port: null,
-    hostname: null,
-    hash,
-    search,
-    query,
-    pathname,
-    path: pathname + (search || ""),
-    href: raw,
-  };
-}
-
-export function parse(
-  raw: string,
-  parseQuery: boolean = false,
-  _slashesHost: boolean = false,
-): Url {
-  // Node url.parse keeps path-only inputs hostless (no localhost injection)
-  if (!hasScheme(raw)) {
-    return parsePathOnly(raw, parseQuery);
-  }
-
-  try {
-    const u = new globalThis.URL(raw);
-    const authPart = u.username
-      ? u.password
-        ? `${u.username}:${u.password}`
-        : u.username
-      : null;
-    const queryVal = parseQuery
-      ? parseQueryString(u.search.substring(1))
-      : u.search
-        ? u.search.substring(1)
-        : null;
-
-    return {
-      protocol: u.protocol,
-      slashes: raw.slice(raw.indexOf(":") + 1).startsWith("//") || null,
-      auth: authPart,
-      host: u.host,
-      port: u.port || null,
-      hostname: u.hostname,
-      hash: u.hash || null,
-      search: u.search || null,
-      query: queryVal,
-      pathname: u.pathname,
-      path: u.pathname + u.search,
-      href: u.href,
-    };
-  } catch {
-    return parsePathOnly(raw, parseQuery);
-  }
-}
-
-export function format(obj: Url): string {
-  let result = "";
-
-  if (obj.protocol) {
-    result += obj.protocol.endsWith(":") ? obj.protocol : obj.protocol + ":";
-  }
-
-  if (obj.slashes || obj.protocol === "http:" || obj.protocol === "https:") {
-    result += "//";
-  }
-
-  if (obj.auth) result += obj.auth + "@";
-
-  if (obj.hostname) {
-    result += obj.hostname;
-  } else if (obj.host) {
-    result += obj.host;
-  }
-
-  if (obj.port) result += ":" + obj.port;
-  if (obj.pathname) result += obj.pathname;
-
-  if (obj.search) {
-    result += obj.search;
-  } else if (obj.query) {
-    if (typeof obj.query === "string") {
-      result += "?" + obj.query;
-    } else {
-      const qs = stringifyQuery(obj.query);
-      if (qs) result += "?" + qs;
-    }
-  }
-
-  if (obj.hash) result += obj.hash;
-
-  return result;
-}
-
-export function resolve(base: string, target: string): string {
-  try {
-    return new globalThis.URL(target, base).href;
-  } catch {
-    return target;
-  }
 }
 
 // Chromium reads a file: URL without `//` (`"file:" + __filename`, as zx's
@@ -208,26 +71,66 @@ export function pathToFileURL(fsPath: string): URL {
   return new globalThis.URL("file://" + encoded);
 }
 
-export function domainToASCII(domain: string): string {
-  try {
-    return new globalThis.URL(`http://${domain}`).hostname;
-  } catch {
-    return domain;
+/** The path as bytes: for names that aren't UTF-8. */
+export function fileURLToPathBuffer(input: string | globalThis.URL): Buffer {
+  if (typeof input !== "string" && !(input instanceof globalThis.URL)) {
+    throw invalidArgType("path", "of type string or an instance of URL", input);
   }
+  const url = typeof input === "string" ? new URL(input) : input;
+  if (url.protocol !== "file:") throwInvalidUrlScheme(url.protocol);
+  const bytes = url.pathname.replace(/%([0-9a-f]{2})/gi, (_found, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+  return Buffer.from(bytes, "latin1");
+}
+
+/** What http.request() takes, from a URL. */
+export function urlToHttpOptions(url: globalThis.URL): Record<string, unknown> {
+  if (url === null || (typeof url !== "object" && typeof url !== "function")) {
+    throw invalidArgType("url", "of type object", url);
+  }
+  const { hostname, pathname, port, username, password, search } = url;
+  const options: Record<string, unknown> = {
+    __proto__: null,
+    ...url,
+    protocol: url.protocol,
+    hostname: hostname && hostname[0] === "[" ? hostname.slice(1, -1) : hostname,
+    hash: url.hash,
+    search,
+    pathname,
+    path: `${pathname || ""}${search || ""}`,
+    href: url.href,
+  };
+  if (port !== "") options.port = Number(port);
+  if (username || password) options.auth = `${decodeURIComponent(username)}:${decodeURIComponent(password)}`;
+  return options;
+}
+
+const NO_HOST = "none.invalid";
+
+/** The domain as a URL has it: "" if it can't be one. */
+export function domainToASCII(domain: string): string {
+  const url = new globalThis.URL(`ws://${NO_HOST}`);
+  url.hostname = `${domain}`;
+  return url.hostname === NO_HOST ? "" : url.hostname;
 }
 
 export function domainToUnicode(domain: string): string {
-  return domain;
+  return toUnicode(domainToASCII(domain));
 }
 
+export const format: (urlObject: string | object, options?: FormatOptions) => string = makeFormat(toUnicode);
+
 export default {
+  Url,
   parse,
   format,
   resolve,
+  resolveObject,
   URL,
   URLSearchParams,
   fileURLToPath,
+  fileURLToPathBuffer,
   pathToFileURL,
+  urlToHttpOptions,
   domainToASCII,
   domainToUnicode,
 };
