@@ -1,61 +1,64 @@
 // Querystring parse/stringify/escape/unescape
 
+import { nodeError } from "../helpers/argument-errors.js";
+import { Buffer } from "./buffer.js";
 
 export type ParsedQuery = Record<string, string | string[]>;
 
-/** Node-style unescape: invalid % sequences are left literal. */
-function decodeLenient(text: string): string {
-  const plusDecoded = text.replace(/\+/g, " ");
+const PERCENT_BYTE = /%([0-9A-Fa-f]{2})/;
+const PERCENT_BYTES = new RegExp(PERCENT_BYTE, "g");
+
+/** The bytes of the text, with %XX as one byte; an invalid % is left alone. */
+export function unescapeBuffer(text: string, decodeSpaces?: boolean): Buffer {
+  const spaced = decodeSpaces ? text.replaceAll("+", " ") : text;
+  return Buffer.from(
+    spaced.replace(PERCENT_BYTES, (_found, hex: string) => String.fromCharCode(parseInt(hex, 16))),
+    "latin1",
+  );
+}
+
+export function unescape(text: string, decodeSpaces?: boolean): string {
   try {
-    return decodeURIComponent(plusDecoded);
+    return decodeURIComponent(text);
   } catch {
-    // Fall back to percent-decoding valid sequences only
-    return plusDecoded.replace(/%([0-9A-Fa-f]{2})/g, (_m, hex: string) =>
-      String.fromCharCode(parseInt(hex, 16)),
-    );
+    return unescapeBuffer(text, decodeSpaces).toString();
   }
 }
 
-// supports duplicate keys (values become arrays) and custom separators
+/** Duplicate keys become an array of their values. */
 export function parse(
   input: string,
-  pairSep: string = '&',
-  kvSep: string = '=',
-  options?: { maxKeys?: number }
+  pairSep?: string | null,
+  kvSep?: string | null,
+  options?: { maxKeys?: number; decodeURIComponent?: (text: string) => string } | null,
 ): ParsedQuery {
   const output: ParsedQuery = Object.create(null);
-  if (!input || typeof input !== 'string') return output;
+  if (typeof input !== "string" || input === "") return output;
+  const equals = String(kvSep || "=");
+  const maxKeys = typeof options?.maxKeys === "number" ? options.maxKeys : 1000;
+  const custom = typeof options?.decodeURIComponent === "function" ? options.decodeURIComponent : null;
 
-  const ceiling = options?.maxKeys || 1000;
-  const segments = input.split(pairSep);
-  const limit = ceiling > 0 ? Math.min(segments.length, ceiling) : segments.length;
-
-  for (let i = 0; i < limit; i++) {
-    const segment = segments[i];
-    const eqPos = segment.indexOf(kvSep);
-    let k: string;
-    let v: string;
-
-    if (eqPos >= 0) {
-      k = decodeLenient(segment.substring(0, eqPos));
-      v = decodeLenient(segment.substring(eqPos + 1));
-    } else {
-      k = decodeLenient(segment);
-      v = '';
+  const decode = (raw: string): string => {
+    const text = raw.replaceAll("+", custom ? "%20" : " ");
+    if (text === "" || (!custom && !PERCENT_BYTE.test(text))) return text;
+    try {
+      return (custom ?? unescape)(text);
+    } catch {
+      return unescape(text, true);
     }
+  };
 
-    if (k in output) {
-      const prev = output[k];
-      if (Array.isArray(prev)) {
-        prev.push(v);
-      } else {
-        output[k] = [prev, v];
-      }
-    } else {
-      output[k] = v;
-    }
+  const pairs = input.split(String(pairSep || "&"), maxKeys > 0 ? maxKeys : undefined);
+  for (const pair of pairs) {
+    if (pair === "") continue;
+    const at = pair.indexOf(equals);
+    const key = decode(at === -1 ? pair : pair.slice(0, at));
+    const value = at === -1 ? "" : decode(pair.slice(at + equals.length));
+    const earlier = output[key];
+    if (earlier === undefined) output[key] = value;
+    else if (Array.isArray(earlier)) earlier.push(value);
+    else output[key] = [earlier, value];
   }
-
   return output;
 }
 
@@ -72,36 +75,29 @@ function stringifyPrimitive(value: unknown): string {
   }
 }
 
-export function stringify(
-  obj: Record<string, unknown>,
-  pairSep: string = '&',
-  kvSep: string = '='
-): string {
-  if (!obj || typeof obj !== 'object') return '';
-
-  const parts: string[] = [];
-
-  for (const [key, val] of Object.entries(obj)) {
-    const encodedKey = encodeURIComponent(key);
-
-    if (Array.isArray(val)) {
-      for (const item of val) {
-        parts.push(`${encodedKey}${kvSep}${encodeURIComponent(stringifyPrimitive(item))}`);
-      }
-    } else {
-      parts.push(`${encodedKey}${kvSep}${encodeURIComponent(stringifyPrimitive(val))}`);
-    }
+export function escape(value: unknown): string {
+  const text = typeof value === "object" ? String(value) : `${value as string}`;
+  try {
+    return encodeURIComponent(text);
+  } catch {
+    throw nodeError(URIError, "ERR_INVALID_URI", "URI malformed");
   }
-
-  return parts.join(pairSep);
 }
 
-export function escape(text: string): string {
-  return encodeURIComponent(text);
-}
-
-export function unescape(text: string): string {
-  return decodeLenient(text);
+export function stringify(
+  obj: unknown,
+  pairSep?: string | null,
+  kvSep?: string | null,
+  options?: { encodeURIComponent?: (text: string) => string } | null,
+): string {
+  if (obj === null || typeof obj !== "object") return "";
+  const encode = typeof options?.encodeURIComponent === "function" ? options.encodeURIComponent : escape;
+  const parts: string[] = [];
+  for (const [key, value] of Object.entries(obj)) {
+    const start = encode(key) + (kvSep || "=");
+    for (const item of Array.isArray(value) ? value : [value]) parts.push(start + encode(stringifyPrimitive(item)));
+  }
+  return parts.join(pairSep || "&");
 }
 
 // Node.js compatibility aliases
@@ -113,6 +109,7 @@ export default {
   stringify,
   escape,
   unescape,
+  unescapeBuffer,
   encode,
   decode,
 };
