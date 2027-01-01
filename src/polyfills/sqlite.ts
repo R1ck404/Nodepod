@@ -14,6 +14,9 @@ import { Factory, SQLiteError } from "wa-sqlite/src/sqlite-api.js";
 import * as SQLite from "wa-sqlite/src/sqlite-constants.js";
 import waSqliteFactory from "wa-sqlite/dist/wa-sqlite.mjs";
 
+// node:sqlite throws plain errors; a class name would show when one is printed
+Object.defineProperty(SQLiteError, "name", { value: "Error" });
+
 type WaSqliteFactoryOptions = {
   wasmBinary: Uint8Array;
   wasmModule?: WebAssembly.Module;

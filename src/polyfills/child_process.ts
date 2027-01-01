@@ -2330,7 +2330,8 @@ function execSyncStdio(stdio: unknown): Array<"pipe" | "inherit" | "ignore"> {
 }
 
 function throwExecSyncFailed(cmd: string, status: number, stdout: string, stderr = ""): never {
-  const err: any = new Error(`Command failed: ${cmd}\n${stderr || stdout}`);
+  const output = stderr || stdout;
+  const err: any = new Error(`Command failed: ${cmd}${output && "\n" + output}`);
   err.status = status;
   err.stderr = Buffer.from(stderr);
   err.stdout = Buffer.from(stdout);

@@ -729,10 +729,10 @@ async function __wasmInstantiate(moduleOrBytes, imports) {
   // - the array pattern: V8 names the functions in the code after what they are
   //   assigned to, which includes the variable of a plain `var body = ...`
   // - the parentheses: V8 compiles the function right away, in one parse
-  // - its name: frames read `Object.<anonymous>`, as Node's do
+  // - its name: frames of CommonJS code read `Object.<anonymous>`, as Node's do
   return `(function() {var [${body}] = [(${fnKeyword}() {${code}
 })];
-${vars}Object.defineProperty(${body}, "name", { value: "<anonymous>" });
+${vars}Object.defineProperty(${body}, "name", { value: "${isEsmModule ? "" : "Object."}<anonymous>" });
 return ${body}.bind(${isEsmModule ? "this" : "$exports"});
 })
 ${sourceUrlComment(sourceName)}`;
@@ -4024,13 +4024,11 @@ export class ScriptEngine {
     }
 
     const sym = Symbol("rawStack");
-    const symProcessed = Symbol("stackProcessed");
 
     const nativeCapture = (Error as any).captureStackTrace;
 
     Object.defineProperty(Error.prototype, "stack", {
       get() {
-        if ((this as any)[symProcessed]) return (this as any)[sym];
         const raw = (this as any)[sym];
         if (
           typeof raw === "string" &&
@@ -4054,34 +4052,46 @@ export class ScriptEngine {
       enumerable: false,
     });
 
-    (Error as any).captureStackTrace = function (
+    const setStack = (target: object, value: unknown) =>
+      Object.defineProperty(target, "stack", {
+        value,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
+
+    // The stack as text, whatever prepareStackTrace is set.
+    function captureText(target: any, above: Function): string {
+      const prepare = (Error as any).prepareStackTrace;
+      (Error as any).prepareStackTrace = undefined;
+      try {
+        if (nativeCapture) nativeCapture(target, above);
+        else setStack(target, new Error().stack);
+        // read here: V8 formats it, with prepareStackTrace, when first read
+        return target.stack || "";
+      } finally {
+        (Error as any).prepareStackTrace = prepare;
+      }
+    }
+
+    (Error as any).captureStackTrace = function captureStackTrace(
       target: any,
       ctorOpt?: Function,
     ) {
-      const saved = (Error as any).prepareStackTrace;
-      (Error as any).prepareStackTrace = undefined;
-
-      let raw: string;
-      if (nativeCapture) {
-        const tmp = {} as any;
-        nativeCapture(tmp);
-        raw = tmp.stack || "";
-      } else {
-        raw = new Error().stack || "";
-      }
-      (Error as any).prepareStackTrace = saved;
-
-      if (typeof saved === "function") {
+      // the first frame is the caller's, or that of the caller of ctorOpt
+      const above = typeof ctorOpt === "function" ? ctorOpt : captureStackTrace;
+      const prepare = (Error as any).prepareStackTrace;
+      if (typeof prepare === "function") {
         try {
-          const result = saved(target, buildSites(raw, ctorOpt));
-          (target as any)[symProcessed] = true;
-          target.stack = result;
+          const sites = buildSites(captureText({}, above), nativeCapture ? undefined : above);
+          setStack(target, prepare(target, sites));
+          return;
         } catch {
-          target.stack = raw;
+          /* leave it as text */
         }
-      } else {
-        target.stack = raw;
       }
+      // on the target itself: its name and message start the stack
+      captureText(target, above);
     };
   }
 
