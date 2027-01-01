@@ -98,7 +98,6 @@ import { getProxyInstance } from "./request-proxy.js";
 import * as watcherPolyfill from "./polyfills/chokidar.js";
 import * as wsPolyfill from "./polyfills/ws.js";
 import * as macEventsPolyfill from "./polyfills/fsevents.js";
-import * as scannerPolyfill from "./polyfills/readdirp.js";
 import * as moduleSysPolyfill from "./polyfills/module.js";
 import * as perfPolyfill from "./polyfills/perf_hooks.js";
 import * as threadPoolPolyfill from "./polyfills/worker_threads.js";
@@ -1999,9 +1998,8 @@ const CORE_MODULES: Record<string, unknown> = {
     ServerResponse: httpPolyfill.ServerResponse,
   },
   chokidar: watcherPolyfill,
-  ws: wsPolyfill,
+  ws: wsPolyfill.default,
   fsevents: macEventsPolyfill,
-  readdirp: scannerPolyfill,
   module: moduleSysPolyfill.Module,
   perf_hooks: perfPolyfill,
   worker_threads: threadPoolPolyfill,
@@ -2365,15 +2363,20 @@ function buildResolver(
       while (dir !== "/" && dir) {
         const mf = readManifest(pathPolyfill.join(dir, "package.json"));
         if (mf?.imports) {
+          // as for a package's exports: what it has for Node, if anything
+          const wanted = preferEsm ? { import: true } : { require: true };
+          const other = preferEsm ? { require: true } : { import: true };
           for (const conds of [
-            { browser: true, require: true },
-            { require: true },
-            { browser: true, import: true },
-            {},
-          ] as const) {
+            { node: true, ...wanted },
+            { node: true, ...other },
+            { browser: true, ...wanted },
+            { browser: true, ...other },
+          ]) {
             try {
               const resolved = resolveImports(mf, id, conds);
               if (resolved?.length) {
+                // (a target can be another package, or a module of Node)
+                if (!resolved[0].startsWith(".")) return resolveId(resolved[0], dir, preferEsm);
                 const full = pathPolyfill.join(dir, resolved[0]);
                 if (vol.existsSync(full)) return full;
                 for (const ext of IMPORTS_FIELD_EXTENSIONS) {
@@ -2413,35 +2416,37 @@ function buildResolver(
       return cached;
     }
 
-    const tryFile = (base: string): string | null => {
-      const kind = kindOf(base);
-      if (kind !== null) {
-        if (kind === "file") return base;
-        const localMf = readManifest(pathPolyfill.join(base, "package.json"));
-        if (localMf?.main) {
-          const mainPath = pathPolyfill.join(base, localMf.main);
-          if (kindOf(mainPath) === "file") return mainPath;
-          for (const ext of MAIN_FIELD_EXTENSIONS) {
-            const withExt = mainPath + ext;
-            if (vol.existsSync(withExt)) return withExt;
-          }
-        }
-        for (const idx of INDEX_FILES) {
-          const idxPath = pathPolyfill.join(base, idx);
-          if (vol.existsSync(idxPath)) return idxPath;
-        }
-      }
-      for (const ext of FILE_EXTENSIONS_WITH_NODE) {
-        const withExt = base + ext;
-        if (vol.existsSync(withExt)) return withExt;
+    const firstFile = (base: string, endings: readonly string[]): string | null => {
+      for (const ending of endings) {
+        if (kindOf(base + ending) === "file") return base + ending;
       }
       return null;
+    };
+    const tryIndex = (dir: string): string | null => firstFile(dir === "/" ? dir : dir + "/", INDEX_FILES);
+    const tryDirectory = (dir: string): string | null => {
+      const main = readManifest(pathPolyfill.join(dir, "package.json"))?.main;
+      if (main && typeof main === "string") {
+        const path = pathPolyfill.join(dir, main);
+        const kind = kindOf(path);
+        if (kind === "file") return path;
+        const found = firstFile(path, MAIN_FIELD_EXTENSIONS) ?? (kind === "directory" ? tryIndex(path) : null);
+        if (found) return found;
+      }
+      return tryIndex(dir);
+    };
+    // as in Node, a file with the name comes before a directory with it:
+    // "./schema" is schema.js, also when there is a schema/index.js
+    const tryFile = (base: string): string | null => {
+      const kind = kindOf(base);
+      if (kind === "file") return base;
+      return firstFile(base, FILE_EXTENSIONS_WITH_NODE) ?? (kind === "directory" ? tryDirectory(base) : null);
     };
 
     if (id === "." || id === "..") id = id + "/";
     if (id.startsWith("./") || id.startsWith("../") || id.startsWith("/")) {
-      const abs = id.startsWith("/") ? id : pathPolyfill.resolve(fromDir, id);
-      const found = tryFile(abs);
+      const abs = pathPolyfill.resolve(fromDir, id);
+      // ("./schema/" and ".." are only ever the directory)
+      const found = (/(^|\/)\.{0,2}$/.test(id) && kindOf(abs) === "directory" ? tryDirectory(abs) : null) ?? tryFile(abs);
       if (found) {
         resolveCache.set(cacheKey, found);
         return found;
@@ -2454,25 +2459,6 @@ function buildResolver(
       e.code = "MODULE_NOT_FOUND";
       throw e;
     }
-
-    const applyBrowserRemap = (
-      resolved: string,
-      manifest: PackageManifest,
-      pkgRoot: string,
-    ): string | null => {
-      if (!manifest.browser || typeof manifest.browser !== "object")
-        return resolved;
-      const map = manifest.browser as Record<string, string | false>;
-      const rel = "./" + pathPolyfill.relative(pkgRoot, resolved);
-      const relNoExt = rel.replace(/\.(js|json|cjs|mjs)$/, "");
-      for (const k of [rel, relNoExt]) {
-        if (k in map) {
-          if (map[k] === false) return null;
-          return tryFile(pathPolyfill.join(pkgRoot, map[k] as string));
-        }
-      }
-      return resolved;
-    };
 
     const tryNodeModules = (nmDir: string, moduleId: string): string | null => {
       // nothing resolves under a node_modules that isn't there: skip the
@@ -2573,20 +2559,15 @@ function buildResolver(
         }
 
         if (!exportsResolved && pkgName === moduleId) {
-          let entry: string | undefined;
-          // for WASM packages prefer Node.js "main" over "browser" — same reason as above (browser entry needs native Worker(url) or async init)
-          const isWasmPkg = pkgName.includes("wasm32-wasi") || pkgName.endsWith("-wasm") || (Array.isArray((manifest as any).cpu) && (manifest as any).cpu.includes("wasm32"));
-          if (!isWasmPkg && typeof manifest.browser === "string") entry = manifest.browser;
-          if (!entry && manifest.module) entry = manifest.module as string;
-          if (!entry) entry = manifest.main || "index.js";
-          let found = tryFile(pathPolyfill.join(pkgRoot, entry));
-          // apply browser field object remapping (e.g. lightningcss maps "./node/index.js" to "./browser.js")
-          if (found && !isWasmPkg) {
-            const remapped = applyBrowserRemap(found, manifest, pkgRoot);
-            if (remapped === null) found = null; // browser: { "./file": false } means "ignore"
-            else if (remapped !== found) found = remapped;
+          // Node knows "main" and index.js only. "module" and "browser" are for
+          // bundlers: what they name often lacks the parts that need Node
+          // (debug, node-fetch, mongoose), so they are for packages without
+          // anything else.
+          for (const entry of [manifest.main, "index.js", manifest.module, manifest.browser]) {
+            if (typeof entry !== "string") continue;
+            const found = tryFile(pathPolyfill.join(pkgRoot, entry));
+            if (found) return found;
           }
-          if (found) return found;
         }
       }
 
@@ -3586,7 +3567,6 @@ export class ScriptEngine {
         /* shell unavailable in this environment */
       });
     watcherPolyfill.setVolume(vol);
-    scannerPolyfill.setVolume(vol);
     sqlitePolyfill.setVolume(vol);
     sqlitePolyfill.setSqliteCwd(opts.cwd ?? "/");
     esbuildPolyfill.setVolume(vol);

@@ -601,6 +601,8 @@ export function buildProcessEnv(config?: {
   proc.emitWarning = emitWarning;
   bus.on("warning", printWarning);
 
+  // (packages tell by this that they run in Node)
+  Object.defineProperty(proc, Symbol.toStringTag, { value: "process", writable: true, enumerable: false, configurable: false });
   return proc;
 }
 

@@ -333,4 +333,7 @@ export function watch(
   return watcher;
 }
 
-export default { watch, PathWatcher, setVolume };
+/** What the package calls it. */
+export const FSWatcher = PathWatcher;
+
+export default { watch, FSWatcher, PathWatcher, setVolume };
