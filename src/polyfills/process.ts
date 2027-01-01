@@ -9,16 +9,15 @@ import {
   MOCK_PROCESS,
   MOCK_MEMORY,
   DEFAULT_ENV,
-  DEFAULT_TERMINAL,
 } from "../constants/config.js";
 import {
   getRegistry,
   isExitSentinel,
   ProcessExitSentinel,
-  type Handle,
 } from "./../helpers/event-loop.js";
 import { createFinalization, type Finalization } from "../helpers/finalization.js";
 import { createWarnings } from "../helpers/process-warnings.js";
+import { createInputStream, createOutputStream, type ReadStream, type WriteStream } from "../helpers/terminal-streams.js";
 import { CRYPTO_CONSTANTS, FS_CONSTANTS } from "../constants/system.js";
 import { constants as osConstants } from "./os.js";
 
@@ -27,56 +26,6 @@ const _nativeConsole = console;
 
 export interface ProcessEnvVars {
   [key: string]: string | undefined;
-}
-
-interface OutputStreamBridge {
-  isTTY: boolean;
-  columns: number;
-  rows: number;
-  write: (data: string | Buffer, encoding?: string | (() => void), cb?: () => void) => boolean;
-  end?: (data?: string | (() => void), encoding?: string | (() => void), cb?: () => void) => void;
-  on: (evt: string, fn: EventHandler) => OutputStreamBridge;
-  once: (evt: string, fn: EventHandler) => OutputStreamBridge;
-  off: (evt: string, fn: EventHandler) => OutputStreamBridge;
-  emit: (evt: string, ...args: unknown[]) => boolean;
-  addListener: (evt: string, fn: EventHandler) => OutputStreamBridge;
-  removeListener: (evt: string, fn: EventHandler) => OutputStreamBridge;
-  removeAllListeners: (evt?: string) => OutputStreamBridge;
-  setMaxListeners: (n: number) => OutputStreamBridge;
-  getMaxListeners: () => number;
-  listenerCount: (evt: string) => number;
-  listeners: (evt: string) => EventHandler[];
-  rawListeners: (evt: string) => EventHandler[];
-  prependListener: (evt: string, fn: EventHandler) => OutputStreamBridge;
-  prependOnceListener: (evt: string, fn: EventHandler) => OutputStreamBridge;
-  eventNames: () => string[];
-  pause?: () => OutputStreamBridge;
-  resume?: () => OutputStreamBridge;
-  setEncoding?: (enc: string) => OutputStreamBridge;
-  clearLine?: (dir: number, cb?: () => void) => boolean;
-  cursorTo?: (x: number, y?: number, cb?: () => void) => boolean;
-  moveCursor?: (dx: number, dy: number, cb?: () => void) => boolean;
-  getWindowSize?: () => [number, number];
-  getColorDepth?: (env?: Record<string, string>) => number;
-  hasColors?: (
-    countOrEnv?: number | Record<string, string>,
-    env?: Record<string, string>,
-  ) => boolean;
-}
-
-interface InputStreamBridge extends OutputStreamBridge {
-  read?: (size?: number) => string | Buffer | null;
-  setRawMode?: (flag: boolean) => InputStreamBridge;
-  isRaw?: boolean;
-  destroy?: () => InputStreamBridge;
-  pipe?: (dest: any) => any;
-  unpipe?: () => InputStreamBridge;
-  unshift?: (...args: unknown[]) => void;
-  wrap?: (stream: any) => InputStreamBridge;
-  readable?: boolean;
-  writable?: boolean;
-  destroyed?: boolean;
-  [Symbol.asyncIterator]?: () => AsyncIterator<any>;
 }
 
 export interface ProcessObject {
@@ -101,9 +50,9 @@ export interface ProcessObject {
   exitCode?: number;
   exit: (code?: number) => never;
   nextTick: (fn: (...args: unknown[]) => void, ...args: unknown[]) => void;
-  stdout: OutputStreamBridge;
-  stderr: OutputStreamBridge;
-  stdin: InputStreamBridge;
+  stdout: WriteStream;
+  stderr: WriteStream;
+  stdin: ReadStream;
   arch: string;
   title: string;
   hrtime: {
@@ -197,387 +146,11 @@ export interface ProcessObject {
   availableMemory?: () => number;
   ref?: (value: unknown) => void;
   unref?: (value: unknown) => void;
-  openStdin?: () => InputStreamBridge;
+  openStdin?: () => ReadStream;
   finalization?: Finalization;
   // (made by the engine, which has the files and the modules)
   loadEnvFile?: (path?: string | Uint8Array | URL) => void;
   getBuiltinModule?: (id: string) => unknown;
-}
-
-function fabricateStream(
-  isOutput: boolean,
-  writeFn?: (text: string) => boolean,
-): OutputStreamBridge & InputStreamBridge {
-  const bus = new EventEmitter();
-
-  // raw ANSI writes bypass the stream's write() method
-  const rawWrite = (text: string) => {
-    if (writeFn) writeFn(text);
-  };
-
-  // columns/rows live behind accessors so assigning them fires a 'resize' event,
-  // which is what TUI libs like blessed, ink, prompts etc. listen for
-  let _cols: number = DEFAULT_TERMINAL.COLUMNS;
-  let _rows: number = DEFAULT_TERMINAL.ROWS;
-
-  // stdin ref tracking. node refs the loop while stdin's read side is in
-  // flowing mode. .on('data') auto-resumes, .pause() unrefs. removing a
-  // data listener does NOT auto-pause in node, callers must call .pause()
-  // explicitly (readline.Interface.close() does that for you). output
-  // streams never hold the loop alive.
-  //
-  // 'readable' listeners do NOT ref the loop in node: the stream stays
-  // paused until the user calls .read(). only flowing-mode listeners
-  // ('data') and explicit .resume() keep us alive.
-  //
-  // refcount rather than a boolean so two independent subsystems (e.g. a
-  // readline.Interface and a direct process.stdin.on('data') consumer)
-  // don't stomp each other: a single .pause() won't release the handle
-  // while another consumer still expects data.
-  let _stdinHandle: Handle | null = null;
-  let _stdinRefCount = 0;
-  // after 'end' (EOF), node's stdin handle is closed and no longer holds the loop
-  let _stdinEnded = false;
-  const _stdinRef = () => {
-    if (isOutput || _stdinEnded) return;
-    _stdinRefCount++;
-    if (!_stdinHandle) _stdinHandle = getRegistry().register("TTYWrap");
-  };
-  const _stdinUnref = () => {
-    if (isOutput) return;
-    if (_stdinRefCount === 0) return;
-    _stdinRefCount--;
-    if (_stdinRefCount === 0 && _stdinHandle) {
-      _stdinHandle.close();
-      _stdinHandle = null;
-    }
-  };
-
-  // buffer 'data' emits that arrive before any 'data' listener is attached.
-  // real node's stdin is a Readable in paused mode, so it holds bytes in
-  // its internal buffer until a consumer attaches and then flushes on
-  // attach/resume. our stream is backed by a bare EventEmitter so without
-  // this any pre-listener emit is silently dropped. showed up as vite's
-  // ~3s gap between "ready" and bindCLIShortcuts attaching readline
-  // eating every keystroke typed during the gap.
-  const _pendingData: unknown[][] = [];
-  // 'end' that arrived before any 'data' listener: like a paused Readable,
-  // node emits it only after a consumer has read the data ahead of it
-  let _endPending = false;
-
-  const _flushPendingData = () => {
-    if (isOutput || (_pendingData.length === 0 && !_endPending)) return;
-    // snapshot and clear sync so a handler that schedules another sendStdin
-    // during replay doesn't get re-replayed here
-    const pending = _pendingData.splice(0);
-    const ended = _endPending;
-    _endPending = false;
-    // queueMicrotask so the just-added listener is definitely registered
-    // (sync call sites expect .on('data', fn).something() chains to finish
-    // before data fires), and it matches node's flush-on-next-tick feel
-    queueMicrotask(() => {
-      for (const args of pending) {
-        bus.emit("data", ...(args as unknown[]));
-      }
-      if (ended) bus.emit("end");
-    });
-  };
-
-  const stream: OutputStreamBridge & InputStreamBridge = {
-    isTTY: false,
-    columns: DEFAULT_TERMINAL.COLUMNS,
-    rows: DEFAULT_TERMINAL.ROWS,
-    isRaw: false,
-    on(evt, fn) {
-      bus.on(evt, fn);
-      // node auto-resumes stdin (refs loop) only for flowing mode, i.e.
-      // 'data' listeners. 'readable' keeps the stream paused until the
-      // user calls .read(), so we must NOT ref here.
-      if (!isOutput && evt === "data") {
-        _stdinRef();
-        _flushPendingData();
-      }
-      return stream;
-    },
-    once(evt, fn) {
-      bus.once(evt, fn);
-      if (!isOutput && evt === "data") {
-        _stdinRef();
-        _flushPendingData();
-      }
-      return stream;
-    },
-    off(evt, fn) {
-      bus.off(evt, fn);
-      return stream;
-    },
-    emit(evt, ...args) {
-      // stdin 'data' arriving with no listener: queue instead of dropping,
-      // replay when a listener attaches (see _flushPendingData above)
-      if (!isOutput && evt === "data" && bus.listenerCount("data") === 0) {
-        _pendingData.push(args);
-        // EventEmitter.emit returns true iff a listener was called, none here
-        return false;
-      }
-      if (!isOutput && evt === "end") {
-        _stdinEnded = true;
-        _stdinRefCount = 0;
-        _stdinHandle?.close();
-        _stdinHandle = null;
-        if (bus.listenerCount("data") === 0) {
-          _endPending = true;
-          return false;
-        }
-        // after any queued data still being replayed (a microtask)
-        queueMicrotask(() => bus.emit("end"));
-        return true;
-      }
-      return bus.emit(evt, ...args);
-    },
-    addListener(evt, fn) {
-      bus.addListener(evt, fn);
-      if (!isOutput && evt === "data") {
-        _stdinRef();
-        _flushPendingData();
-      }
-      return stream;
-    },
-    removeListener(evt, fn) {
-      bus.removeListener(evt, fn);
-      return stream;
-    },
-    removeAllListeners(evt) {
-      bus.removeAllListeners(evt);
-      return stream;
-    },
-    setMaxListeners(n) {
-      bus.setMaxListeners(n);
-      return stream;
-    },
-    getMaxListeners() {
-      return bus.getMaxListeners();
-    },
-    listenerCount(evt) {
-      return bus.listenerCount(evt);
-    },
-    listeners(evt) {
-      return bus.listeners(evt);
-    },
-    rawListeners(evt) {
-      return bus.rawListeners(evt);
-    },
-    prependListener(evt, fn) {
-      bus.prependListener(evt, fn);
-      if (!isOutput && evt === "data") {
-        _stdinRef();
-        _flushPendingData();
-      }
-      return stream;
-    },
-    prependOnceListener(evt, fn) {
-      bus.prependOnceListener(evt, fn);
-      if (!isOutput && evt === "data") {
-        _stdinRef();
-        _flushPendingData();
-      }
-      return stream;
-    },
-    eventNames() {
-      return bus.eventNames();
-    },
-    pause() {
-      _stdinUnref();
-      return stream;
-    },
-    resume() {
-      _stdinRef();
-      return stream;
-    },
-    setEncoding(_enc) {
-      return stream;
-    },
-    // write(chunk[, encoding][, callback]): the callback may come second, as in Node
-    write(data, enc?, cb?) {
-      if (typeof enc === "function") cb = enc;
-      if (isOutput && writeFn && data != null) {
-        const text = typeof data === "string" ? data : String(data);
-        writeFn(text);
-      }
-      if (typeof cb === "function") queueMicrotask(cb);
-      return true;
-    },
-    // end([chunk][, encoding][, callback])
-    end(data?, enc?, cb?) {
-      if (typeof data === "function") {
-        cb = data;
-        data = undefined;
-      } else if (typeof enc === "function") cb = enc;
-      if (isOutput && writeFn && data != null) {
-        const text = typeof data === "string" ? data : String(data);
-        writeFn(text);
-      }
-      if (typeof cb === "function") queueMicrotask(cb);
-    },
-    read() {
-      return null;
-    },
-    destroy() {
-      return stream;
-    },
-    pipe(dest: any) {
-      const onData = (chunk: any) => {
-        if (dest.write) dest.write(chunk);
-      };
-      bus.on("data", onData);
-      // pipe attaches straight to the bus, bypassing stream.on(), so we
-      // still need to flush any pre-pipe buffered input. otherwise data
-      // typed before the consumer attached gets dropped.
-      if (!isOutput) _flushPendingData();
-      if (!(stream as any)._pipeDests) (stream as any)._pipeDests = [];
-      (stream as any)._pipeDests.push({ dest, onData });
-      return dest;
-    },
-    unpipe(dest?: any) {
-      const dests: Array<{ dest: any; onData: Function }> =
-        (stream as any)._pipeDests || [];
-      if (dest) {
-        const idx = dests.findIndex((d) => d.dest === dest);
-        if (idx >= 0) {
-          bus.off("data", dests[idx].onData as any);
-          dests.splice(idx, 1);
-        }
-      } else {
-        for (const d of dests) bus.off("data", d.onData as any);
-        dests.length = 0;
-      }
-      return stream;
-    },
-    unshift() {},
-    wrap() {
-      return stream;
-    },
-    [Symbol.asyncIterator]() {
-      return { next: async () => ({ done: true, value: undefined }) };
-    },
-    readable: true,
-    writable: true,
-    destroyed: false,
-    setRawMode(flag) {
-      stream.isRaw = flag;
-      return stream;
-    },
-    clearLine(dir: number, cb?) {
-      if (isOutput) {
-        if (dir === -1)
-          rawWrite("\x1b[1K"); // clear left of cursor
-        else if (dir === 1)
-          rawWrite("\x1b[0K"); // clear right of cursor
-        else rawWrite("\x1b[2K"); // clear entire line
-      }
-      if (cb) cb();
-      return true;
-    },
-    cursorTo(x: number, y?: number | (() => void), cb?: () => void) {
-      if (typeof y === "function") {
-        cb = y;
-        y = undefined;
-      }
-      if (isOutput) {
-        if (typeof y === "number") {
-          rawWrite(`\x1b[${y + 1};${x + 1}H`); // move to row;col
-        } else {
-          rawWrite(`\x1b[${x + 1}G`); // move to column
-        }
-      }
-      if (typeof cb === "function") cb();
-      return true;
-    },
-    moveCursor(dx: number, dy: number, cb?) {
-      if (isOutput) {
-        if (dx > 0)
-          rawWrite(`\x1b[${dx}C`); // move right
-        else if (dx < 0) rawWrite(`\x1b[${-dx}D`); // move left
-        if (dy > 0)
-          rawWrite(`\x1b[${dy}B`); // move down
-        else if (dy < 0) rawWrite(`\x1b[${-dy}A`); // move up
-      }
-      if (cb) cb();
-      return true;
-    },
-    getWindowSize() {
-      return [stream.columns, stream.rows];
-    },
-    getColorDepth(_env?: Record<string, string>): number {
-      return stream.isTTY ? 8 : 1;
-    },
-    hasColors(
-      countOrEnv?: number | Record<string, string>,
-      _env?: Record<string, string>,
-    ): boolean {
-      if (!stream.isTTY) return false;
-      const count = typeof countOrEnv === "number" ? countOrEnv : 256;
-      return 256 >= count;
-    },
-  };
-
-  if (isOutput && writeFn) {
-    stream.write = (data: string | Buffer, enc?: string | (() => void), cb?: () => void) => {
-      if (typeof enc === "function") cb = enc;
-      const text = typeof data === "string" ? data : data.toString();
-      const ok = writeFn(text);
-      if (typeof cb === "function") queueMicrotask(cb);
-      return ok;
-    };
-  }
-
-  // only the output streams (stdout/stderr) fire 'resize' in real Node,
-  // since stdin is a tty.ReadStream which has no columns/rows/resize.
-  // we still keep columns/rows on the stdin object for back-compat with
-  // anything that was already reading them, but we don't emit anything.
-  if (isOutput) {
-    let _silent = false;
-    Object.defineProperty(stream, "columns", {
-      get() { return _cols; },
-      set(v: number) {
-        const n = typeof v === "number" ? v : Number(v);
-        if (!Number.isFinite(n) || n === _cols) return;
-        _cols = n;
-        if (!_silent) bus.emit("resize");
-      },
-      enumerable: true,
-      configurable: true,
-    });
-    Object.defineProperty(stream, "rows", {
-      get() { return _rows; },
-      set(v: number) {
-        const n = typeof v === "number" ? v : Number(v);
-        if (!Number.isFinite(n) || n === _rows) return;
-        _rows = n;
-        if (!_silent) bus.emit("resize");
-      },
-      enumerable: true,
-      configurable: true,
-    });
-
-    // update both at once, emit 'resize' once. individual setter assignments
-    // still emit as usual, this is just for the common "new size came in" case.
-    (stream as any)._setSize = (cols: number, rows: number): boolean => {
-      const colsChanged = Number.isFinite(cols) && cols !== _cols;
-      const rowsChanged = Number.isFinite(rows) && rows !== _rows;
-      if (!colsChanged && !rowsChanged) return false;
-      _silent = true;
-      try {
-        if (colsChanged) (stream as any).columns = cols;
-        if (rowsChanged) (stream as any).rows = rows;
-      } finally {
-        _silent = false;
-      }
-      bus.emit("resize");
-      return true;
-    };
-  }
-
-  return stream;
 }
 
 // batched size update with a single 'resize' event. used by the worker when
@@ -657,25 +230,9 @@ export function buildProcessEnv(config?: {
     ...config?.env,
   };
 
-  const stdoutStream = fabricateStream(true, (text) => {
-    if (config?.onStdout) {
-      config.onStdout(text);
-    } else {
-      _nativeConsole.log(text);
-    }
-    return true;
-  });
-
-  const stderrStream = fabricateStream(true, (text) => {
-    if (config?.onStderr) {
-      config.onStderr(text);
-    } else {
-      _nativeConsole.error(text);
-    }
-    return true;
-  });
-
-  const stdinStream = fabricateStream(false);
+  const stdoutStream = createOutputStream(1, config?.onStdout ?? ((text) => _nativeConsole.log(text)));
+  const stderrStream = createOutputStream(2, config?.onStderr ?? ((text) => _nativeConsole.error(text)));
+  const stdinStream = createInputStream();
 
   const hrtimeFn = function hrtime(prev?: [number, number]): [number, number] {
     const now = performance.now();

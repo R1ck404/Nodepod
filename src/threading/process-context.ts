@@ -3,6 +3,7 @@
 // One active context on main thread; each worker gets its own.
 
 import type { MemoryVolume } from "../memory-volume.js";
+import type { ReadStream } from "../polyfills/tty.js";
 import { createHandleRegistry, type HandleRegistry } from "../helpers/event-loop.js";
 
 // --- I/O interfaces ---
@@ -25,7 +26,7 @@ export interface ProcessContext {
 
   stdoutSink: ((text: string) => void) | null;
   stderrSink: ((text: string) => void) | null;
-  liveStdin: { emit: (e: string, ...a: unknown[]) => void } | null;
+  liveStdin: ReadStream | null;
   abortController: AbortController;
 
   volume: MemoryVolume;

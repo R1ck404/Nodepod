@@ -175,18 +175,19 @@ export function stripVTControlCharacters(text: string): string {
   return text.replace(RE_ANSI, "");
 }
 
-const RE_ZERO_WIDTH = /[\0-\x1f\x7f-\x9f\u200b-\u200f\p{Mn}\p{Me}\ufe00-\ufe0f]/u;
+const RE_ZERO_WIDTH = /(?!\xad)[\p{Cc}\p{Cf}\p{Mn}\p{Me}]/u;
 const RE_FULL_WIDTH =
-  /[\u1100-\u115f\u2329\u232a\u2e80-\u303e\u3040-\ua4c6\ua960-\ua97c\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe19\ufe30-\ufe6b\uff01-\uff60\uffe0-\uffe6\u{1f200}-\u{1f251}\u{20000}-\u{3fffd}]|\p{Emoji_Presentation}/u;
+  /[\u1100-\u115f\u2329\u232a\u2e80-\u303e\u3040-\ua4c6\ua960-\ua97c\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe19\ufe30-\ufe6b\uff01-\uff60\uffe0-\uffe6\u{16fe0}-\u{1b2fb}\u{1d300}-\u{1d376}\u{1f200}-\u{1f265}\u{20000}-\u{3fffd}]|\p{Emoji_Presentation}/u;
 
 /** The columns a text takes in a terminal. */
-function widthOf(text: string, mayHaveColors: boolean): number {
+export function getStringWidth(text: string, mayHaveColors = true): number {
   if (mayHaveColors) text = stripVTControlCharacters(text);
   // eslint-disable-next-line no-control-regex
   if (/^[\x20-\x7e]*$/.test(text)) return text.length;
   let width = 0;
   for (const char of text.normalize("NFC")) {
-    if (!RE_ZERO_WIDTH.test(char)) width += RE_FULL_WIDTH.test(char) ? 2 : 1;
+    if (RE_FULL_WIDTH.test(char)) width += 2;
+    else if (!RE_ZERO_WIDTH.test(char)) width++;
   }
   return width;
 }
@@ -660,7 +661,7 @@ function formatSearchParams(ctx: Context, params: Map<unknown, unknown>): string
   const entries = [...params].map(([key, value]) => `${formatPrimitive(ctx, key)} => ${formatPrimitive(ctx, value)}`);
   if (entries.length === 0) return "{}";
   const text = entries.join(", ");
-  return widthOf(text, ctx.colors) > ctx.breakLength
+  return getStringWidth(text, ctx.colors) > ctx.breakLength
     ? indented(ctx, `{\n  ${entries.join(",\n  ")} }`)
     : `{ ${text} }`;
 }
@@ -735,7 +736,7 @@ function formatProperty(
     const indent = ctx.compact !== true || isItem ? 2 : 3;
     ctx.indent += indent;
     text = formatValue(ctx, property.value, level);
-    if (indent === 3 && ctx.breakLength < widthOf(text, ctx.colors)) space = `\n${" ".repeat(ctx.indent)}`;
+    if (indent === 3 && ctx.breakLength < getStringWidth(text, ctx.colors)) space = `\n${" ".repeat(ctx.indent)}`;
     ctx.indent -= indent;
   } else if (property.get !== undefined) {
     text = formatGetter(ctx, property, level, original);
@@ -948,7 +949,7 @@ function inColumns(ctx: Context, output: string[], value?: unknown[]): string[] 
   let total = 0;
   let longest = 0;
   for (let i = 0; i < count; i++) {
-    const width = widthOf(output[i], ctx.colors);
+    const width = getStringWidth(output[i], ctx.colors);
     widths.push(width);
     total += width + 2;
     longest = Math.max(longest, width);

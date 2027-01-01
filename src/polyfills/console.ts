@@ -2,7 +2,7 @@
 // the scripts that run here (see createConsole).
 
 import { errorStack } from "../helpers/error-stack.js";
-import { format, inspect, stripVTControlCharacters } from "./inspect.js";
+import { format, getStringWidth, inspect } from "./inspect.js";
 
 /** Prints a line for one of the methods "log", "info", "debug", "dir", "warn" or "error". */
 export type PrintLine = (method: string, args: unknown[]) => void;
@@ -260,12 +260,12 @@ function tableOf(data: object, properties?: readonly string[]): string {
 
 function drawTable(head: string[], columns: string[][]): string {
   const widths = head.map((name, i) =>
-    columns[i].reduce((width, text) => Math.max(width, widthOf(text)), widthOf(name)),
+    columns[i].reduce((width, text) => Math.max(width, getStringWidth(text)), getStringWidth(name)),
   );
   const line = (left: string, middle: string, right: string): string =>
     left + widths.map((width) => "─".repeat(width + 2)).join(middle) + right;
   const row = (cells: string[]): string =>
-    `│ ${cells.map((text, i) => text + " ".repeat(widths[i] - widthOf(text))).join(" │ ")} │`;
+    `│ ${cells.map((text, i) => text + " ".repeat(widths[i] - getStringWidth(text))).join(" │ ")} │`;
   return [
     line("┌", "┬", "┐"),
     row(head),
@@ -275,13 +275,3 @@ function drawTable(head: string[], columns: string[][]): string {
   ].join("\n");
 }
 
-const RE_NO_WIDTH = /[\p{Mn}\p{Me}\p{Cf}\p{Cc}]/gu;
-const RE_WIDE =
-  /[\p{Emoji_Presentation}\u1100-\u115F\u2E80-\u303E\u3041-\uA4CF\uA960-\uA97C\uAC00-\uD7A3\uF900-\uFAFF\uFE10-\uFE19\uFE30-\uFE6B\uFF01-\uFF60\uFFE0-\uFFE6\u{20000}-\u{3FFFD}]/gu;
-
-/** The columns a text takes in a terminal. */
-function widthOf(text: string): number {
-  const visible = stripVTControlCharacters(text).normalize("NFC").replace(RE_NO_WIDTH, "");
-  // one of 2 columns becomes 2 characters, also where it was 1 already
-  return visible.replace(RE_WIDE, "  ").length;
-}

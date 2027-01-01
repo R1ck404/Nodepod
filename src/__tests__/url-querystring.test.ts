@@ -6,6 +6,7 @@ import { parse as qsParse, stringify as qsStringify } from "../polyfills/queryst
 import { stringify as nativeQsStringify } from "node:querystring";
 import { Console } from "../polyfills/console";
 import { DEFAULT_ENV, MOCK_OS } from "../constants/config";
+import { buildProcessEnv } from "../polyfills/process";
 import { WriteStream } from "../polyfills/tty";
 
 describe("url.parse", () => {
@@ -143,7 +144,8 @@ describe("Console formatting", () => {
 
 describe("tty / HOME", () => {
   it("hasColors is false when not a TTY", () => {
-    const ws = new WriteStream();
+    const ws = buildProcessEnv().stdout;
+    expect(ws).toBeInstanceOf(WriteStream);
     expect(ws.isTTY).toBe(false);
     expect(ws.hasColors()).toBe(false);
     expect(ws.getColorDepth()).toBe(1);

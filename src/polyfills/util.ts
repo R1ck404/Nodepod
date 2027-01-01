@@ -2,12 +2,14 @@
 
 import { Buffer } from "./buffer.js";
 import { format, formatWithOptions, inspect, stripVTControlCharacters } from "./inspect.js";
-import { invalidArgType, nodeError, requireString } from "../helpers/argument-errors.js";
+import { invalidArgType, invalidArgValue, nodeError, requireString } from "../helpers/argument-errors.js";
 import { callSitesAbove, type CallSite } from "../helpers/call-sites.js";
 import { diff } from "../helpers/array-diff.js";
 import { isDeepStrictEqual } from "../helpers/deep-equal.js";
 import { parseEnvFile } from "../helpers/env-file.js";
 import { MIMEParams, MIMEType } from "../helpers/mime-type.js";
+import { isNodeStream, isWebStream } from "../helpers/stream-checks.js";
+import { shouldColorize } from "../helpers/terminal-colors.js";
 import { SYSTEM_ERRORS } from "../constants/errno.js";
 import { types } from "./util-types.js";
 
@@ -274,16 +276,41 @@ export const log = deprecate(
 
 // styleText (Node.js 21.7+)
 
-export function styleText(format: string | string[], text: string): string {
-  const formats = Array.isArray(format) ? format : [format];
-  let result = text;
-  for (const f of formats) {
-    const style = inspect.colors[f];
-    if (style) {
-      result = `\x1b[${style[0]}m${result}\x1b[${style[1]}m`;
-    }
+export function styleText(
+  format: string | string[],
+  text: string,
+  options: { validateStream?: boolean; stream?: any } = {},
+): string {
+  requireString(text, "text");
+  const { validateStream = true, stream = (globalThis as any).process?.stdout } = options;
+  if (typeof validateStream !== "boolean") throw invalidArgType("options.validateStream", "of type boolean", validateStream);
+  if (validateStream && !isNodeStream(stream) && !isWebStream(stream)) {
+    throw invalidArgType("stream", "an instance of ReadableStream, WritableStream, or Stream", stream);
   }
-  return result;
+  const styles = (Array.isArray(format) ? format : [format])
+    .filter((name) => name !== "none")
+    .map((name) => {
+      const style = inspect.colors[name];
+      if (style) return style;
+      const allowed = Object.keys(inspect.colors).map((known) => `'${known}'`).join(", ");
+      throw invalidArgValue("format", name, `must be one of: ${allowed}`);
+    });
+  // (no colours in a file or a pipe)
+  if (validateStream && !shouldColorize(stream)) return text;
+
+  const code = (n: number) => `\x1b[${n}m`;
+  let result = text;
+  for (const [start, end] of styles) {
+    // the style goes on after text in it that ends the same kind of style
+    result = result.replaceAll(code(end), (found, offset: number, all: string) => {
+      if (offset + found.length === all.length) return found;
+      // (22 ends both bold and dim)
+      return end === 22 ? found + code(start) : code(start);
+    });
+  }
+  const starts = styles.map(([start]) => code(start)).join("");
+  const ends = styles.map(([, end]) => code(end)).reverse().join("");
+  return starts + result + ends;
 }
 
 // parseArgs (Node.js 18.3+)
