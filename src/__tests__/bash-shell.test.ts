@@ -244,7 +244,8 @@ describe("Bash-compatible shell front-end", () => {
 
     const split = await shell.exec("cat /missing 2>&1 >split");
     expect(split.exitCode).toBe(1);
-    expect(split.stderr).toContain("No such file");
+    expect(split.stdout).toContain("No such file");
+    expect(split.stderr).toBe("");
     expect(volume.readFileSync("/workspace/split", "utf8")).toBe("");
   });
 

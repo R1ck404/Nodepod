@@ -164,7 +164,7 @@ export function setStreamingCallbacks(cfg: {
   _termRows = cfg.getRows ?? null;
   _rawModeChangeCb = cfg.onRawModeChange ?? null;
   _shell?.setCancellationSignal(cfg.signal ?? null);
-  _shell?.setBackgroundOutputCallbacks(cfg.onStdout ?? null, cfg.onStderr ?? null);
+  _shell?.setOutput(cfg.onStdout ?? null, cfg.onStderr ?? null, _stdoutIsTTY);
 
   // also update active ProcessContext if present
   const ctx = getActiveContext();
@@ -188,7 +188,7 @@ export function clearStreamingCallbacks(): void {
   _termRows = null;
   _rawModeChangeCb = null;
   _shell?.setCancellationSignal(null);
-  _shell?.setBackgroundOutputCallbacks(null, null);
+  _shell?.setOutput(null, null);
 
   // also clear active ProcessContext if present
   const ctx = getActiveContext();
@@ -487,8 +487,6 @@ async function executeShellNodeBinary(
   // ctx.stderrCaptured) isn't streamed: it reaches the shell in the result
   // only, so `node app.js > out.txt` and `node app.js | grep x` don't also
   // print it. Input from a pipe or a redirect is the child's whole stdin.
-  const stdoutSink = ctx.stdoutCaptured ? null : getStdoutSink();
-  const stderrSink = ctx.stderrCaptured ? null : getStderrSink();
   const piped = ctx.stdin !== undefined;
   const stdio: Array<"pipe" | "inherit"> = [
     piped ? "pipe" : "inherit",
@@ -506,19 +504,17 @@ async function executeShellNodeBinary(
     // apart from args: the child runs the file directly, without parsing node's options again
     ...(opts?.execArgv?.length ? { execArgv: opts.execArgv } : {}),
     ...(ctx.background ? { background: true } : {}),
-    onStdout: stdoutSink ?? undefined,
-    onStderr: stderrSink ?? undefined,
+    onStdout: ctx.writeStdout,
+    onStderr: ctx.writeStderr,
   });
   const onAbort = () => operation.kill?.("SIGKILL");
   if (ctx.signal?.aborted) onAbort();
   else ctx.signal?.addEventListener("abort", onAbort, { once: true });
   try {
     const result = await operation;
-    // a background job returns nothing it streamed, or the job's end would
-    // print its whole output a second time
     return {
-      stdout: ctx.background && stdoutSink ? "" : result.stdout,
-      stderr: ctx.background && stderrSink ? "" : result.stderr,
+      stdout: result.stdout,
+      stderr: result.stderr,
       exitCode: ctx.signal?.aborted ? 130 : result.exitCode,
     };
   } catch (error) {
@@ -693,7 +689,7 @@ async function runScript(
   const banner = (hdr: string) => {
     if (silent) return;
     allOut += hdr;
-    if (!ctx.stdoutCaptured) getStdoutSink()?.(hdr);
+    ctx.writeStdout?.(hdr);
   };
 
   const pre = scripts[`pre${name}`];
@@ -742,9 +738,10 @@ const ERASE_LINE = "\x1b[2K";
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-function createSpinner(text: string, writeFn: (s: string) => void) {
+function createSpinner(text: string, ctx: ShellContext) {
+  const writeFn = ctx.writeStdout ?? (() => {});
   // output read through a pipe: like npm there, just the outcome as plain text
-  if (!_stdoutIsTTY) {
+  if (ctx.stdoutCaptured) {
     return {
       update(_t: string) {},
       succeed(t: string) {
@@ -975,14 +972,14 @@ async function installPackages(
   const snapshotCache = await getShellSnapshotCache();
   const installer = new DependencyInstaller(_vol!, { cwd: ctx.cwd, snapshotCache, deferPackSave: packSaveHandoff() });
   let out = "";
-  const write = _stdoutSink ?? ((_s: string) => {});
+  const isShown = ctx.writeStdout !== undefined;
   const startTime = Date.now();
 
   const spinnerText =
     pm === "bun"
       ? `${A_DIM}bun install${A_RESET} ${A_DIM}${VERSIONS.BUN_V}${A_RESET}`
       : `${A_DIM}Resolving dependencies...${A_RESET}`;
-  const spinner = createSpinner(spinnerText, write);
+  const spinner = createSpinner(spinnerText, ctx);
 
   try {
     const names = installPackageNames(args);
@@ -1038,7 +1035,7 @@ async function installPackages(
     spinner.succeed(summary);
     out += `added ${totalAdded} packages in ${elapsed}s\n`;
 
-    return { stdout: out, stderr: "", exitCode: 0 };
+    return { stdout: out, stderr: "", exitCode: 0, isShown };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     spinner.fail(`${A_RED}${msg}${A_RESET}`);
@@ -1046,6 +1043,7 @@ async function installPackages(
       stdout: out,
       stderr: formatErr(msg, pm),
       exitCode: 1,
+      isShown,
     };
   }
 }
@@ -1095,7 +1093,6 @@ async function uninstallPackages(
       exitCode: 1,
     };
 
-  const write = _stdoutSink ?? ((_s: string) => {});
   let out = "";
   for (const name of names) {
     const pkgDir = `${ctx.cwd}/node_modules/${name}`.replace(/\/+/g, "/");
@@ -1109,7 +1106,6 @@ async function uninstallPackages(
               ? `${A_RED}-${A_RESET} ${name}`
               : `removed ${name}`;
         out += msg + "\n";
-        write(msg + "\n");
       } catch (e) {
         return {
           stdout: out,
@@ -1361,8 +1357,8 @@ async function npmCi(
   });
   const registryUrl = resolveRegistry(_vol!, ctx.cwd, ctx.env);
   let out = "";
-  const write = _stdoutSink ?? ((_s: string) => {});
-  const spinner = createSpinner(`${A_DIM}npm ci${A_RESET}`, write);
+  const isShown = ctx.writeStdout !== undefined;
+  const spinner = createSpinner(`${A_DIM}npm ci${A_RESET}`, ctx);
   const startTime = Date.now();
 
   try {
@@ -1386,11 +1382,11 @@ async function npmCi(
     const summary = formatInstallSummary(totalAdded, elapsed, pm);
     spinner.succeed(summary);
     out += `added ${totalAdded} packages in ${elapsed}s\n`;
-    return { stdout: out, stderr: "", exitCode: 0 };
+    return { stdout: out, stderr: "", exitCode: 0, isShown };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     spinner.fail(`${A_RED}${msg}${A_RESET}`);
-    return { stdout: out, stderr: formatErr(msg, pm), exitCode: 1 };
+    return { stdout: out, stderr: formatErr(msg, pm), exitCode: 1, isShown };
   }
 }
 
@@ -1449,6 +1445,10 @@ export async function executeNodeBinary(
 ): Promise<ShellResult> {
   if (!_vol) return { stdout: "", stderr: "Volume unavailable\n", exitCode: 1 };
 
+  // (without a shell, whoever started this process sees its output)
+  const showOut = ctx.writeStdout ?? ((text: string) => { if (!ctx.stdoutCaptured) getStdoutSink()?.(text); });
+  const showErr = ctx.writeStderr ?? ((text: string) => { if (!ctx.stderrCaptured) getStderrSink()?.(text); });
+
   const rawPath = filePath.startsWith("/")
     ? filePath
     : `${ctx.cwd}/${filePath}`.replace(/\/+/g, "/");
@@ -1473,8 +1473,7 @@ export async function executeNodeBinary(
 
   if (!resolved) {
     const errMsg = `Cannot locate module '${rawPath}'\n`;
-    const errSink = ctx.stderrCaptured ? null : getStderrSink();
-    if (errSink) errSink(errMsg);
+    showErr(errMsg);
     return {
       stdout: "",
       stderr: errMsg,
@@ -1499,8 +1498,7 @@ export async function executeNodeBinary(
       throw new Error(`shell: output exceeds ${outputLimit} bytes`);
     }
     out += s;
-    const sink = ctx.stdoutCaptured ? null : getStdoutSink();
-    if (sink) sink(s);
+    showOut(s);
     return true;
   };
   const pushErr = (s: string): boolean => {
@@ -1511,8 +1509,7 @@ export async function executeNodeBinary(
       return false;
     }
     err += s;
-    const sink = ctx.stderrCaptured ? null : getStderrSink();
-    if (sink) sink(s);
+    showErr(s);
     return true;
   };
 
@@ -1531,8 +1528,8 @@ export async function executeNodeBinary(
     env: ctx.env,
   });
   const executionSignal = localCtx.abortController.signal;
-  localCtx.stdoutSink = prevCtx?.stdoutSink ?? _stdoutSink;
-  localCtx.stderrSink = prevCtx?.stderrSink ?? _stderrSink;
+  localCtx.stdoutSink = ctx.writeStdout ?? prevCtx?.stdoutSink ?? _stdoutSink;
+  localCtx.stderrSink = ctx.writeStderr ?? prevCtx?.stderrSink ?? _stderrSink;
   localCtx.liveStdin = prevCtx?.liveStdin ?? _liveStdin;
   localCtx.termCols = prevCtx?.termCols ?? _termCols;
   localCtx.termRows = prevCtx?.termRows ?? _termRows;
@@ -2279,13 +2276,19 @@ export function exec(
     const error = exitCode === 0 ? null : Object.assign(new Error(`Command failed: ${command}`), { code: exitCode });
     done?.(error, stdout, stderr);
   });
-  _shell.exec(command, { cwd, env }).then(
-    (result) => {
-      ({ stdout = "", stderr = "" } = result);
-      if (stdout) child.stdout?.push(Buffer.from(stdout));
-      if (stderr) child.stderr?.push(Buffer.from(stderr));
-      endChild(child, result.exitCode, handle);
+  _shell.execApart(command, {
+    cwd,
+    env,
+    onStdout: (text) => {
+      stdout += text;
+      child.stdout?.push(Buffer.from(text));
     },
+    onStderr: (text) => {
+      stderr += text;
+      child.stderr?.push(Buffer.from(text));
+    },
+  }).then(
+    (result) => endChild(child, result.exitCode, handle),
     (e) => {
       handle.close();
       child.emit("error", e instanceof Error ? e : new Error(String(e)));
@@ -2751,7 +2754,7 @@ export function spawn(
       child.emit("error", e instanceof Error ? e : new Error(String(e)));
     });
   } else if (_shell) {
-    // fallback: inline execution (no streaming)
+    // without process workers: in this shell
     const cwd = cfg.cwd ?? getShellCwd();
     const env =
       cfg.env !== undefined
@@ -2759,13 +2762,20 @@ export function spawn(
         : resolveSpawnEnv();
     const fullCmd = shellCommandFromArgv(command, spawnArgs);
 
-    _shell.exec(fullCmd, { cwd, env }).then(
-      (result) => {
-        const { stdout, stderr, exitCode } = result;
-        if (stdout) child.stdout?.push(Buffer.from(stdout));
-        if (stderr) child.stderr?.push(Buffer.from(stderr));
-        endChild(child, exitCode);
+    const stdio = normalizeStdio(cfg.stdio);
+    _shell.execApart(fullCmd, {
+      cwd,
+      env,
+      onStdout: (text) => {
+        child.stdout?.push(Buffer.from(text));
+        if (stdio[1] === "inherit") getStdoutSink()?.(text);
       },
+      onStderr: (text) => {
+        child.stderr?.push(Buffer.from(text));
+        if (stdio[2] === "inherit") getStderrSink()?.(text);
+      },
+    }).then(
+      ({ exitCode }) => endChild(child, exitCode),
       (e) => {
         child.emit("error", e instanceof Error ? e : new Error(String(e)));
       },

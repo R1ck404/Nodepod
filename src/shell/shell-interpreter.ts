@@ -35,7 +35,7 @@ import {
   setArray, syncArray, UnboundVariableError,
 } from "./bash-expansion.js";
 import type { BashExpansionContext } from "./bash-expansion.js";
-import type { ShellResult as StreamShellResult } from "./shell-types.js";
+import type { ShellResult as StreamShellResult, WriteOutput } from "./shell-types.js";
 import {
   isStreamableCommand,
   readStreamInput,
@@ -75,10 +75,45 @@ export type SpawnChildCallback = (
   opts?: { cwd?: string; env?: Record<string, string>; stdio?: "pipe" | "inherit" },
 ) => Promise<{ pid: number; exitCode: number; stdout: string; stderr: string }>;
 
-interface OutputCapture {
-  stdout: boolean;
-  stderr: boolean;
+/** Who sees a command's output while it runs, and how much of it they have. */
+class OutputSink {
+  shown = 0;
+
+  constructor(readonly target: WriteOutput) {}
+
+  readonly write: WriteOutput = (text) => {
+    if (!text) return;
+    this.shown += text.length;
+    this.target(text);
+  };
 }
+
+/** Where a command's stdout or stderr goes. */
+interface OutputRoute {
+  /** To a pipe, a file or a substitution, rather than to the terminal. */
+  captured: boolean;
+  /** Null if nobody sees it before the command ends. */
+  sink: OutputSink | null;
+}
+
+interface OutputRoutes {
+  stdout: OutputRoute;
+  stderr: OutputRoute;
+}
+
+// (their arguments may be assignments)
+const DECLARES = new Set(["export", "readonly", "local", "declare", "typeset"]);
+
+// one of `(a "b c" $(ls))`
+const ARRAY_ELEMENT = /(?:'[^']*'|"(?:\\.|[^"\\])*"|\$\([^()]*(?:\([^()]*\)[^()]*)*\)|`[^`]*`|\\.|[^\s'"\\])+/g;
+
+const CAPTURED: OutputRoute = { captured: true, sink: null };
+
+const toTarget = (target: WriteOutput | null, captured: boolean): OutputRoute =>
+  ({ captured, sink: target && new OutputSink(target) });
+
+/** The same place, for output that isn't part of the running command's result. */
+const aside = ({ captured, sink }: OutputRoute): OutputRoute => toTarget(sink && sink.target, captured);
 
 const JOB_PID_BASE = 32768;
 
@@ -120,10 +155,10 @@ export class NodepodShell {
   // `while ...; done < f`). `read` takes a line from it; other commands in
   // the body see what's left without consuming it.
   private sharedStdin: { data: string; offset: number } | null = null;
-  // Where the running command's stdout and stderr go: captured (a pipe, a
-  // file, a substitution) or the terminal. Programs stream only what goes to
-  // the terminal.
-  private captured: OutputCapture = { stdout: false, stderr: false };
+  // where the running command's stdout and stderr go
+  private routes: OutputRoutes = { stdout: toTarget(null, false), stderr: toTarget(null, false) };
+  // where those of the shell go
+  private output = this.routes;
   // the pid of the process running this shell (`$$`), when it runs in one
   private readonly pid: number | undefined;
   private functions = new Map<string, BashCommand>();
@@ -139,8 +174,6 @@ export class NodepodShell {
   private detachedJobs = new Set<Promise<ShellResult>>();
   private nextJobId = 1;
   private activeSignal: AbortSignal | null = null;
-  private backgroundStdout: ((text: string) => void) | null = null;
-  private backgroundStderr: ((text: string) => void) | null = null;
   private commandSubstitutionDepth = 0;
   private arithmeticDepth = 0;
   private lastCommandSubstitutionExit = 0;
@@ -213,12 +246,62 @@ export class NodepodShell {
     }
   }
 
-  setBackgroundOutputCallbacks(
-    onStdout: ((text: string) => void) | null,
-    onStderr: ((text: string) => void) | null,
-  ): void {
-    this.backgroundStdout = onStdout;
-    this.backgroundStderr = onStderr;
+  /** Who sees the output of the commands while they run. */
+  setOutput(onStdout: WriteOutput | null, onStderr: WriteOutput | null, isTerminal = true): void {
+    this.output = { stdout: toTarget(onStdout, !isTerminal), stderr: toTarget(onStderr, !isTerminal) };
+    this.routes = this.output;
+  }
+
+  /** Runs a command apart from this shell, which stays as it is and doesn't wait for it. */
+  execApart(
+    command: string,
+    opts: {
+      cwd?: string;
+      env?: Record<string, string>;
+      signal?: AbortSignal;
+      onStdout: WriteOutput;
+      onStderr: WriteOutput;
+    },
+  ): Promise<ShellResult> {
+    const apart = this.createExecutionClone();
+    apart.setOutput(opts.onStdout, opts.onStderr, false);
+    apart.setCancellationSignal(opts.signal ?? this.activeSignal);
+    if (opts.cwd) apart.setCwd(opts.cwd);
+    Object.assign(apart.env, opts.env);
+    return apart.showing(() => apart.execNested(command, "sh"));
+  }
+
+  /**
+   * Shows what comes out of `run`: the part that wasn't written while it ran.
+   * The rest of a command line comes after it, so the order stays right.
+   */
+  private async showing(run: () => Promise<ShellResult>): Promise<ShellResult> {
+    const { stdout: { sink: out }, stderr: { sink: error } } = this.routes;
+    if (!out && !error) return run();
+    const outBefore = out?.shown ?? 0;
+    const errorBefore = error?.shown ?? 0;
+    const show = (sink: OutputSink | null, before: number, text: string, isShown?: boolean): void => {
+      if (!sink) return;
+      const shown = sink.shown - before;
+      if (!isShown && shown < text.length) sink.write(text.slice(shown));
+      sink.shown = before + text.length;
+    };
+    const finish = ({ stdout = "", stderr = "", isShown }: Partial<ShellResult>): void => {
+      if (out === error) {
+        show(out, outBefore, stdout + stderr, isShown);
+      } else {
+        show(out, outBefore, stdout, isShown);
+        show(error, errorBefore, stderr, isShown);
+      }
+    };
+    try {
+      const result = await run();
+      finish(result);
+      return result;
+    } catch (control) {
+      if (isControl(control)) finish(control);
+      throw control;
+    }
   }
 
   async exec(
@@ -239,7 +322,7 @@ export class NodepodShell {
       this._execQueue = new Promise<ShellResult>((r) => { resolve = r; });
       await prev.catch(() => {});
       try {
-        const r = await this.execWithDeadline(command, opts);
+        const r = await this.showing(() => this.execWithDeadline(command, opts));
         resolve(r);
         return r;
       } catch (e) {
@@ -252,7 +335,7 @@ export class NodepodShell {
         return err;
       }
     }
-    return this.execWithDeadline(command, opts);
+    return this.showing(() => this.execWithDeadline(command, opts));
   }
 
   private async execWithDeadline(
@@ -499,16 +582,14 @@ export class NodepodShell {
     } else if (name === "history") {
       result = this.handleHistory(args);
     } else if (command) {
-      try {
-        result = await command.execute(args, ctx);
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        result = {
-          stdout: "",
-          stderr: `${name}: ${msg}\n`,
-          exitCode: 1,
-        };
-      }
+      result = await this.showing(async () => {
+        try {
+          return await command.execute(args, ctx);
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          return { stdout: "", stderr: `${name}: ${msg}\n`, exitCode: 1 };
+        }
+      });
       this.cwd = ctx.cwd;
       this.env = ctx.env;
     } else {
@@ -573,11 +654,9 @@ export class NodepodShell {
         jobShell.background = true;
         const cancellation = new ShellCancellation();
         jobShell.setCancellationSignal(cancellation.signal);
-        const promise = jobShell.execBashAndOr(entry.command).then((r) => {
-          this.backgroundStdout?.(r.stdout);
-          this.backgroundStderr?.(r.stderr);
-          return { ...r, stdout: "", stderr: "" };
-        });
+        jobShell.routes = { stdout: aside(this.output.stdout), stderr: aside(this.output.stderr) };
+        const promise = jobShell.showing(() => jobShell.execBashAndOr(entry.command))
+          .then((r) => ({ ...r, stdout: "", stderr: "" }));
         this.jobs.set(id, {
           id,
           command: this.describeBashCommand(entry.command),
@@ -603,7 +682,7 @@ export class NodepodShell {
             }
           },
         );
-        result = { stdout: "", stderr: "", exitCode: 0 };
+        result = { ...result, exitCode: 0 };
       } else {
         let next: ShellResult;
         try {
@@ -657,7 +736,11 @@ export class NodepodShell {
     return result;
   }
 
-  private async execBashPipeline(pipeline: BashPipeline): Promise<ShellResult> {
+  private execBashPipeline(pipeline: BashPipeline): Promise<ShellResult> {
+    return this.showing(() => this.runBashPipeline(pipeline));
+  }
+
+  private async runBashPipeline(pipeline: BashPipeline): Promise<ShellResult> {
     if (pipeline.timed) {
       // `time`: the report goes to the shell's stderr after the pipeline's
       // output. The engine has no per-process CPU times, so user and sys
@@ -698,7 +781,7 @@ export class NodepodShell {
     for (const [index, command] of pipeline.commands.entries()) {
       // every stage but the last writes into the next one's input
       const next = index < pipeline.commands.length - 1
-        ? await this.withCapture({ ...this.captured, stdout: true }, () => this.execBashCommand(command, stdin))
+        ? await this.withRoutes({ ...this.routes, stdout: CAPTURED }, () => this.execBashCommand(command, stdin))
         : await this.execBashCommand(command, stdin);
       statuses.push(next.exitCode);
       result = { stdout: next.stdout, stderr: result.stderr + next.stderr, exitCode: next.exitCode };
@@ -870,24 +953,24 @@ export class NodepodShell {
         return { stdout: "", stderr: `shell: ${redirect.target}: No such file or directory\n`, exitCode: 1 };
       }
     }
-    const result = await this.withCapture(this.redirectCapture(converted.redirects), () => run(input));
+    const result = await this.withRoutes(this.redirectRoutes(converted.redirects), () => run(input));
     return this.applyRedirects(result, { kind: "command", args: [], redirects: converted.redirects, assignments: {} });
   }
 
-  private async withCapture<T>(capture: OutputCapture, run: () => Promise<T>): Promise<T> {
-    const previous = this.captured;
-    this.captured = capture;
+  private async withRoutes<T>(routes: OutputRoutes, run: () => Promise<T>): Promise<T> {
+    const previous = this.routes;
+    this.routes = routes;
     try { return await run(); }
-    finally { this.captured = previous; }
+    finally { this.routes = previous; }
   }
 
   // Where stdout and stderr go after a command's redirects, applied left to
   // right as applyRedirects does: `2>&1 | cmd` captures both.
-  private redirectCapture(redirects: CommandNode["redirects"]): OutputCapture {
-    let { stdout, stderr } = this.captured;
+  private redirectRoutes(redirects: CommandNode["redirects"]): OutputRoutes {
+    let { stdout, stderr } = this.routes;
     for (const redirect of redirects) {
-      if (redirect.type === "write" || redirect.type === "append") stdout = true;
-      else if (redirect.type === "stderr-write" || redirect.type === "stderr-append") stderr = true;
+      if (redirect.type === "write" || redirect.type === "append") stdout = CAPTURED;
+      else if (redirect.type === "stderr-write" || redirect.type === "stderr-append") stderr = CAPTURED;
       else if (redirect.type === "stderr-to-stdout") stderr = stdout;
       else if (redirect.type === "stdout-to-stderr") stdout = stderr;
     }
@@ -1333,6 +1416,7 @@ export class NodepodShell {
     }
     const id = this.nextJobId++;
     const jobShell = this.createExecutionClone();
+    jobShell.routes = { stdout: CAPTURED, stderr: CAPTURED };
     const cancellation = new ShellCancellation();
     jobShell.setCancellationSignal(cancellation.signal);
     const promise = jobShell.execBashCommand(command.body);
@@ -1418,7 +1502,7 @@ export class NodepodShell {
       }
       const arrayMatch = value.match(/^\(([\s\S]*)\)$/);
       if (arrayMatch && rawKey === undefined) {
-        const rawElements = arrayMatch[1].match(/(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\])+/g) ?? [];
+        const rawElements = arrayMatch[1].match(ARRAY_ELEMENT) ?? [];
         if (rawElements.length > this.shellOptions.limits.maxLoopIterations) {
           return { stdout: "", stderr: "shell: array element limit exceeded\n", exitCode: 1 };
         }
@@ -1427,7 +1511,7 @@ export class NodepodShell {
           const keyed = element.match(/^\[([^\]]+)\]=([\s\S]*)$/);
           if (keyed) {
             const key = (await this.expandBashWords([keyed[1]])).join(" ");
-            assignmentValues[`${name}[${key}]`] = (await this.expandBashWords([keyed[2]])).join(" ");
+            assignmentValues[`${name}[${key}]`] = await expandText(keyed[2], this.createExpansionContext());
             touchedArrays.add(name);
           } else {
             values.push(...await this.expandBashWords([element]));
@@ -1438,7 +1522,8 @@ export class NodepodShell {
         touchedArrays.add(name);
         continue;
       }
-      const expanded = (await this.expandBashWords([value])).join(" ");
+      // (as it is: without splitting it at spaces and line breaks)
+      const expanded = await expandText(value, this.createExpansionContext());
       if (rawKey !== undefined) {
         const key = await this.arraySubscript(name, rawKey);
         const slot = `${name}[${key}]`;
@@ -1491,13 +1576,26 @@ export class NodepodShell {
     return { stdout: "", stderr: "", exitCode: 0 };
   }
 
+  /** `export x=$(cat file)`: the value stays one word, as it does in `x=$(cat file)`. */
+  private async expandDeclaration(words: string[]): Promise<string[]> {
+    const args: string[] = [];
+    for (const word of words) {
+      const [, name, value] = /^([a-zA-Z_]\w*(?:\[[^\]]*\])?\+?=)(?!\()([\s\S]*)$/.exec(word) ?? [];
+      if (name) args.push(name + await expandText(value, this.createExpansionContext()));
+      else args.push(...await this.expandBashWords([word]));
+    }
+    return args;
+  }
+
   private async execBashSimple(command: BashSimpleCommand, stdin?: string): Promise<ShellResult> {
     this.lastCommandSubstitutionExit = 0;
     const collected = await this.collectAssignments(command.assignments);
     if ("exitCode" in collected) return collected;
     const { assignmentValues } = collected;
 
-    const args = await this.expandBashWords(command.words);
+    const args = DECLARES.has(command.words[0])
+      ? await this.expandDeclaration(command.words)
+      : await this.expandBashWords(command.words);
     if (args[0] === "type") return this.withBashRedirects(command.redirects, stdin, async () => this.execType(args.slice(1)));
     if (args[0] === "command" && /^-[pvV]+$/.test(args[1] ?? "") && /[vV]/.test(args[1])) {
       return this.withBashRedirects(command.redirects, stdin, async () => this.execCommandLookup(args[1].includes("V"), args.slice(2)));
@@ -1608,7 +1706,9 @@ export class NodepodShell {
       this.positional = this.positional.slice(parseInt(args[1] ?? "1", 10) || 1);
       return { stdout: "", stderr: "", exitCode: 0 };
     }
-    if (args[0] === "eval") return this.execInCurrentShell(args.slice(1).join(" "), "eval");
+    if (args[0] === "eval") {
+      return this.withBashRedirects(command.redirects, stdin, () => this.execInCurrentShell(args.slice(1).join(" "), "eval"));
+    }
     if (args[0] === "unalias") {
       for (const alias of args.slice(1)) this.aliases.delete(alias);
       return { stdout: "", stderr: "", exitCode: 0 };
@@ -1639,7 +1739,7 @@ export class NodepodShell {
       this.recursionDepth++;
       this.localScopes.push(new Map());
       try {
-        return await this.execBashCommand(fn, stdin);
+        return await this.withBashRedirects(command.redirects, stdin, (input) => this.execBashCommand(fn, input));
       } catch (control) {
         if ((control as ShellControl)?.kind === "return") {
           return {
@@ -1668,7 +1768,7 @@ export class NodepodShell {
       this.env[key] = value;
     }
     try {
-      return await this.withCapture(this.redirectCapture(redirects), () =>
+      return await this.withRoutes(this.redirectRoutes(redirects), () =>
         this.execCommand({ kind: "command", args, redirects, assignments: {} }, redirectedStdin));
     } finally {
       for (const [key, value] of Object.entries(previousEnv)) {
@@ -1696,15 +1796,15 @@ export class NodepodShell {
         redirectedStdin = (await expandText(rawTarget, this.createExpansionContext())) + "\n";
       } else if (redirect.op === "2>&1") {
         redirects.push({ type: "stderr-to-stdout", target: "" });
-      } else if (redirect.op === ">&" && redirect.fd === 2 && target === "1") {
-        redirects.push({ type: "stderr-to-stdout", target: "" });
-      } else if (redirect.op === ">&" && redirect.fd === 1 && target === "2") {
-        redirects.push({ type: "stdout-to-stderr", target: "" });
+      } else if (redirect.op === ">&" && /^\d+$/.test(target)) {
+        const from = redirect.fd ?? 1;
+        if (from === 2 && target === "1") redirects.push({ type: "stderr-to-stdout", target: "" });
+        else if (from === 1 && target === "2") redirects.push({ type: "stdout-to-stderr", target: "" });
       } else if (redirect.op === ">&-" && redirect.fd === 2) {
         redirects.push({ type: "stderr-write", target: "/dev/null" });
       } else if (redirect.op === ">&-" && redirect.fd === 1) {
         redirects.push({ type: "write", target: "/dev/null" });
-      } else if (redirect.op === "&>") {
+      } else if (redirect.op === "&>" || (redirect.op === ">&" && redirect.fd === undefined)) {
         redirects.push({ type: "write", target });
         redirects.push({ type: "stderr-to-stdout", target: "" });
       } else if (redirect.op === "&>>") {
@@ -1748,7 +1848,7 @@ export class NodepodShell {
         this.commandSubstitutionDepth++;
         try {
           const child = this.createExecutionClone();
-          child.captured = { ...this.captured, stdout: true };
+          child.routes = { stdout: CAPTURED, stderr: aside(this.routes.stderr) };
           child.commandSubstitutionDepth = this.commandSubstitutionDepth;
           child.setCancellationSignal(this.activeSignal);
           const result = await child.exec(command);
@@ -1765,7 +1865,7 @@ export class NodepodShell {
         }
         const path = `/tmp/.nodepod-proc-${++this.processSubstitutionCounter}`;
         const child = this.createExecutionClone();
-        child.captured = { ...this.captured, stdout: true };
+        child.routes = { stdout: CAPTURED, stderr: aside(this.routes.stderr) };
         child.setCancellationSignal(this.activeSignal);
         const result = await child.exec(command);
         try {
@@ -2054,10 +2154,10 @@ export class NodepodShell {
     clone.arithmeticDepth = this.arithmeticDepth;
     clone.traps = new Map(this.traps);
     clone.readonlyNames = new Set(this.readonlyNames);
-    clone.captured = { ...this.captured };
+    clone.routes = this.routes;
+    clone.output = this.output;
     clone.background = this.background;
     clone.setSpawnChildCallback(this._spawnChild);
-    clone.setBackgroundOutputCallbacks(this.backgroundStdout, this.backgroundStderr);
     return clone;
   }
 
@@ -2111,8 +2211,10 @@ export class NodepodShell {
       volume: this.volume,
       signal: this.activeSignal ?? undefined,
       limits: this.shellOptions.limits,
-      ...(this.captured.stdout ? { stdoutCaptured: true } : {}),
-      ...(this.captured.stderr ? { stderrCaptured: true } : {}),
+      ...(this.routes.stdout.captured ? { stdoutCaptured: true } : {}),
+      ...(this.routes.stderr.captured ? { stderrCaptured: true } : {}),
+      writeStdout: this.routes.stdout.sink?.write,
+      writeStderr: this.routes.stderr.sink?.write,
       ...(this.background ? { background: true } : {}),
       // Utility-launched commands have process-like isolation. Besides being
       // the correct cwd/environment behavior, this prevents a nested command
@@ -2205,11 +2307,9 @@ export class NodepodShell {
   ): Promise<ShellResult> {
     let { stdout, stderr, exitCode } = result;
 
-    type Destination = { kind: "capture" } | { kind: "file"; path: string; append: boolean };
-    let stdoutDestination: Destination = { kind: "capture" };
-    let stderrDestination: Destination = { kind: "capture" };
-    let stderrMovedToStdout = false;
-    let stdoutMovedToStderr = false;
+    type Destination = { kind: "stdout" | "stderr" } | { kind: "file"; path: string; append: boolean };
+    let stdoutDestination: Destination = { kind: "stdout" };
+    let stderrDestination: Destination = { kind: "stderr" };
     const fileContents = new Map<string, string>();
     const fileTargets = new Map<string, string>();
     const redirectedFileLimit = this.shellOptions.limits.maxOutputBytes * 32;
@@ -2236,10 +2336,8 @@ export class NodepodShell {
     for (const r of cmd.redirects) {
       if (r.type === "stderr-to-stdout") {
         stderrDestination = stdoutDestination;
-        stderrMovedToStdout = true;
       } else if (r.type === "stdout-to-stderr") {
         stdoutDestination = stderrDestination;
-        stdoutMovedToStderr = true;
       } else if (r.type === "write") {
         stdoutDestination = prepareFile(r.target, false);
       } else if (r.type === "append") {
@@ -2251,8 +2349,6 @@ export class NodepodShell {
       }
     }
 
-    const mergedOutput = stderrMovedToStdout && stdoutDestination.kind === "capture";
-    const movedToStderr = stdoutMovedToStderr && stderrDestination.kind === "capture";
     const writeOutput = (destination: Destination, content: string): void => {
       if (destination.kind !== "file") return;
       const next = (fileContents.get(destination.path) ?? "") + content;
@@ -2263,13 +2359,10 @@ export class NodepodShell {
     };
     writeOutput(stdoutDestination, stdout);
     writeOutput(stderrDestination, stderr);
-    if (mergedOutput) {
-      stdout += stderr;
-      stderr = "";
-    } else if (movedToStderr) {
-      stderr += stdout;
-      stdout = "";
-    }
+    const sentTo = (kind: "stdout" | "stderr"): string =>
+      (stdoutDestination.kind === kind ? result.stdout : "") + (stderrDestination.kind === kind ? result.stderr : "");
+    stdout = sentTo("stdout");
+    stderr = sentTo("stderr");
 
     for (const [path, content] of fileContents) {
       if (path === "/dev/null") continue;
@@ -2286,8 +2379,6 @@ export class NodepodShell {
       }
     }
 
-    if (stdoutDestination.kind === "file") stdout = "";
-    if (stderrDestination.kind === "file") stderr = "";
     return { stdout, stderr, exitCode };
   }
 

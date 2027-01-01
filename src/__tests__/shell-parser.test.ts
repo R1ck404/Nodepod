@@ -195,9 +195,11 @@ describe("parse", () => {
 });
 
 describe("expandGlob", () => {
-  it("returns pattern as-is when no wildcards", () => {
+  it("matches nothing without wildcards", () => {
     const vol = new MemoryVolume();
-    expect(expandGlob("file.txt", "/", vol)).toEqual(["file.txt"]);
+    vol.writeFileSync("/file.txt", "");
+    expect(expandGlob("file.txt", "/", vol)).toEqual([]);
+    expect(expandGlob("\\*.txt", "/", vol)).toEqual([]);
   });
 
   it("expands * to matching files", () => {
@@ -211,10 +213,16 @@ describe("expandGlob", () => {
     expect(matches).not.toContain("test.js");
   });
 
-  it("returns original pattern when no matches", () => {
+  it("matches nothing when there's no such file", () => {
     const vol = new MemoryVolume();
-    const result = expandGlob("*.xyz", "/", vol);
-    expect(result).toEqual(["*.xyz"]);
+    expect(expandGlob("*.xyz", "/", vol)).toEqual([]);
+  });
+
+  it("takes an escaped wildcard as it is", () => {
+    const vol = new MemoryVolume();
+    for (const name of ["/a*1", "/a*2", "/ab1"]) vol.writeFileSync(name, "");
+    expect(expandGlob("a\\**", "/", vol)).toEqual(["a*1", "a*2"]);
+    expect(expandGlob("/a\\*[1]", "/", vol)).toEqual(["/a*1"]);
   });
 
   it("sorts results alphabetically", () => {
