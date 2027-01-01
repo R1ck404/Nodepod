@@ -18,7 +18,10 @@ export function format(template?: unknown, ...values: unknown[]): string {
     const val = values[idx++];
     switch (token) {
       case "%s":
-        return String(val);
+        // an error prints like a bare argument, unless its class says otherwise
+        return val instanceof Error && val.toString === Error.prototype.toString
+          ? inspect(val, { depth: 0 })
+          : String(val);
       case "%d":
       case "%i":
         return String(parseInt(String(val), 10));
@@ -59,12 +62,142 @@ export function formatWithOptions(inspectOptions: unknown, ...args: unknown[]): 
   return (format as (...a: unknown[]) => string)(...args);
 }
 
+function isErrorObject(val: object): val is Error {
+  return (
+    val instanceof Error ||
+    // an error of another realm
+    (Object.prototype.toString.call(val) === "[object Error]" && !(Symbol.toStringTag in val))
+  );
+}
+
+function classNameOf(val: object): string {
+  for (let proto = val; proto; proto = Object.getPrototypeOf(proto)) {
+    const ctor = Object.getOwnPropertyDescriptor(proto, "constructor")?.value;
+    if (typeof ctor === "function" && ctor.name !== "") return ctor.name;
+  }
+  return "";
+}
+
+// The name, message and frames of an error, the way V8 puts them in .stack.
+function errorStack(err: Error): string {
+  const stack = err.stack ? String(err.stack) : "";
+  if (stack === "") return Error.prototype.toString.call(err);
+  // Firefox and Safari have only the frames there, as name@file:line:column
+  if (!/^[^\n:]*@/.test(stack)) return stack;
+  const frames = stack.trimEnd().split("\n").map((frame) => {
+    const at = frame.indexOf("@");
+    const name = frame.slice(0, Math.max(at, 0));
+    const place = frame.slice(at + 1);
+    return name ? `    at ${name} (${place})` : `    at ${place}`;
+  });
+  return [Error.prototype.toString.call(err), ...frames].join("\n");
+}
+
+// Chromium completes the message of its own errors after it made the stack: it
+// says "Invalid URL" there and "Failed to construct 'URL': Invalid URL" in
+// .message, which it leaves enumerable.
+function withFullMessage(stack: string, err: Error): string {
+  if (!Object.prototype.propertyIsEnumerable.call(err, "message")) return stack;
+  const end = stack.indexOf("\n    at");
+  const header = end === -1 ? stack : stack.slice(0, end);
+  const start = `${err.name}: `;
+  const short = header.slice(start.length);
+  return header.startsWith(start) && String(err.message).endsWith(`: ${short}`)
+    ? start + err.message + stack.slice(header.length)
+    : stack;
+}
+
+// `class NotFound extends Error` keeps the name "Error" unless it sets one.
+// Node shows the class too: "NotFound [Error]: message".
+function withClassName(stack: string, err: Error): string {
+  const name = String(err.name ?? "Error");
+  const className = classNameOf(err);
+  const rest = stack.slice(name.length);
+  if (
+    className === "" ||
+    !name.endsWith("Error") ||
+    !stack.startsWith(name) ||
+    !/^(?:$|[:\n])/.test(rest)
+  ) {
+    return stack;
+  }
+  return (className.includes(name) ? className : `${className} [${name}]`) + rest;
+}
+
+const MAX_BUFFER_BYTES = 50;
+
+function inspectBuffer(buf: Uint8Array): string {
+  const hex = Array.from(buf.subarray(0, MAX_BUFFER_BYTES), (b) => b.toString(16).padStart(2, "0"));
+  const more = buf.length - MAX_BUFFER_BYTES;
+  return `<Buffer ${hex.join(" ")}${more > 0 ? ` ... ${more} more byte${more > 1 ? "s" : ""}` : ""}>`;
+}
+
 export function inspect(
   target: unknown,
-  opts?: { depth?: number; colors?: boolean },
+  opts?: { depth?: number; colors?: boolean; maxArrayLength?: number | null },
 ): string {
-  const visited = new WeakSet();
+  // the objects around the value being rendered
+  const ancestors = new Set<object>();
   const maxDepth = opts?.depth ?? 2;
+  const maxItems = opts?.maxArrayLength === null ? Infinity : (opts?.maxArrayLength ?? 100);
+  let indent = 0;
+  let multilineErrors = 0;
+
+  // Puts the entries on one line, or on a line each when `spread` is set or
+  // one of them has an error that takes several lines.
+  function group(open: string, close: string, entries: () => string[], spread = false): string {
+    const before = multilineErrors;
+    indent += 2;
+    const items = entries();
+    indent -= 2;
+    if (!spread && multilineErrors === before) return `${open} ${items.join(", ")} ${close}`;
+    const line = "\n" + " ".repeat(indent);
+    return `${open}${line}  ${items.join(`,${line}  `)}${line}${close}`;
+  }
+
+  function renderItems(list: ArrayLike<unknown>, level: number): string[] {
+    const shown = Math.min(list.length, maxItems);
+    const items: string[] = [];
+    for (let i = 0; i < shown; i++) items.push(i in list ? render(list[i], level + 1) : "");
+    const more = list.length - shown;
+    if (more > 0) items.push(`... ${more} more item${more > 1 ? "s" : ""}`);
+    return items;
+  }
+
+  function renderError(err: Error, level: number): string {
+    const fields = err as unknown as Record<string, unknown>;
+    let stack = withFullMessage(errorStack(err), err);
+    const keys = Object.keys(err).filter((key) => {
+      if (key !== "name" && key !== "message" && key !== "stack") return true;
+      // only worth a line when the stack doesn't show it
+      const value = fields[key];
+      return typeof value === "string" && !stack.includes(value);
+    });
+    if ("cause" in err && !keys.includes("cause")) keys.push("cause");
+    if (!keys.includes("errors") && Array.isArray(fields.errors)) keys.push("errors");
+    if (keys.length > 0 && level > maxDepth) return `[${classNameOf(err) || "Error"}]`;
+
+    stack = withClassName(stack, err);
+    const message = typeof err.message === "string" ? err.message : "";
+    const framesFrom = Math.max(stack.indexOf(message), 0) + message.length;
+    if (!stack.includes("\n    at", framesFrom)) stack = `[${stack}]`;
+    const multiline = stack.includes("\n");
+    if (multiline) {
+      multilineErrors++;
+      stack = stack.replaceAll("\n", "\n" + " ".repeat(indent));
+    }
+    if (keys.length === 0) return stack;
+
+    return group(`${stack} {`, "}", () => keys.map((key) => {
+      const own = Object.getOwnPropertyDescriptor(err, key);
+      const label = own && !own.enumerable ? `[${key}]` : key;
+      // not called: esbuild's errors have getters, and one that throws would
+      // take the whole message down
+      if (own?.get) return `${label}: [Getter${own.set ? "/Setter" : ""}]`;
+      if (own?.set) return `${label}: [Setter]`;
+      return `${label}: ${render(fields[key], level + 1)}`;
+    }), multiline);
+  }
 
   function render(val: unknown, level: number): string {
     if (val === null) return "null";
@@ -87,8 +220,17 @@ export function inspect(
       if (out !== val) return typeof out === "string" ? out : render(out, level);
     }
 
-    if (visited.has(val as object)) return "[Circular]";
-    visited.add(val as object);
+    const obj = val as object;
+    if (ancestors.has(obj)) return "[Circular]";
+    ancestors.add(obj);
+    const out = renderObject(obj, level);
+    ancestors.delete(obj);
+    return out;
+  }
+
+  function renderObject(val: object, level: number): string {
+    if (isErrorObject(val)) return renderError(val, level);
+    if (Buffer.isBuffer(val)) return inspectBuffer(val as unknown as Uint8Array);
 
     if (level > maxDepth) {
       return Array.isArray(val) ? "[Array]" : "[Object]";
@@ -96,33 +238,33 @@ export function inspect(
 
     if (Array.isArray(val)) {
       if (val.length === 0) return "[]";
-      const items = val.map((item) => render(item, level + 1));
-      return `[ ${items.join(", ")} ]`;
+      return group("[", "]", () => renderItems(val, level));
+    }
+
+    if (ArrayBuffer.isView(val) && !(val instanceof DataView)) {
+      const list = val as unknown as ArrayLike<unknown>;
+      const head = `${classNameOf(val)}(${list.length}) [`;
+      return list.length === 0 ? head + "]" : group(head, "]", () => renderItems(list, level));
     }
 
     if (val instanceof Date) return val.toISOString();
     if (val instanceof RegExp) return val.toString();
-    if (val instanceof Error) return `${val.name}: ${val.message}`;
 
     if (val instanceof Map) {
-      const pairs = [...val.entries()].map(
+      return group(`Map(${val.size}) {`, "}", () => [...val.entries()].map(
         ([k, v]) => `${render(k, level + 1)} => ${render(v, level + 1)}`,
-      );
-      return `Map(${val.size}) { ${pairs.join(", ")} }`;
+      ));
     }
 
     if (val instanceof Set) {
-      const items = [...val].map((v) => render(v, level + 1));
-      return `Set(${val.size}) { ${items.join(", ")} }`;
+      return group(`Set(${val.size}) {`, "}", () => [...val].map((v) => render(v, level + 1)));
     }
 
-    const keys = Object.keys(val as object);
+    const keys = Object.keys(val);
     if (keys.length === 0) return "{}";
-    const fields = keys.map((k) => {
-      const v = (val as Record<string, unknown>)[k];
-      return `${k}: ${render(v, level + 1)}`;
-    });
-    return `{ ${fields.join(", ")} }`;
+    return group("{", "}", () => keys.map(
+      (k) => `${k}: ${render((val as Record<string, unknown>)[k], level + 1)}`,
+    ));
   }
 
   return render(target, 0);

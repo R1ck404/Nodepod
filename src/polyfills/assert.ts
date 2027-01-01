@@ -50,10 +50,11 @@ export const AssertionError = function AssertionError(this: any, info: {
   this.operator = info.operator ?? '';
   this.generatedMessage = !info.message;
   this.code = 'ERR_ASSERTION';
-  if (Error.captureStackTrace && info.stackStartFn) {
-    Error.captureStackTrace(this, info.stackStartFn);
-  }
+  Error.captureStackTrace?.(this, info.stackStartFn ?? AssertionError);
 } as unknown as AssertionErrorConstructor;
+
+// printed with the error; the minified build renames the function
+Object.defineProperty(AssertionError, 'name', { value: 'AssertionError' });
 
 Object.setPrototypeOf(AssertionError.prototype, Error.prototype);
 

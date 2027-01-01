@@ -36,6 +36,8 @@ export const Recoverable = function Recoverable(this: any, err: Error) {
   if (Error.captureStackTrace) Error.captureStackTrace(this, Recoverable);
 } as unknown as RecoverableConstructor;
 
+// printed with the error; the minified build renames the function
+Object.defineProperty(Recoverable, "name", { value: "Recoverable" });
 Object.setPrototypeOf(Recoverable.prototype, SyntaxError.prototype);
 
 /* ------------------------------------------------------------------ */
