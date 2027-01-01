@@ -13,6 +13,7 @@ These files follow code of Node.js 22:
 | `src/helpers/deep-equal.ts` | deep equality of `assert` and `util` | `lib/internal/util/comparisons.js` |
 | `src/helpers/env-file.ts` | `util.parseEnv` | `src/node_dotenv.cc` |
 | `src/helpers/mime-type.ts` | `util.MIMEType` and `util.MIMEParams` | `lib/internal/mime.js` |
+| `src/helpers/server-identity.ts` | `tls.checkServerIdentity` | `lib/tls.js` |
 
 Node.js comes under this licence:
 
