@@ -522,7 +522,7 @@ function writeChunk(message: any, chunk: any, encoding: string | null | undefine
   if (delivery) {
     // (a copy: the program may use its buffer again)
     sendHead(message, delivery);
-    const more = chunk.length === 0 || delivery.body(Buffer.from(chunk, encoding as BufferEncoding));
+    const more = chunk.length === 0 || delivery.body(Buffer.from(chunk as string, encoding as BufferEncoding));
     queueMicrotask(() => done());
     return more;
   }

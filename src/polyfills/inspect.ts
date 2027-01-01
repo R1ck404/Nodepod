@@ -9,7 +9,6 @@
 // - map and set iterators, which would have to be used up, show no items
 
 import { isModuleNamespace } from "../helpers/module-namespace.js";
-import { Buffer } from "./buffer.js";
 import { errorStack, withFullMessage } from "../helpers/error-stack.js";
 import { isA, isInstance, kindOf, PROBES, typedArrayName } from "../helpers/value-kinds.js";
 
@@ -493,7 +492,6 @@ function formatObject(ctx: Context, value: any, level: number, inTypedArray: boo
     if (size === 0 && isEmpty()) return `${open}}`;
     items = (level) => formatEntries(ctx, size, Map.prototype.entries.call(value), level);
   } else if (ArrayBuffer.isView(value) && typedArrayName(value) !== undefined) {
-    if (Buffer.isBuffer(value)) return inspectBuffer(value as unknown as Uint8Array);
     const list = value as unknown as ArrayLike<number | bigint>;
     type = typedArrayName(value)!;
     keys = extraKeysOf(list, ctx.showHidden);
@@ -615,13 +613,6 @@ function formatObject(ctx: Context, value: any, level: number, inTypedArray: boo
   ctx.written[ctx.indent] = (ctx.written[ctx.indent] ?? 0) + text.length;
   if (ctx.written[ctx.indent] > 2 ** 27) ctx.depth = -1;
   return text;
-}
-
-const MAX_BUFFER_BYTES = 50;
-
-function inspectBuffer(bytes: Uint8Array): string {
-  const more = bytes.length - MAX_BUFFER_BYTES;
-  return `<Buffer ${hex(bytes.subarray(0, MAX_BUFFER_BYTES))}${more > 0 ? ` ... ${more} more byte${plural(more)}` : ""}>`;
 }
 
 const hex = (bytes: Uint8Array): string => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join(" ");
