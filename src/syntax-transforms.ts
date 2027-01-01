@@ -106,7 +106,6 @@ export function esmToCjs(
   }
 }
 
-// collect ESM→CJS patches from a pre-parsed AST, pushes into the patches array
 // `export * from`: every export of the source but its default, and none the
 // module exports itself (its own exports win, wherever they are declared).
 // No `Object` reference: modules may declare their own (typebox 1.x, #56).
@@ -115,6 +114,71 @@ function exportStarFrom(target: string, source: string): string {
   return `;(function (t, m) { var h = {}.hasOwnProperty; for (var k in m) if (k !== "default" && h.call(m, k) && !h.call(t, k)) t[k] = m[k]; })(${target}, ${source})`;
 }
 
+/** `target.name`, for an export whose name may be a string ("a-b"). */
+function exportMember(target: string, exported: any): string {
+  return exported.type === "Identifier"
+    ? `${target}.${exported.name}`
+    : `${target}[${JSON.stringify(exported.value)}]`;
+}
+
+// An export that reads its binding each time: the value may still change.
+// No `Object` reference, as above.
+function liveExport(target: string, exported: any, local: string): string {
+  const name = JSON.stringify(exported.name ?? exported.value);
+  return `;({}).constructor.defineProperty(${target}, ${name}, { get() { return ${local}; }, enumerable: true })`;
+}
+
+/** What the statement declares or runs, without `export`; null for neither. */
+function exportedStatement(node: any): any {
+  switch (node.type) {
+    case "ExportAllDeclaration":
+    case "EmptyStatement":
+      return null;
+    case "ExportNamedDeclaration":
+      return node.declaration; // null: export { a }
+    case "ExportDefaultDeclaration":
+      // an expression is most often `export default a`, next to the list
+      return /^(?:Class|Function)Declaration$/.test(node.declaration.type) ? node.declaration : null;
+  }
+  return node;
+}
+
+/**
+ * Where the last statement starts that declares or runs something. An
+ * `export { a }` after it sees the values the module leaves behind.
+ */
+function lastEffectStart(body: any[]): number {
+  for (let i = body.length - 1; i >= 0; i--) {
+    const statement = exportedStatement(body[i]);
+    if (statement && statement.type !== "FunctionDeclaration") return body[i].start;
+  }
+  return -1;
+}
+
+/** The kind of each top-level binding, and where its declaration ends. */
+function topLevelBindings(body: any[]): Map<string, { kind: string; end: number }> {
+  const bindings = new Map<string, { kind: string; end: number }>();
+  for (const node of body) {
+    const statement = exportedStatement(node);
+    const end = node.end;
+    switch (statement?.type) {
+      case "FunctionDeclaration":
+      case "ClassDeclaration":
+        if (statement.id) bindings.set(statement.id.name, { kind: statement.type === "ClassDeclaration" ? "class" : "function", end });
+        break;
+      case "VariableDeclaration":
+        for (const d of statement.declarations) {
+          for (const name of extractBindingNames(d.id)) bindings.set(name, { kind: statement.kind, end });
+        }
+        break;
+      case "ImportDeclaration":
+        for (const s of statement.specifiers) bindings.set(s.local.name, { kind: "import", end });
+    }
+  }
+  return bindings;
+}
+
+// collect ESM→CJS patches from a pre-parsed AST, pushes into the patches array
 export function collectEsmCjsPatches(
   ast: any,
   code: string,
@@ -149,6 +213,9 @@ export function collectEsmCjsPatches(
       topLevelFunctions.add(node.id.name);
     }
   }
+
+  let lastEffect: number | null = null;
+  let bindings: ReturnType<typeof topLevelBindings> | null = null;
 
   for (const node of ast.body) {
     if (node.type === "ImportDeclaration") {
@@ -200,7 +267,7 @@ export function collectEsmCjsPatches(
             .map((s: any) =>
               s.imported.name === s.local.name
                 ? s.local.name
-                : `${s.imported.name}: ${s.local.name}`,
+                : `${s.imported.name ?? JSON.stringify(s.imported.value)}: ${s.local.name}`,
             )
             .join(", ");
           if (needsTmp) {
@@ -224,7 +291,7 @@ export function collectEsmCjsPatches(
             updates.push(`${defSpec.local.name} = ${m} && ${m}.__esModule ? ${m}.default : ${m}`);
           }
           for (const s of namedSpecs) {
-            updates.push(`${s.local.name} = ${m}.${s.imported.name}`);
+            updates.push(`${s.local.name} = ${exportMember(m, s.imported)}`);
           }
           lines.push(
             `typeof __liveImport === "function" && __liveImport(${JSON.stringify(src)}, function (${m}) { ${updates.join("; ")}; })`,
@@ -309,19 +376,36 @@ export function collectEsmCjsPatches(
         for (const spec of node.specifiers) {
           if (spec.local.name === "default") {
             lines.push(
-              `${namedTarget}.${spec.exported.name} = ${tmp} && ${tmp}.__esModule ? ${tmp}.default : ${tmp}`,
+              `${exportMember(namedTarget, spec.exported)} = ${tmp} && ${tmp}.__esModule ? ${tmp}.default : ${tmp}`,
             );
           } else {
             lines.push(
-              `${namedTarget}.${spec.exported.name} = ${tmp}.${spec.local.name}`,
+              `${exportMember(namedTarget, spec.exported)} = ${exportMember(tmp, spec.local)}`,
             );
           }
         }
         replace(node.start, node.end, lines.join("; ") + ";");
       } else {
-        const lines = node.specifiers.map(
-          (s: any) => `${namedTarget}.${s.exported.name} = ${s.local.name}`,
-        );
+        // The place of the list means nothing in an ES module: it may stand
+        // above the declaration of `a`, or above what gives `a` its value.
+        lastEffect ??= lastEffectStart(ast.body);
+        if (node.start < lastEffect) bindings ??= topLevelBindings(ast.body);
+        const lines: string[] = [];
+        for (const s of node.specifiers) {
+          const local = s.local.name;
+          const assignment = `${exportMember(namedTarget, s.exported)} = ${local}`;
+          if (node.start > lastEffect) {
+            lines.push(assignment);
+            continue;
+          }
+          // one that isn't known is a `var` inside a block
+          const { kind, end } = bindings!.get(local) ?? { kind: "var", end: -1 };
+          const statement =
+            kind === "let" || kind === "var" ? liveExport(namedTarget, s.exported, local) : assignment;
+          // reading it before its declaration throws
+          if (end > node.start && kind !== "function") replace(end, end, `;${statement};`);
+          else lines.push(statement);
+        }
         replace(node.start, node.end, lines.join("; ") + ";");
         // `function f() {}` ... `export { f }` (bundler output puts the list
         // last): hoist like `export function f` so a circular importer sees
