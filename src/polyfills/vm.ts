@@ -2,6 +2,7 @@
 
 import * as acorn from "acorn";
 import { applyPatches, collectEsmCjsPatches } from "../syntax-transforms.js";
+import { followExports, liveExporter, makeLive, updateImporter } from "../helpers/live-bindings.js";
 
 
 /* ------------------------------------------------------------------ */
@@ -356,7 +357,7 @@ type CompiledModule = (
   importBinding: (specifier: string) => unknown,
   importMeta: () => Record<string, unknown>,
   dynamicImport: (specifier: unknown, options?: { with?: Record<string, string> }) => Promise<unknown>,
-  liveImport: (specifier: string, update: (ns: unknown) => void) => void,
+  liveImport: (specifier: string, update: (ns: unknown) => void, passesOn?: 1) => void,
 ) => unknown;
 
 const MODULE_PARAMS = "__vmModule, __vmImport, __vmImportMeta, __vmDynamicImport, __liveImport";
@@ -476,10 +477,21 @@ export class SourceTextModule extends Module {
       (specifier) => this._dependency(specifier)._namespace,
       () => this._importMeta(),
       (specifier, options) => this._dynamicImport(specifier, options),
-      (specifier, update) => {
-        const dep = this._dependency(specifier);
-        if (dep._status === "evaluating") dep._onEvaluated.push(() => update(dep._namespace));
-      },
+      Object.assign(
+        (specifier: string, update: (ns: unknown) => void, passesOn?: 1) => {
+          const dep = this._dependency(specifier);
+          const own = passesOn ? ns : null;
+          if (dep._status !== "evaluating") {
+            followExports(dep._namespace, update, own);
+            return;
+          }
+          if (own) makeLive(own);
+          dep._onEvaluated.push(() => {
+            if (!followExports(dep._namespace, update, own)) updateImporter(dep._namespace, update, own);
+          });
+        },
+        { exporter: () => liveExporter(ns) },
+      ),
     );
     return this._isAsync ? (result as Promise<unknown>) : undefined;
   }

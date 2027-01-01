@@ -2,6 +2,7 @@
 
 import * as acorn from "acorn";
 import { blank, keepLines } from "./helpers/keep-lines.js";
+import { extractBindingNames, findLateAssignments } from "./helpers/late-assignments.js";
 
 // Pre-compiled regex patterns for fallback paths (avoid per-call compilation)
 const RE_AWAIT_QUICK = /\bawait\b/;
@@ -56,10 +57,12 @@ export interface ESMToCJSOptions {
    */
   importCall?: string;
   /**
-   * Keep default and named import bindings in step with the exporter when
-   * it was still loading (a circular import): the bindings become `let`
-   * and a `__liveImport(specifier, update)` call, which the module loader
-   * provides, re-reads them once the exporter finishes.
+   * Keep what is imported in step with the exporter, which may still be
+   * loading (a circular import) or assign an exported variable later on: the
+   * bindings become `let`, and a `__liveImport(specifier, update, exports)`
+   * call, which the module loader provides, reads them again when they
+   * change. `exports` is 1 when the module exports some of them in turn.
+   * See helpers/live-bindings.ts.
    */
   liveImports?: boolean;
 }
@@ -110,8 +113,13 @@ export function esmToCjs(
 // module exports itself (its own exports win, wherever they are declared).
 // No `Object` reference: modules may declare their own (typebox 1.x, #56).
 // The leading `;` keeps a previous line without one from calling it.
-function exportStarFrom(target: string, source: string): string {
-  return `;(function (t, m) { var h = {}.hasOwnProperty; for (var k in m) if (k !== "default" && h.call(m, k) && !h.call(t, k)) t[k] = m[k]; })(${target}, ${source})`;
+// With `live`, the source's specifier, a changed export is copied again,
+// unless the module has put its own in place since.
+function exportStarFrom(target: string, source: string, live?: string): string {
+  if (!live) {
+    return `;(function (t, m) { var h = {}.hasOwnProperty; for (var k in m) if (k !== "default" && h.call(m, k) && !h.call(t, k)) t[k] = m[k]; })(${target}, ${source})`;
+  }
+  return `;(function (t, m, l) { var s = {}, h = s.hasOwnProperty, c = function (m) { for (var k in m) if (k !== "default" && h.call(m, k) && (h.call(s, k) ? t[k] === s[k] : !h.call(t, k))) t[k] = s[k] = m[k]; }; c(m); l && l(${live}, c, 1); })(${target}, ${source}, typeof __liveImport === "function" && __liveImport)`;
 }
 
 /** `target.name`, for an export whose name may be a string ("a-b"). */
@@ -126,6 +134,25 @@ function exportMember(target: string, exported: any): string {
 function liveExport(target: string, exported: any, local: string): string {
   const name = JSON.stringify(exported.name ?? exported.value);
   return `;({}).constructor.defineProperty(${target}, ${name}, { get() { return ${local}; }, enumerable: true })`;
+}
+
+/** The local variables that are exported, each with the names it has outside. */
+function exportedLocals(body: any[]): Map<string, any[]> {
+  const exported = new Map<string, any[]>();
+  const add = (local: string, name: any): void => {
+    const names = exported.get(local);
+    if (names) names.push(name);
+    else exported.set(local, [name]);
+  };
+  for (const node of body) {
+    if (node.type !== "ExportNamedDeclaration" || node.source) continue;
+    for (const s of node.specifiers) add(s.local.name, s.exported);
+    if (node.declaration?.type !== "VariableDeclaration") continue;
+    for (const d of node.declaration.declarations) {
+      for (const name of extractBindingNames(d.id)) add(name, { type: "Identifier", name });
+    }
+  }
+  return exported;
 }
 
 /** What the statement declares or runs, without `export`; null for neither. */
@@ -214,8 +241,15 @@ export function collectEsmCjsPatches(
     }
   }
 
+  const exportedAs = exportedLocals(ast.body);
+  const bindings = exportedAs.size > 0 ? topLevelBindings(ast.body) : null;
+  // one that isn't known is a `var` inside a block
+  const isVariable = (name: string): boolean => /^(let|var)$/.test(bindings!.get(name)?.kind ?? "var");
+  // where functions of the module assign the variables it exports
+  const variables = new Set(options.liveImports ? [...exportedAs.keys()].filter(isVariable) : []);
+  const late = variables.size > 0 ? findLateAssignments(code, ast.body, variables) : [];
+  const changing = new Set(late.flatMap((a) => a.names));
   let lastEffect: number | null = null;
-  let bindings: ReturnType<typeof topLevelBindings> | null = null;
 
   for (const node of ast.body) {
     if (node.type === "ImportDeclaration") {
@@ -293,8 +327,14 @@ export function collectEsmCjsPatches(
           for (const s of namedSpecs) {
             updates.push(`${s.local.name} = ${exportMember(m, s.imported)}`);
           }
+          const passedOn = updates.length;
+          for (const s of defSpec ? [defSpec, ...namedSpecs] : namedSpecs) {
+            for (const exported of exportedAs.get(s.local.name) ?? []) {
+              updates.push(`${exportMember(namedTarget, exported)} = ${s.local.name}`);
+            }
+          }
           lines.push(
-            `typeof __liveImport === "function" && __liveImport(${JSON.stringify(src)}, function (${m}) { ${updates.join("; ")}; })`,
+            `typeof __liveImport === "function" && __liveImport(${JSON.stringify(src)}, function (${m}) { ${updates.join("; ")}; }${updates.length > passedOn ? ", 1" : ""})`,
           );
         }
         replace(node.start, node.end, lines.join("; ") + ";");
@@ -371,38 +411,33 @@ export function collectEsmCjsPatches(
         }
       } else if (node.source) {
         const src = node.source.value;
-        const tmp = `__reexport_${node.start}`;
-        const lines = [`const ${tmp} = ${importCall}(${JSON.stringify(src)})`];
-        for (const spec of node.specifiers) {
-          if (spec.local.name === "default") {
-            lines.push(
-              `${exportMember(namedTarget, spec.exported)} = ${tmp} && ${tmp}.__esModule ? ${tmp}.default : ${tmp}`,
-            );
-          } else {
-            lines.push(
-              `${exportMember(namedTarget, spec.exported)} = ${exportMember(tmp, spec.local)}`,
-            );
-          }
+        const reexport = `__reexport_${node.start}`;
+        const copies = node.specifiers.map((spec: any) =>
+          spec.local.name === "default"
+            ? `${exportMember(namedTarget, spec.exported)} = m && m.__esModule ? m.default : m;`
+            : `${exportMember(namedTarget, spec.exported)} = ${exportMember("m", spec.local)};`,
+        );
+        const from = JSON.stringify(src);
+        let statement = `const ${reexport} = function (m) { ${copies.join(" ")} }; ${reexport}(${importCall}(${from}));`;
+        if (options.liveImports) {
+          statement += ` typeof __liveImport === "function" && __liveImport(${from}, ${reexport}, 1);`;
         }
-        replace(node.start, node.end, lines.join("; ") + ";");
+        replace(node.start, node.end, statement);
       } else {
         // The place of the list means nothing in an ES module: it may stand
         // above the declaration of `a`, or above what gives `a` its value.
         lastEffect ??= lastEffectStart(ast.body);
-        if (node.start < lastEffect) bindings ??= topLevelBindings(ast.body);
         const lines: string[] = [];
         for (const s of node.specifiers) {
           const local = s.local.name;
           const assignment = `${exportMember(namedTarget, s.exported)} = ${local}`;
           if (node.start > lastEffect) {
-            lines.push(assignment);
+            lines.push(changing.has(local) ? liveExport(namedTarget, s.exported, local) : assignment);
             continue;
           }
-          // one that isn't known is a `var` inside a block
-          const { kind, end } = bindings!.get(local) ?? { kind: "var", end: -1 };
-          const statement =
-            kind === "let" || kind === "var" ? liveExport(namedTarget, s.exported, local) : assignment;
+          const statement = isVariable(local) ? liveExport(namedTarget, s.exported, local) : assignment;
           // reading it before its declaration throws
+          const { kind, end } = bindings!.get(local) ?? { kind: "var", end: -1 };
           if (end > node.start && kind !== "function") replace(end, end, `;${statement};`);
           else lines.push(statement);
         }
@@ -436,10 +471,41 @@ export function collectEsmCjsPatches(
         replace(
           node.start,
           node.end,
-          exportStarFrom(namedTarget, `${importCall}(${JSON.stringify(src)})`) + ";",
+          exportStarFrom(
+            namedTarget,
+            `${importCall}(${JSON.stringify(src)})`,
+            options.liveImports ? JSON.stringify(src) : undefined,
+          ) + ";",
         );
       }
     }
+  }
+
+  // `n++` becomes `__liveExport(n++, "n")`, and a loop that assigns `n`
+  // starts its body with `__liveExport(0, "n")`. Where several go in one
+  // place the last one pushed comes first (see applyPatches): what closes
+  // before what opens, and `late` has an outer node before the ones in it.
+  const opening: typeof patches = [];
+  const closing: typeof patches = [];
+  for (const { node, names } of late) {
+    const exported = names.flatMap((name) => exportedAs.get(name)!.map((e) => JSON.stringify(e.name ?? e.value)));
+    const { start, end } = node.body ?? node;
+    if (node.body) {
+      const calls = exported.map((name) => `__liveExport(0, ${name});`).join(" ");
+      if (node.body.type === "BlockStatement") opening.push([start + 1, start + 1, calls]);
+      else {
+        opening.push([start, start, `{ ${calls} `]);
+        closing.push([end, end, " }"]);
+      }
+    } else {
+      // the space is for `return[a] = ...`
+      opening.push([start, start, " " + "__liveExport(".repeat(exported.length)]);
+      closing.push([end, end, exported.map((name) => `, ${name})`).join("")]);
+    }
+  }
+  patches.push(...opening.reverse(), ...closing);
+  if (late.length > 0) {
+    replace(0, 0, 'var __liveExport = typeof __liveImport === "function" ? __liveImport.exporter() : function (v) { return v; }; ');
   }
 
   // hoist exports.X = X for every `export function X` so circular consumers
@@ -459,41 +525,6 @@ function esmToCjsViaAst(code: string, options: ESMToCJSOptions): string {
   collectEsmCjsPatches(ast as any, code, patches, options);
 
   return applyPatches(code, patches);
-}
-
-// extract all bound names from a destructuring pattern or identifier
-function extractBindingNames(pattern: any): string[] {
-  if (pattern.type === "Identifier") {
-    return [pattern.name];
-  }
-  if (pattern.type === "ObjectPattern") {
-    const names: string[] = [];
-    for (const prop of pattern.properties) {
-      if (prop.type === "RestElement") {
-        names.push(...extractBindingNames(prop.argument));
-      } else {
-        names.push(...extractBindingNames(prop.value));
-      }
-    }
-    return names;
-  }
-  if (pattern.type === "ArrayPattern") {
-    const names: string[] = [];
-    for (const elem of pattern.elements) {
-      if (elem) {
-        if (elem.type === "RestElement") {
-          names.push(...extractBindingNames(elem.argument));
-        } else {
-          names.push(...extractBindingNames(elem));
-        }
-      }
-    }
-    return names;
-  }
-  if (pattern.type === "AssignmentPattern") {
-    return extractBindingNames(pattern.left);
-  }
-  return [];
 }
 
 export function hasTopLevelAwait(code: string): boolean {
