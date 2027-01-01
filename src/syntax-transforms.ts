@@ -178,6 +178,24 @@ function exportedStatement(node: any): any {
   return node;
 }
 
+/** Whether the statement does something when it is reached, other than importing. */
+function runsCode(node: any): boolean {
+  switch (node.type) {
+    case "ImportDeclaration":
+    case "ExportAllDeclaration":
+    case "FunctionDeclaration":
+    case "EmptyStatement":
+      return false;
+    case "ExportNamedDeclaration":
+    case "ExportDefaultDeclaration":
+      return !!node.declaration && node.declaration.type !== "FunctionDeclaration";
+    case "ExpressionStatement":
+      // "use strict"
+      return node.directive === undefined;
+  }
+  return true;
+}
+
 /**
  * Where the last statement starts that declares or runs something. An
  * `export { a }` after it sees the values the module leaves behind.
@@ -269,13 +287,27 @@ export function collectEsmCjsPatches(
   const changing = new Set(late.flatMap((a) => a.names));
   let lastEffect: number | null = null;
 
+  // What a module imports runs before its own code, also when the import is
+  // further down: those go in front of the first statement that runs code.
+  const firstToRun = ast.body.findIndex(runsCode);
+  const lateImports: string[] = [];
+  const replaceImport = (node: any, statement: string): void => {
+    if (firstToRun === -1 || node.start < ast.body[firstToRun].start) {
+      replace(node.start, node.end, statement);
+    } else {
+      lateImports.push(statement);
+      // still ends a statement above it that has no semicolon
+      replace(node.start, node.end, ";");
+    }
+  };
+
   for (const node of ast.body) {
     if (node.type === "ImportDeclaration") {
       const src = node.source.value;
       const specs = node.specifiers;
 
       if (specs.length === 0) {
-        replace(node.start, node.end, `${importCall}(${JSON.stringify(src)});`);
+        replaceImport(node, `${importCall}(${JSON.stringify(src)});`);
       } else {
         const defSpec = specs.find(
           (s: any) => s.type === "ImportDefaultSpecifier",
@@ -355,7 +387,7 @@ export function collectEsmCjsPatches(
             `typeof __liveImport === "function" && __liveImport(${JSON.stringify(src)}, function (${m}) { ${updates.join("; ")}; }${updates.length > passedOn ? ", 1" : ""})`,
           );
         }
-        replace(node.start, node.end, lines.join("; ") + ";");
+        replaceImport(node, lines.join("; ") + ";");
       }
     } else if (node.type === "ExportDefaultDeclaration") {
       const decl = node.declaration;
@@ -453,7 +485,7 @@ export function collectEsmCjsPatches(
         if (options.liveImports) {
           statement += ` typeof __liveImport === "function" && __liveImport(${from}, ${reexport}, 1);`;
         }
-        replace(node.start, node.end, statement);
+        replaceImport(node, statement);
       } else {
         // The place of the list means nothing in an ES module: it may stand
         // above the declaration of `a`, or above what gives `a` its value.
@@ -498,15 +530,10 @@ export function collectEsmCjsPatches(
       const src = node.source.value;
       if (node.exported) {
         const name = node.exported.name || node.exported.value;
-        replace(
-          node.start,
-          node.end,
-          `${namedTarget}[${JSON.stringify(name)}] = ${importCall}(${JSON.stringify(src)});`,
-        );
+        replaceImport(node, `${namedTarget}[${JSON.stringify(name)}] = ${importCall}(${JSON.stringify(src)});`);
       } else {
-        replace(
-          node.start,
-          node.end,
+        replaceImport(
+          node,
           exportStarFrom(
             namedTarget,
             `${importCall}(${JSON.stringify(src)})`,
@@ -540,6 +567,11 @@ export function collectEsmCjsPatches(
     }
   }
   patches.push(...opening.reverse(), ...closing);
+  if (lateImports.length > 0) {
+    // behind the statement before it, so that its own line stays as it is
+    const at = firstToRun > 0 ? ast.body[firstToRun - 1].end : 0;
+    replace(at, at, `;${lateImports.join(" ")} `);
+  }
   if (late.length > 0) {
     replace(0, 0, 'var __liveExport = typeof __liveImport === "function" ? __liveImport.exporter() : function (v) { return v; }; ');
   }
