@@ -88,7 +88,7 @@ describe("inspect prints an error like Node", () => {
   });
 
   it("itself as its cause", () => {
-    expect(inspect(circular())).toBe(`Error: m${FRAMES} {\n  [cause]: [Circular]\n}`);
+    expect(inspect(circular())).toBe(`<ref *1> Error: m${FRAMES} {\n  [cause]: [Circular *1]\n}`);
   });
 
   it("bytes, as execSync's errors have them", () => {

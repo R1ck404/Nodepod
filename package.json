@@ -90,7 +90,8 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "THIRD-PARTY-NOTICES.md"
   ],
   "sideEffects": [
     "./src/index.ts",

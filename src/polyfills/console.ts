@@ -1,7 +1,8 @@
 // Node's console, for `new Console(stdout, stderr)` and for the `console` of
 // the scripts that run here (see createConsole).
 
-import { errorStack, format, inspect, stripVTControlCharacters } from "./util.js";
+import { errorStack } from "../helpers/error-stack.js";
+import { format, inspect, stripVTControlCharacters } from "./inspect.js";
 
 /** Prints a line for one of the methods "log", "info", "debug", "dir", "warn" or "error". */
 export type PrintLine = (method: string, args: unknown[]) => void;
@@ -218,7 +219,7 @@ function formatTime(ms: number): string {
 function tableOf(data: object, properties?: readonly string[]): string {
   const cell = (value: unknown): string => {
     const isLarge = value !== null && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length > 2;
-    return inspect(value, { depth: isLarge ? -1 : 0, maxArrayLength: 3 });
+    return inspect(value, { depth: isLarge ? -1 : 0, maxArrayLength: 3, breakLength: Infinity });
   };
   if (data instanceof Map) {
     const entries = [...data];
