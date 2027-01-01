@@ -3236,6 +3236,10 @@ export const ShellProcess = function ShellProcess(this: any) {
 } as unknown as ShellProcessConstructor;
 
 withName("ChildProcess", ShellProcess);
+
+/** The class of what `spawn` and the others return, under Node's name. */
+export const ChildProcess = ShellProcess;
+
 Object.setPrototypeOf(ShellProcess.prototype, EventEmitter.prototype);
 
 ShellProcess.prototype.kill = function kill(this: any, sig?: string): boolean {
@@ -3274,6 +3278,7 @@ export default {
   spawnSync,
   fork,
   promises,
+  ChildProcess,
   ShellProcess,
   initShellExec,
   shellExec,

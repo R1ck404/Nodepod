@@ -3,6 +3,7 @@
 import type { VolumeSnapshot, VolumeEntry } from './engine-types.js';
 import { bytesToBase64, base64ToBytes } from './helpers/byte-encoding.js';
 import { MOCK_IDS, MOCK_FS } from './constants/config.js';
+import { Stats } from './helpers/stats.js';
 import type { MemoryHandler } from './memory-handler.js';
 import pako from 'pako';
 import { lastForegroundActivity } from './helpers/foreground-activity.js';
@@ -318,37 +319,7 @@ type FileWriteHandler = (filePath: string, content: Uint8Array) => void;
 type FileDeleteHandler = (filePath: string) => void;
 type VolumeEventHandler = FileChangeHandler | FileWriteHandler | FileDeleteHandler;
 
-export interface FileStat {
-  isFile(): boolean;
-  isDirectory(): boolean;
-  isSymbolicLink(): boolean;
-  isBlockDevice(): boolean;
-  isCharacterDevice(): boolean;
-  isFIFO(): boolean;
-  isSocket(): boolean;
-  size: number;
-  mode: number;
-  mtime: Date;
-  atime: Date;
-  ctime: Date;
-  birthtime: Date;
-  mtimeMs: number;
-  atimeMs: number;
-  ctimeMs: number;
-  birthtimeMs: number;
-  nlink: number;
-  uid: number;
-  gid: number;
-  dev: number;
-  ino: number;
-  rdev: number;
-  blksize: number;
-  blocks: number;
-  atimeNs: bigint;
-  mtimeNs: bigint;
-  ctimeNs: bigint;
-  birthtimeNs: bigint;
-}
+export type FileStat = Stats;
 
 export type WatchEventKind = 'change' | 'rename';
 export type WatchCallback = (event: WatchEventKind, name: string | null) => void;
@@ -464,8 +435,6 @@ const SYSTEM_ERROR_DESCRIPTIONS: Record<string, string> = {
 
 // stat predicates: one shared function per answer instead of a closure per
 // stat (node.kind never changes, so the answers are fixed at stat time)
-const STAT_TRUE = (): boolean => true;
-const STAT_FALSE = (): boolean => false;
 // Device files the engine writes at /dev: stat reports them as character devices (S_IFCHR), as on Linux.
 const CHAR_DEVICES = new Set(['/dev/null', '/dev/zero', '/dev/random', '/dev/urandom', '/dev/tty']);
 
@@ -2943,50 +2912,27 @@ export class MemoryVolume {
       ? (inode?.content?.length ?? inode?.packed?.length ?? node.lazySize ?? inode?.src?.length ?? 0)
       : 0;
     const ts = inode?.mtime ?? node.modified;
-    const uid = inode?.uid ?? node.uid ?? MOCK_IDS.UID;
-    const gid = inode?.gid ?? node.gid ?? MOCK_IDS.GID;
-    const atimeMs = inode?.atime ?? node.atime ?? ts;
-    const ctimeMs = inode?.ctime ?? ts;
-    // These timestamps commonly match. BigInts are immutable, so reuse the
-    // conversion while keeping each Date independent and each stat a snapshot.
-    const mtimeNs = BigInt(ts) * 1000000n;
-
-    const device = node.kind === 'file' && CHAR_DEVICES.has(norm);
-    const result: FileStat = {
-      isFile: node.kind === 'file' && !device ? STAT_TRUE : STAT_FALSE,
-      isDirectory: node.kind === 'directory' ? STAT_TRUE : STAT_FALSE,
-      isSymbolicLink: STAT_FALSE,
-      isBlockDevice: STAT_FALSE,
-      isCharacterDevice: device ? STAT_TRUE : STAT_FALSE,
-      isFIFO: STAT_FALSE,
-      isSocket: STAT_FALSE,
-      size: fileSize,
-      // File-type bits as in Node (S_IFDIR / S_IFREG), so code that reads `mode` (tar, Emscripten's NODEFS) tells
-      // folders from files; lstat's symlinks carry S_IFLNK the same way.
-      mode: node.kind === 'directory'
+    const result = new Stats(
+      0,
+      // File-type bits as in Node (S_IFDIR / S_IFREG): isFile() and the like
+      // go by them, and so does code that reads `mode` (tar, Emscripten's
+      // NODEFS); lstat's symlinks carry S_IFLNK the same way.
+      node.kind === 'directory'
         ? 0o040000 | ((node.mode ?? 0o755) & 0o7777)
-        : device ? 0o020666 : 0o100000 | ((inode?.mode ?? 0o644) & 0o7777),
-      mtime: new Date(ts),
-      atime: new Date(atimeMs),
-      ctime: new Date(ctimeMs),
-      birthtime: new Date(ts),
-      mtimeMs: ts,
-      atimeMs,
-      ctimeMs,
-      birthtimeMs: ts,
-      nlink: inode?.nlink ?? 1,
-      uid,
-      gid,
-      dev: 0,
-      ino: inode?.ino ?? this._inoFor(norm),
-      rdev: 0,
-      blksize: MOCK_FS.BLOCK_SIZE,
-      blocks: Math.ceil(fileSize / MOCK_FS.BLOCK_CALC_SIZE),
-      atimeNs: atimeMs === ts ? mtimeNs : BigInt(atimeMs) * 1000000n,
-      mtimeNs,
-      ctimeNs: ctimeMs === ts ? mtimeNs : BigInt(ctimeMs) * 1000000n,
-      birthtimeNs: mtimeNs,
-    };
+        : node.kind === 'file' && CHAR_DEVICES.has(norm) ? 0o020666 : 0o100000 | ((inode?.mode ?? 0o644) & 0o7777),
+      inode?.nlink ?? 1,
+      inode?.uid ?? node.uid ?? MOCK_IDS.UID,
+      inode?.gid ?? node.gid ?? MOCK_IDS.GID,
+      0,
+      MOCK_FS.BLOCK_SIZE,
+      inode?.ino ?? this._inoFor(norm),
+      fileSize,
+      Math.ceil(fileSize / MOCK_FS.BLOCK_CALC_SIZE),
+      inode?.atime ?? node.atime ?? ts,
+      ts,
+      inode?.ctime ?? ts,
+      ts,
+    );
 
     if (this._handler) this._handler.statCache.set(norm, result);
     return result;
@@ -3002,39 +2948,22 @@ export class MemoryVolume {
 
     if (node.kind === 'symlink') {
       const mtimeMs = node.modified;
-      const atimeMs = node.atime ?? mtimeMs;
-      const mode = 0o120000 | ((node.mode ?? 0o777) & 0o777);
-      return {
-        isFile: STAT_FALSE,
-        isDirectory: STAT_FALSE,
-        isSymbolicLink: STAT_TRUE,
-        isBlockDevice: STAT_FALSE,
-        isCharacterDevice: STAT_FALSE,
-        isFIFO: STAT_FALSE,
-        isSocket: STAT_FALSE,
-        size: (node.target || '').length,
-        mode,
-        mtime: new Date(mtimeMs),
-        atime: new Date(atimeMs),
-        ctime: new Date(mtimeMs),
-        birthtime: new Date(mtimeMs),
+      return new Stats(
+        0,
+        0o120000 | ((node.mode ?? 0o777) & 0o777),
+        1,
+        node.uid ?? MOCK_IDS.UID,
+        node.gid ?? MOCK_IDS.GID,
+        0,
+        MOCK_FS.BLOCK_SIZE,
+        this._inoFor(norm),
+        (node.target || '').length,
+        0,
+        node.atime ?? mtimeMs,
         mtimeMs,
-        atimeMs,
-        ctimeMs: mtimeMs,
-        birthtimeMs: mtimeMs,
-        nlink: 1,
-        uid: node.uid ?? MOCK_IDS.UID,
-        gid: node.gid ?? MOCK_IDS.GID,
-        dev: 0,
-        ino: this._inoFor(norm),
-        rdev: 0,
-        blksize: MOCK_FS.BLOCK_SIZE,
-        blocks: 0,
-        atimeNs: BigInt(atimeMs) * 1000000n,
-        mtimeNs: BigInt(mtimeMs) * 1000000n,
-        ctimeNs: BigInt(mtimeMs) * 1000000n,
-        birthtimeNs: BigInt(mtimeMs) * 1000000n,
-      };
+        mtimeMs,
+        mtimeMs,
+      );
     }
     return this.statSync(norm);
   }

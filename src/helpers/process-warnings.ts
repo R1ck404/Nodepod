@@ -2,6 +2,8 @@
 // Node has that as an ordinary listener of the 'warning' event, so a program
 // can take it away with process.removeAllListeners("warning").
 
+import { invalidArgType } from "./argument-errors.js";
+
 export interface WarningOptions {
   type?: string;
   code?: string;
@@ -22,20 +24,6 @@ interface WarningProcess {
   throwDeprecation?: boolean;
   traceDeprecation?: boolean;
   traceProcessWarnings?: boolean;
-}
-
-function received(value: unknown): string {
-  if (value == null) return String(value);
-  if (typeof value === "function") return `function ${value.name}`;
-  if (typeof value === "object") return `an instance of ${value.constructor?.name ?? "Object"}`;
-  return `type ${typeof value} (${String(value)})`;
-}
-
-function invalidArgument(name: string, expected: string, value: unknown): TypeError {
-  return Object.assign(
-    new TypeError(`The "${name}" argument must be of type string${expected}. Received ${received(value)}`),
-    { code: "ERR_INVALID_ARG_TYPE" },
-  );
 }
 
 /** Options given to `node`, or through NODE_OPTIONS. */
@@ -77,12 +65,12 @@ export function createWarnings(proc: WarningProcess): {
       ctor = type;
       code = type = undefined;
     }
-    if (type !== undefined && typeof type !== "string") throw invalidArgument("type", "", type);
+    if (type !== undefined && typeof type !== "string") throw invalidArgType("type", "of type string", type);
     if (typeof code === "function") {
       ctor = code;
       code = undefined;
     } else if (code !== undefined && typeof code !== "string") {
-      throw invalidArgument("code", "", code);
+      throw invalidArgType("code", "of type string", code);
     }
 
     let error: Warning;
@@ -96,7 +84,7 @@ export function createWarnings(proc: WarningProcess): {
     } else if (warning instanceof Error) {
       error = warning;
     } else {
-      throw invalidArgument("warning", " or an instance of Error", warning);
+      throw invalidArgType("warning", "of type string or an instance of Error", warning);
     }
 
     if (error.name === "DeprecationWarning") {

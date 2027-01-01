@@ -1,6 +1,7 @@
 // Crypto polyfill using Web Crypto API with synchronous fallbacks
 
 import { scrypt as nobleScrypt } from "@noble/hashes/scrypt";
+import { CRYPTO_CONSTANTS } from "../constants/system.js";
 import { Buffer } from "./buffer.js";
 import { EventEmitter } from "./events.js";
 import { digestSync, hmacSync, createStreamingDigest, createStreamingHmac, type StreamingDigest } from "./sync-digest.js";
@@ -736,12 +737,7 @@ export function getHashes(): string[] {
   return ["sha1", "sha256", "sha384", "sha512"];
 }
 
-export const constants = {
-  SSL_OP_ALL: 0,
-  RSA_PKCS1_PADDING: 1,
-  RSA_PKCS1_OAEP_PADDING: 4,
-  RSA_PKCS1_PSS_PADDING: 6,
-};
+export const constants = CRYPTO_CONSTANTS;
 
 export function generateKeySync(
   type: string,
