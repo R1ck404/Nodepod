@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import * as nodePath from "node:path";
 import * as acorn from "acorn";
 import { topLevelParser } from "../syntax-transforms";
 import { normalize } from "../polyfills/path";
@@ -19,23 +20,6 @@ function rng(seed: number): () => number {
   };
 }
 
-// path.normalize as it was before the already-normalized fast path
-function referenceNormalize(inputPath: string): string {
-  if (!inputPath) return ".";
-  const rooted = inputPath.charAt(0) === "/";
-  const stack: string[] = [];
-  for (const token of inputPath.split("/").filter((t) => t.length > 0)) {
-    if (token === "..") {
-      if (stack.length > 0 && stack[stack.length - 1] !== "..") stack.pop();
-      else if (!rooted) stack.push("..");
-    } else if (token !== ".") {
-      stack.push(token);
-    }
-  }
-  const output = (rooted ? "/" : "") + stack.join("/");
-  return output || ".";
-}
-
 function randomPath(next: () => number): string {
   const parts = ["a", "b", ".", "..", "", ".hidden", "..x", "x..", "...", "node_modules", "@s", "é"];
   const segs: string[] = [];
@@ -45,11 +29,11 @@ function randomPath(next: () => number): string {
 }
 
 describe("path.normalize", () => {
-  it("matches the full normalization on random paths", () => {
+  it("gives what Node's does for random paths", () => {
     const next = rng(1);
     for (let i = 0; i < 50_000; i++) {
       const p = randomPath(next);
-      expect(normalize(p)).toBe(referenceNormalize(p));
+      expect(normalize(p)).toBe(nodePath.posix.normalize(p));
     }
   });
 });

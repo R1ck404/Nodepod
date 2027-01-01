@@ -70,12 +70,9 @@ describe("url.fileURLToPath", () => {
   });
 
   it("throws on non-file schemes", () => {
-    expect(() => fileURLToPath("https://example.com/x")).toThrow(/file:/);
-    try {
-      fileURLToPath("https://example.com/x");
-    } catch (e) {
-      expect((e as { code?: string }).code).toBe("ERR_INVALID_URL_SCHEME");
-    }
+    expect(() => fileURLToPath("https://example.com/x")).toThrow(
+      expect.objectContaining({ code: "ERR_INVALID_URL_SCHEME", message: "The URL must be of scheme file" }),
+    );
   });
 });
 

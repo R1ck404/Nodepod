@@ -1,11 +1,13 @@
 // lightweight REPL stub for compatibility
 
 
+import { parse } from "acorn";
 import { EventEmitter } from "./events.js";
-import { builtinModules } from "./module.js";
+import { inspect } from "./inspect.js";
+import { builtinModules as allModules } from "./module.js";
 import { withName } from "../helpers/class-names.js";
 
-export const _builtinLibs = builtinModules.filter(name => !name.startsWith("node:") && !name.startsWith("_"));
+export const _builtinLibs = allModules.filter(name => !name.startsWith("node:") && !name.startsWith("_"));
 
 /* ------------------------------------------------------------------ */
 /*  Constants                                                          */
@@ -120,6 +122,25 @@ REPLServer.prototype.setupHistory = function setupHistory(
 /*  Factory                                                            */
 /* ------------------------------------------------------------------ */
 
+/** How a REPL shows a value. Programs change its `options`. */
+export const writer = Object.assign((value: unknown): string => inspect(value, writer.options), {
+  options: { ...inspect.defaultOptions, showProxy: true } as Parameters<typeof inspect>[1] & object,
+});
+
+/** Whether it can be run as it is, or is a value. */
+export function isValidSyntax(input: string): boolean {
+  return [input, `_=${input}`].some((code) => {
+    try {
+      parse(code, { ecmaVersion: "latest", allowAwaitOutsideFunction: true });
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
+
+export const builtinModules = _builtinLibs;
+
 export function start(
   options?: string | Record<string, unknown>,
 ): REPLServer {
@@ -133,6 +154,9 @@ export function start(
 export default {
   _builtinLibs,
   start,
+  writer,
+  isValidSyntax,
+  builtinModules,
   REPLServer,
   Recoverable,
   REPL_MODE_SLOPPY,

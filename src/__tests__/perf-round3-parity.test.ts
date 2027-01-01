@@ -114,7 +114,7 @@ describe("path fast paths", () => {
     expect(path.join("", "")).toBe(".");
     // same as the old filter/join form
     expect(path.join("/a/", "/b/")).toBe(path.normalize(["/a/", "/b/"].join("/")));
-    expect((path.join as any)("a", undefined, "b")).toBe("a/b");
+    expect(() => (path.join as any)("a", undefined, "b")).toThrow('The "path" argument must be of type string.');
   });
 });
 

@@ -1,6 +1,7 @@
 // An open file with promises: what fs.promises.open() gives.
 // Ported from Node.js (see THIRD-PARTY-NOTICES.md).
 
+import { asyncDisposeSymbol } from "./dispose-symbols.js";
 import type { FileStat } from "../memory-volume.js";
 import { Buffer } from "../polyfills/buffer.js";
 import { EventEmitter } from "../polyfills/events.js";
@@ -310,7 +311,7 @@ export class FileHandle extends (EventEmitter as unknown as { new (): EventEmitt
     }
   }
 
-  async [Symbol.asyncDispose](): Promise<void> {
+  async [asyncDisposeSymbol](): Promise<void> {
     await this.close();
   }
 }

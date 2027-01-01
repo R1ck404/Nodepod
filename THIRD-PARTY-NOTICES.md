@@ -8,6 +8,7 @@ These files follow code of Node.js 22:
 | --- | --- | --- |
 | `src/polyfills/assert.ts` | the functions of `assert` | `lib/assert.js` |
 | `src/polyfills/buffer.ts` | `Buffer` and the rest of the module | `lib/buffer.js` |
+| `src/polyfills/diagnostics_channel.ts` | the channels | `lib/diagnostics_channel.js` |
 | `src/polyfills/events.ts` | the methods of `EventEmitter` | `lib/events.js` |
 | `src/polyfills/http-client.ts` | `http.ClientRequest` | `lib/_http_client.js` |
 | `src/polyfills/http-incoming.ts` | `http.IncomingMessage` | `lib/_http_incoming.js` |
@@ -16,7 +17,9 @@ These files follow code of Node.js 22:
 | `src/polyfills/inspect.ts` | `util.inspect` and `util.format` | `lib/internal/util/inspect.js` |
 | `src/polyfills/legacy-url.ts` | `url.parse`, `url.resolve` and `url.format` | `lib/url.js` |
 | `src/polyfills/outgoing-message.ts` | `http.OutgoingMessage` | `lib/_http_outgoing.js` |
+| `src/polyfills/path.ts` | POSIX paths | `lib/path.js` |
 | `src/polyfills/readline.ts` | the classes of `readline` and `readline/promises` | `lib/readline.js` and `lib/readline/promises.js` |
+| `src/polyfills/timers.ts` | the functions of `timers/promises` | `lib/timers/promises.js` |
 | `src/polyfills/zlib.ts` | the streams and functions of `zlib` | `lib/zlib.js` |
 | `src/helpers/array-diff.ts` | `util.diff`, also for `assert` | `lib/internal/assert/myers_diff.js` |
 | `src/helpers/assertion-error.ts` | `assert.AssertionError` | `lib/internal/assert/assertion_error.js` and `myers_diff.js` |
@@ -29,7 +32,11 @@ These files follow code of Node.js 22:
 | `src/helpers/file-arguments.ts` | the arguments of `fs` for open files | `lib/fs.js` and `lib/internal/fs/utils.js` |
 | `src/helpers/file-handle.ts` | the `FileHandle` of `fs.promises` | `lib/internal/fs/promises.js` |
 | `src/helpers/file-streams.ts` | `fs.ReadStream` and `fs.WriteStream` | `lib/internal/fs/streams.js` |
+| `src/helpers/file-url.ts` | `url.fileURLToPath` and `url.pathToFileURL` | `lib/internal/url.js` |
+| `src/helpers/histogram.ts` | the histograms of `perf_hooks` | `lib/internal/histogram.js` |
 | `src/helpers/mime-type.ts` | `util.MIMEType` and `util.MIMEParams` | `lib/internal/mime.js` |
+| `src/helpers/path-parts.ts` | what both kinds of paths share | `lib/path.js` |
+| `src/helpers/path-win32.ts` | Windows paths | `lib/path.js` |
 | `src/helpers/readline-interface.ts` | the line editor of `readline` | `lib/internal/readline/interface.js` |
 | `src/helpers/readline-keys.ts` | the keys a terminal sends | `utils.js` and `emitKeypressEvents.js` in `lib/internal/readline` |
 | `src/helpers/server-identity.ts` | `tls.checkServerIdentity` | `lib/tls.js` |

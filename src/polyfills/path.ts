@@ -1,319 +1,452 @@
-// POSIX path operations polyfill
+// node:path: programs see a Linux, so these are POSIX paths, and those of
+// Windows are in `win32`. Ported from Node's lib/path.js.
 
+import { requireString } from "../helpers/argument-errors.js";
+import { CHAR_DOT, CHAR_FORWARD_SLASH, formatPath, normalizeString, type ParsedPath } from "../helpers/path-parts.js";
+import { win32, type PathModule } from "../helpers/path-win32.js";
 
-// Path separator and delimiter constants
-export const sep = '/';
-export const delimiter = ':';
+export { win32 };
 
-// what normalize() would change: an empty, "." or ".." segment, or a
-// trailing slash. Most paths tools pass have none of them.
-const NEEDS_NORMALIZING = /\/\/|(?:^|\/)\.\.?(?:\/|$)|.\/$/;
+function isPosixPathSeparator(code: number): boolean {
+  return code === CHAR_FORWARD_SLASH;
+}
 
-export function normalize(inputPath: string): string {
-  if (!inputPath) return '.';
-  if (!NEEDS_NORMALIZING.test(inputPath)) return inputPath;
+const posixCwd = (): string => (globalThis.process as { cwd?(): string } | undefined)?.cwd?.() ?? "/";
 
-  const rooted = inputPath.charAt(0) === '/';
-  const tokens = inputPath.split('/').filter(t => t.length > 0);
-  const stack: string[] = [];
+// what normalize() would change: an empty, "." or ".." segment. Most paths
+// that tools pass have none of them.
+const NEEDS_NORMALIZING = /\/\/|(?:^|\/)\.\.?(?:\/|$)/;
 
-  for (const token of tokens) {
-    if (token === '..') {
-      if (stack.length > 0 && stack[stack.length - 1] !== '..') {
-        stack.pop();
-      } else if (!rooted) {
-        stack.push('..');
+export const posix = {
+  resolve(...args: string[]): string {
+    if (args.length === 0 || (args.length === 1 && (args[0] === "" || args[0] === "."))) {
+      const cwd = posixCwd();
+      if (cwd.charCodeAt(0) === CHAR_FORWARD_SLASH) {
+        return cwd;
       }
-    } else if (token !== '.') {
-      stack.push(token);
     }
-  }
+    let resolvedPath = "";
+    let resolvedAbsolute = false;
 
-  let output = stack.join('/');
-  if (rooted) {
-    output = '/' + output;
-  }
-  return output || '.';
-}
+    for (let i = args.length - 1; i >= 0 && !resolvedAbsolute; i--) {
+      const path = args[i];
+      if (typeof path !== "string") requireString(path, `paths[${i}]`);
 
-export function join(...fragments: string[]): string {
-  if (fragments.length === 0) return '.';
-  let combined = '';
-  let empty = true;
-  for (let i = 0; i < fragments.length; i++) {
-    const fragment = fragments[i];
-    if (fragment === '') continue;
-    if (typeof fragment !== 'string') {
-      // keep Array#join's coercion (null/undefined join as "") exactly
-      return normalize(fragments.filter(f => f !== '').join('/'));
+      // Skip empty entries
+      if (path.length === 0) {
+        continue;
+      }
+
+      resolvedPath = `${path}/${resolvedPath}`;
+      resolvedAbsolute =
+        path.charCodeAt(0) === CHAR_FORWARD_SLASH;
     }
-    combined = empty ? fragment : combined + '/' + fragment;
-    empty = false;
-  }
-  return normalize(combined);
-}
 
-// our URL polyfill auto-roots relative URLs at "http://localhost", so
-// jiti / tailwindcss config loaders end up passing strings like
-// "http://localhost/app/tailwind.config.js" into path.resolve. without
-// stripping we'd produce "/app/http://localhost/..." nonsense.
-const URL_SCHEME_RE = /^[a-z][a-z0-9+\-.]*:/i;
-
-function stripUrlScheme(seg: string): string {
-  if (!URL_SCHEME_RE.test(seg)) return seg;
-  try {
-    const u = new globalThis.URL(seg);
-    if (u.protocol === 'file:' || u.protocol === 'http:' || u.protocol === 'https:') {
-      const decoded = decodeURIComponent(u.pathname);
-      return decoded || seg;
+    if (!resolvedAbsolute) {
+      const cwd = posixCwd();
+      resolvedPath = `${cwd}/${resolvedPath}`;
+      resolvedAbsolute =
+        cwd.charCodeAt(0) === CHAR_FORWARD_SLASH;
     }
-  } catch {}
-  return seg;
-}
 
-// resolves right-to-left until an absolute path is formed
-export function resolve(...segments: string[]): string {
-  let accumulated = '';
+    // it ends in the "/" put after every part
+    if (resolvedAbsolute && !NEEDS_NORMALIZING.test(resolvedPath)) {
+      return resolvedPath === "/" ? "/" : resolvedPath.slice(0, -1);
+    }
 
-  for (let idx = segments.length - 1; idx >= 0; idx--) {
-    const raw = segments[idx];
-    if (!raw) continue;
-    const segment = stripUrlScheme(raw);
-    accumulated = segment + (accumulated ? '/' + accumulated : '');
-    if (accumulated.charAt(0) === '/') break;
-  }
+    // Normalize the path
+    resolvedPath = normalizeString(resolvedPath, !resolvedAbsolute, "/",
+                                   isPosixPathSeparator);
 
-  if (accumulated.charAt(0) !== '/') {
-    const workingDir =
-      typeof globalThis !== 'undefined' &&
-      globalThis.process &&
-      typeof globalThis.process.cwd === 'function'
-        ? globalThis.process.cwd()
-        : '/';
-    accumulated = workingDir + (accumulated ? '/' + accumulated : '');
-  }
+    if (resolvedAbsolute) {
+      return `/${resolvedPath}`;
+    }
+    return resolvedPath.length > 0 ? resolvedPath : ".";
+  },
 
-  return normalize(accumulated);
-}
+  normalize(path: string): string {
+    if (typeof path !== "string") requireString(path, "path");
 
-export function isAbsolute(targetPath: string): boolean {
-  if (!targetPath) return false;
-  if (targetPath.charAt(0) === '/') return true;
-  // file:/http:/https: stringified URLs are absolute resources, not relative
-  if (URL_SCHEME_RE.test(targetPath)) {
-    try {
-      const u = new globalThis.URL(targetPath);
-      if (u.protocol === 'file:' || u.protocol === 'http:' || u.protocol === 'https:') return true;
-    } catch {}
-  }
-  return false;
-}
+    if (path.length === 0)
+      return ".";
+    if (!NEEDS_NORMALIZING.test(path)) return path;
 
-// match node's path.posix.dirname: walk back to the last meaningful slash
-// and return everything before it, never normalize first. previously we
-// called normalize() up front which dropped leading "./" and broke
-// glob-parent (used by tailwind, fast-glob etc) which relies on the byte
-// length of the base to slice the glob suffix.
-export function dirname(targetPath: string): string {
-  const len = targetPath ? targetPath.length : 0;
-  if (len === 0) return '.';
+    const isAbsolute =
+      path.charCodeAt(0) === CHAR_FORWARD_SLASH;
+    const trailingSeparator =
+      path.charCodeAt(path.length - 1) === CHAR_FORWARD_SLASH;
 
-  const hasRoot = targetPath.charAt(0) === '/';
-  let end = -1;
-  let matchedSlash = true;
-  for (let i = len - 1; i >= 1; i--) {
-    if (targetPath.charAt(i) === '/') {
-      if (!matchedSlash) {
-        end = i;
+    // Normalize the path
+    path = normalizeString(path, !isAbsolute, "/", isPosixPathSeparator);
+
+    if (path.length === 0) {
+      if (isAbsolute)
+        return "/";
+      return trailingSeparator ? "./" : ".";
+    }
+    if (trailingSeparator)
+      path += "/";
+
+    return isAbsolute ? `/${path}` : path;
+  },
+
+  isAbsolute(path: string): boolean {
+    if (typeof path !== "string") requireString(path, "path");
+    return path.length > 0 &&
+           path.charCodeAt(0) === CHAR_FORWARD_SLASH;
+  },
+
+  join(...args: string[]): string {
+    if (args.length === 0)
+      return ".";
+
+    const path = [];
+    for (let i = 0; i < args.length; ++i) {
+      const arg = args[i];
+      if (typeof arg !== "string") requireString(arg, "path");
+      if (arg.length > 0) {
+        path.push(arg);
+      }
+    }
+
+    if (path.length === 0)
+      return ".";
+
+    return posix.normalize(path.join("/"));
+  },
+
+  relative(from: string, to: string): string {
+    if (typeof from !== "string") requireString(from, "from");
+    if (typeof to !== "string") requireString(to, "to");
+
+    if (from === to)
+      return "";
+
+    // Trim leading forward slashes.
+    from = posix.resolve(from);
+    to = posix.resolve(to);
+
+    if (from === to)
+      return "";
+
+    const fromStart = 1;
+    const fromEnd = from.length;
+    const fromLen = fromEnd - fromStart;
+    const toStart = 1;
+    const toLen = to.length - toStart;
+
+    // Compare paths to find the longest common path from root
+    const length = (fromLen < toLen ? fromLen : toLen);
+    let lastCommonSep = -1;
+    let i = 0;
+    for (; i < length; i++) {
+      const fromCode = from.charCodeAt(fromStart + i);
+      if (fromCode !== to.charCodeAt(toStart + i))
         break;
-      }
-    } else {
-      matchedSlash = false;
+      else if (fromCode === CHAR_FORWARD_SLASH)
+        lastCommonSep = i;
     }
-  }
+    if (i === length) {
+      if (toLen > length) {
+        if (to.charCodeAt(toStart + i) === CHAR_FORWARD_SLASH) {
+          // We get here if `from` is the exact base path for `to`.
+          // For example: from="/foo/bar"; to="/foo/bar/baz"
+          return to.slice(toStart + i + 1);
+        }
+        if (i === 0) {
+          // We get here if `from` is the root
+          // For example: from="/"; to="/foo"
+          return to.slice(toStart + i);
+        }
+      } else if (fromLen > length) {
+        if (from.charCodeAt(fromStart + i) ===
+            CHAR_FORWARD_SLASH) {
+          // We get here if `to` is the exact base path for `from`.
+          // For example: from="/foo/bar/baz"; to="/foo/bar"
+          lastCommonSep = i;
+        } else if (i === 0) {
+          // We get here if `to` is the root.
+          // For example: from="/foo/bar"; to="/"
+          lastCommonSep = 0;
+        }
+      }
+    }
 
-  if (end === -1) return hasRoot ? '/' : '.';
-  if (hasRoot && end === 0) return '/';
-  return targetPath.substring(0, end);
-}
+    let out = "";
+    // Generate the relative path based on the path difference between `to`
+    // and `from`.
+    for (i = fromStart + lastCommonSep + 1; i <= fromEnd; ++i) {
+      if (i === fromEnd ||
+          from.charCodeAt(i) === CHAR_FORWARD_SLASH) {
+        out += out.length === 0 ? ".." : "/..";
+      }
+    }
 
-// same as dirname: dont normalize, slice the literal last segment
-export function basename(targetPath: string, suffix?: string): string {
-  const len = targetPath ? targetPath.length : 0;
-  if (len === 0) return '';
+    // Lastly, append the rest of the destination (`to`) path that comes after
+    // the common path parts.
+    return `${out}${to.slice(toStart + lastCommonSep)}`;
+  },
 
-  // skip trailing slashes
-  let end = len;
-  while (end > 0 && targetPath.charAt(end - 1) === '/') end--;
-  if (end === 0) return '';
+  toNamespacedPath<T>(path: T): T | string {
+    // Non-op on posix systems
+    return path;
+  },
 
-  // find the last slash before `end`
-  let start = 0;
-  for (let i = end - 1; i >= 0; i--) {
-    if (targetPath.charAt(i) === '/') { start = i + 1; break; }
-  }
+  dirname(path: string): string {
+    if (typeof path !== "string") requireString(path, "path");
+    if (path.length === 0)
+      return ".";
+    const hasRoot = path.charCodeAt(0) === CHAR_FORWARD_SLASH;
+    let end = -1;
+    let matchedSlash = true;
+    for (let i = path.length - 1; i >= 1; --i) {
+      if (path.charCodeAt(i) === CHAR_FORWARD_SLASH) {
+        if (!matchedSlash) {
+          end = i;
+          break;
+        }
+      } else {
+        // We saw the first non-path separator
+        matchedSlash = false;
+      }
+    }
 
-  let name = targetPath.substring(start, end);
-  if (suffix && name.endsWith(suffix) && name.length > suffix.length) {
-    name = name.substring(0, name.length - suffix.length);
-  }
-  return name;
-}
+    if (end === -1)
+      return hasRoot ? "/" : ".";
+    if (hasRoot && end === 1)
+      return "//";
+    return path.slice(0, end);
+  },
 
-export function extname(targetPath: string): string {
-  const name = basename(targetPath);
-  const dotPos = name.lastIndexOf('.');
-  if (dotPos <= 0) return '';
-  return name.substring(dotPos);
-}
+  basename(path: string, suffix?: string): string {
+    if (suffix !== undefined)
+      if (typeof suffix !== "string") requireString(suffix, "suffix");
+    if (typeof path !== "string") requireString(path, "path");
 
-export function relative(fromPath: string, toPath: string): string {
-  const absFrom = resolve(fromPath);
-  const absTo = resolve(toPath);
+    let start = 0;
+    let end = -1;
+    let matchedSlash = true;
 
-  if (absFrom === absTo) return '';
+    if (suffix !== undefined && suffix.length > 0 && suffix.length <= path.length) {
+      if (suffix === path)
+        return "";
+      let extIdx = suffix.length - 1;
+      let firstNonSlashEnd = -1;
+      for (let i = path.length - 1; i >= 0; --i) {
+        const code = path.charCodeAt(i);
+        if (code === CHAR_FORWARD_SLASH) {
+          // If we reached a path separator that was not part of a set of path
+          // separators at the end of the string, stop now
+          if (!matchedSlash) {
+            start = i + 1;
+            break;
+          }
+        } else {
+          if (firstNonSlashEnd === -1) {
+            // We saw the first non-path separator, remember this index in case
+            // we need it if the extension ends up not matching
+            matchedSlash = false;
+            firstNonSlashEnd = i + 1;
+          }
+          if (extIdx >= 0) {
+            // Try to match the explicit extension
+            if (code === suffix.charCodeAt(extIdx)) {
+              if (--extIdx === -1) {
+                // We matched the extension, so mark this as the end of our path
+                // component
+                end = i;
+              }
+            } else {
+              // Extension does not match, so our result is the entire path
+              // component
+              extIdx = -1;
+              end = firstNonSlashEnd;
+            }
+          }
+        }
+      }
 
-  // both are normalized absolute paths: a target inside `from` (the usual
-  // root-relative id) is just its tail
-  if (absFrom === '/') return absTo.slice(1);
-  if (absTo.startsWith(absFrom) && absTo.charCodeAt(absFrom.length) === 47) {
-    return absTo.slice(absFrom.length + 1);
-  }
+      if (start === end)
+        end = firstNonSlashEnd;
+      else if (end === -1)
+        end = path.length;
+      return path.slice(start, end);
+    }
+    for (let i = path.length - 1; i >= 0; --i) {
+      if (path.charCodeAt(i) === CHAR_FORWARD_SLASH) {
+        // If we reached a path separator that was not part of a set of path
+        // separators at the end of the string, stop now
+        if (!matchedSlash) {
+          start = i + 1;
+          break;
+        }
+      } else if (end === -1) {
+        // We saw the first non-path separator, mark this as the end of our
+        // path component
+        matchedSlash = false;
+        end = i + 1;
+      }
+    }
 
-  const partsFrom = absFrom.split('/').filter(Boolean);
-  const partsTo = absTo.split('/').filter(Boolean);
+    if (end === -1)
+      return "";
+    return path.slice(start, end);
+  },
 
-  let shared = 0;
-  const limit = Math.min(partsFrom.length, partsTo.length);
-  while (shared < limit && partsFrom[shared] === partsTo[shared]) {
-    shared++;
-  }
+  extname(path: string): string {
+    if (typeof path !== "string") requireString(path, "path");
+    let startDot = -1;
+    let startPart = 0;
+    let end = -1;
+    let matchedSlash = true;
+    // Track the state of characters (if any) we see before our first dot and
+    // after any path separator we find
+    let preDotState = 0;
+    for (let i = path.length - 1; i >= 0; --i) {
+      const char = path[i];
+      if (char === "/") {
+        // If we reached a path separator that was not part of a set of path
+        // separators at the end of the string, stop now
+        if (!matchedSlash) {
+          startPart = i + 1;
+          break;
+        }
+        continue;
+      }
+      if (end === -1) {
+        // We saw the first non-path separator, mark this as the end of our
+        // extension
+        matchedSlash = false;
+        end = i + 1;
+      }
+      if (char === ".") {
+        // If this is our first dot, mark it as the start of our extension
+        if (startDot === -1)
+          startDot = i;
+        else if (preDotState !== 1)
+          preDotState = 1;
+      } else if (startDot !== -1) {
+        // We saw a non-dot and non-path separator before our dot, so we should
+        // have a good chance at having a non-empty extension
+        preDotState = -1;
+      }
+    }
 
-  const ascend = partsFrom.length - shared;
-  const descend = partsTo.slice(shared);
+    if (startDot === -1 ||
+        end === -1 ||
+        // We saw a non-dot character immediately before the dot
+        preDotState === 0 ||
+        // The (right-most) trimmed path component is exactly ".."
+        (preDotState === 1 &&
+         startDot === end - 1 &&
+         startDot === startPart + 1)) {
+      return "";
+    }
+    return path.slice(startDot, end);
+  },
 
-  const pieces: string[] = [];
-  for (let i = 0; i < ascend; i++) {
-    pieces.push('..');
-  }
-  pieces.push(...descend);
+  format(pathObject: Partial<ParsedPath>): string {
+    return formatPath("/", pathObject);
+  },
 
-  return pieces.join('/') || '.';
-}
+  parse(path: string): ParsedPath {
+    if (typeof path !== "string") requireString(path, "path");
 
-export function parse(targetPath: string): {
-  root: string;
-  dir: string;
-  base: string;
-  ext: string;
-  name: string;
-} {
-  const clean = normalize(targetPath);
-  const rooted = isAbsolute(clean);
-  const directory = dirname(clean);
-  const base = basename(clean);
-  const extension = extname(clean);
-  const stem = base.substring(0, base.length - extension.length);
+    const ret = { root: "", dir: "", base: "", ext: "", name: "" };
+    if (path.length === 0)
+      return ret;
+    const isAbsolute =
+      path.charCodeAt(0) === CHAR_FORWARD_SLASH;
+    let start;
+    if (isAbsolute) {
+      ret.root = "/";
+      start = 1;
+    } else {
+      start = 0;
+    }
+    let startDot = -1;
+    let startPart = 0;
+    let end = -1;
+    let matchedSlash = true;
+    let i = path.length - 1;
 
-  return {
-    root: rooted ? '/' : '',
-    dir: directory,
-    base,
-    ext: extension,
-    name: stem,
-  };
-}
+    // Track the state of characters (if any) we see before our first dot and
+    // after any path separator we find
+    let preDotState = 0;
 
-export function format(components: {
-  root?: string;
-  dir?: string;
-  base?: string;
-  ext?: string;
-  name?: string;
-}): string {
-  const directory = components.dir || components.root || '';
-  const filename = components.base || (components.name || '') + (components.ext || '');
+    // Get non-dir info
+    for (; i >= start; --i) {
+      const code = path.charCodeAt(i);
+      if (code === CHAR_FORWARD_SLASH) {
+        // If we reached a path separator that was not part of a set of path
+        // separators at the end of the string, stop now
+        if (!matchedSlash) {
+          startPart = i + 1;
+          break;
+        }
+        continue;
+      }
+      if (end === -1) {
+        // We saw the first non-path separator, mark this as the end of our
+        // extension
+        matchedSlash = false;
+        end = i + 1;
+      }
+      if (code === CHAR_DOT) {
+        // If this is our first dot, mark it as the start of our extension
+        if (startDot === -1)
+          startDot = i;
+        else if (preDotState !== 1)
+          preDotState = 1;
+      } else if (startDot !== -1) {
+        // We saw a non-dot and non-path separator before our dot, so we should
+        // have a good chance at having a non-empty extension
+        preDotState = -1;
+      }
+    }
 
-  if (!directory) return filename;
-  if (directory === components.root) return directory + filename;
-  return directory + '/' + filename;
-}
+    if (end !== -1) {
+      const start = startPart === 0 && isAbsolute ? 1 : startPart;
+      if (startDot === -1 ||
+          // We saw a non-dot character immediately before the dot
+          preDotState === 0 ||
+          // The (right-most) trimmed path component is exactly ".."
+          (preDotState === 1 &&
+          startDot === end - 1 &&
+          startDot === startPart + 1)) {
+        ret.base = ret.name = path.slice(start, end);
+      } else {
+        ret.name = path.slice(start, startDot);
+        ret.base = path.slice(start, end);
+        ret.ext = path.slice(startDot, end);
+      }
+    }
 
-/** Only Windows paths have a namespaced form; any other comes back as it is. */
-export function toNamespacedPath<T>(path: T): T {
-  return path;
-}
+    if (startPart > 0)
+      ret.dir = path.slice(0, startPart - 1);
+    else if (isAbsolute)
+      ret.dir = "/";
 
-interface PathModule {
-  sep: string;
-  delimiter: string;
-  normalize: typeof normalize;
-  join: typeof join;
-  resolve: typeof resolve;
-  isAbsolute: typeof isAbsolute;
-  dirname: typeof dirname;
-  basename: typeof basename;
-  extname: typeof extname;
-  relative: typeof relative;
-  parse: typeof parse;
-  format: typeof format;
-  toNamespacedPath: typeof toNamespacedPath;
-  posix?: PathModule;
-  win32?: PathModule;
-}
+    return ret;
+  },
 
-// The posix namespace mirrors all path functions (this IS a POSIX implementation)
-export const posix: PathModule = {
-  sep,
-  delimiter,
-  normalize,
-  join,
-  resolve,
-  isAbsolute,
-  dirname,
-  basename,
-  extname,
-  relative,
-  parse,
-  format,
-  toNamespacedPath,
+
+  sep: "/",
+  delimiter: ":",
+  win32: null as unknown as PathModule,
+  posix: null as unknown as PathModule,
 };
 
-// Win32 namespace provided as a stub; all operations delegate to POSIX logic
-export const win32: PathModule = {
-  sep: '\\',
-  delimiter: ';',
-  normalize,
-  join,
-  resolve,
-  isAbsolute,
-  dirname,
-  basename,
-  extname,
-  relative,
-  parse,
-  format,
-  toNamespacedPath,
-};
+// each holds both, and has the name that `toNamespacedPath` had before
+for (const paths of [posix, win32] as PathModule[]) {
+  paths.posix = posix;
+  paths.win32 = win32;
+  Object.defineProperty(paths, "_makeLong", { value: paths.toNamespacedPath, configurable: true, enumerable: true, writable: true });
+}
 
-// each holds both, like Node's: `path.win32.posix`, `path.posix.posix`
-posix.posix = win32.posix = posix;
-posix.win32 = win32.win32 = win32;
+export const {
+  resolve, normalize, isAbsolute, join, relative, toNamespacedPath, dirname, basename, extname, format, parse, sep, delimiter,
+} = posix;
 
-export default {
-  sep,
-  delimiter,
-  normalize,
-  join,
-  resolve,
-  isAbsolute,
-  dirname,
-  basename,
-  extname,
-  relative,
-  parse,
-  format,
-  toNamespacedPath,
-  posix,
-  win32,
-};
+export default posix;
+

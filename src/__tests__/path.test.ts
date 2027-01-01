@@ -54,24 +54,6 @@ describe("path.resolve", () => {
   it("normalizes the result", () => {
     expect(path.resolve("/foo", "bar", "..", "baz")).toBe("/foo/baz");
   });
-
-  // jiti / tailwind config loaders pass URL-strings back into path.resolve.
-  // without scheme stripping these become "/app/http://localhost/..." nonsense
-  it("treats http://localhost-rooted URLs as absolute pathnames", () => {
-    expect(path.resolve("/app", "http://localhost/app/tailwind.config.js")).toBe(
-      "/app/tailwind.config.js",
-    );
-  });
-
-  it("treats file:// URLs as absolute pathnames", () => {
-    expect(path.resolve("/cwd", "file:///app/tailwind.config.js")).toBe(
-      "/app/tailwind.config.js",
-    );
-  });
-
-  it("handles a bare URL string passed alone", () => {
-    expect(path.resolve("http://localhost/app/foo.js")).toBe("/app/foo.js");
-  });
 });
 
 describe("path.dirname", () => {
@@ -170,11 +152,6 @@ describe("path.isAbsolute", () => {
     expect(path.isAbsolute("foo")).toBe(false);
     expect(path.isAbsolute("./foo")).toBe(false);
     expect(path.isAbsolute("../foo")).toBe(false);
-  });
-
-  it("treats stringified file/http URLs as absolute", () => {
-    expect(path.isAbsolute("file:///foo")).toBe(true);
-    expect(path.isAbsolute("http://localhost/foo")).toBe(true);
   });
 });
 

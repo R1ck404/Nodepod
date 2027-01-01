@@ -1,5 +1,6 @@
 // SQLite polyfill using wa-sqlite for DatabaseSync and StatementSync
 
+import { disposeSymbol } from "../helpers/dispose-symbols.js";
 import type { MemoryVolume } from "../memory-volume.js";
 import {
   CDN_WA_SQLITE,
@@ -1090,7 +1091,7 @@ export class Session {
   changeset(): Uint8Array { throw new Error(SESSION_ERR); }
   patchset(): Uint8Array { throw new Error(SESSION_ERR); }
   close(): void {}
-  [Symbol.dispose](): void { this.close(); }
+  [disposeSymbol](): void { this.close(); }
 }
 
 export class SQLTagStore {
@@ -1175,7 +1176,7 @@ interface DatabaseSyncInterface {
   createSession(_options?: object): Session;
   applyChangeset(_changeset: Uint8Array, _options?: object): boolean;
   createTagStore(maxSize?: number): SQLTagStore;
-  [Symbol.dispose](): void;
+  [disposeSymbol](): void;
 }
 
 export class DatabaseSync implements DatabaseSyncInterface {
@@ -1280,7 +1281,7 @@ export class DatabaseSync implements DatabaseSyncInterface {
     this._statements.delete(stmt);
   }
 
-  [Symbol.dispose](): void {
+  [disposeSymbol](): void {
     this.close();
   }
 

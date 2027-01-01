@@ -1,6 +1,7 @@
 // Stream polyfill -- Readable, Writable, Duplex, Transform, PassThrough, pipeline, finished.
 // Uses function constructors (not classes) so Readable.call(this) works for pre-ES6 inheritance.
 
+import { asyncDisposeSymbol } from "../helpers/dispose-symbols.js";
 import { EventEmitter } from "./events.js";
 import { Buffer } from "./buffer.js";
 import { StringDecoder } from "./string_decoder.js";
@@ -842,15 +843,13 @@ Readable.prototype[Symbol.asyncIterator] = function asyncIterator(): AsyncGenera
   return iterate(this);
 };
 
-if (typeof Symbol.asyncDispose === "symbol") {
-  Readable.prototype[Symbol.asyncDispose] = function asyncDispose(): Promise<null> {
-    const error = this.destroyed || this.readableEnded ? null : abortError();
-    return new Promise((resolve, reject) => {
-      endOfStream(this, null, (problem) => (problem && problem !== error ? reject(problem) : resolve(null)));
-      this.destroy(error);
-    });
-  };
-}
+Readable.prototype[asyncDisposeSymbol] = function asyncDispose(): Promise<null> {
+  const error = this.destroyed || this.readableEnded ? null : abortError();
+  return new Promise((resolve, reject) => {
+    endOfStream(this, null, (problem) => (problem && problem !== error ? reject(problem) : resolve(null)));
+    this.destroy(error);
+  });
+};
 
 for (const name of ["map", "filter", "flatMap", "drop", "take"] as const) {
   const operator = operators[name] as (...args: unknown[]) => AsyncGenerator<unknown>;

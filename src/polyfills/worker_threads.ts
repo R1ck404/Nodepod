@@ -239,6 +239,9 @@ export function encodeTransfer(
   const indices = new Map<object, number>();
   const ports: HostPort[] = [];
   for (const item of list) {
+    if (isMarkedAsUntransferable(item)) {
+      throw new DOMException("Cannot transfer object of unsupported type.", "DataCloneError");
+    }
     if (!(item instanceof MessagePort) || indices.has(item)) continue;
     const port = item as any;
     if (!port._host) {
@@ -765,11 +768,37 @@ export function receiveMessageOnPort(
 
 export const SHARE_ENV = Symbol.for("nodejs.worker_threads.SHARE_ENV");
 
-export function markAsUntransferable(_obj: unknown): void {}
-export function getEnvironmentData(_key: unknown): unknown {
-  return undefined;
+const untransferable = new WeakSet<object>();
+
+/** An object that postMessage() may copy, but not take away. */
+export function markAsUntransferable(value: unknown): void {
+  if ((typeof value === "object" && value !== null) || typeof value === "function") untransferable.add(value);
 }
-export function setEnvironmentData(_key: unknown, _val: unknown): void {}
+export function isMarkedAsUntransferable(value: unknown): boolean {
+  return typeof value === "object" && value !== null && untransferable.has(value);
+}
+
+let environmentData = new Map<unknown, unknown>();
+
+/** What the threads that this one starts from now on get a copy of. */
+export function getEnvironmentData(key: unknown): unknown {
+  return environmentData.get(key);
+}
+export function setEnvironmentData(key: unknown, value?: unknown): void {
+  if (value === undefined) environmentData.delete(key);
+  else environmentData.set(key, value);
+}
+export function allEnvironmentData(): Map<unknown, unknown> {
+  return environmentData;
+}
+export function receiveEnvironmentData(data: Map<unknown, unknown>): void {
+  environmentData = data;
+}
+
+/** Of this thread, when it has limits; a browser sets none. */
+export const resourceLimits = {};
+/** Whether it's one that Node has for itself, in which module hooks run. */
+export const isInternalThread = false;
 
 
 export default {
@@ -786,6 +815,9 @@ export default {
   receiveMessageOnPort,
   SHARE_ENV,
   markAsUntransferable,
+  isMarkedAsUntransferable,
+  isInternalThread,
+  resourceLimits,
   getEnvironmentData,
   setEnvironmentData,
   setWorkerThreadForkCallback,

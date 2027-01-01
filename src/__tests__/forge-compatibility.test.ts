@@ -8,7 +8,7 @@ import {
 import { MemoryVolume } from "../memory-volume";
 import { ScriptEngine } from "../script-engine";
 import { isBuiltin } from "../polyfills/module";
-import { toNodeFileUrl } from "../polyfills/url";
+import { toNodeFileUrl } from "../helpers/file-url";
 import {
   MessageChannel,
   markAsUncloneable,

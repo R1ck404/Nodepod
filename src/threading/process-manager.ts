@@ -1420,6 +1420,7 @@ export class ProcessManager extends EventEmitter {
             isWorkerThread: true,
             workerData: msg.workerData,
             threadId: msg.threadId,
+            environmentData: msg.environmentData,
           });
         };
 

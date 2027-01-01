@@ -83,6 +83,7 @@ export interface MainToWorker_Exec {
   isWorkerThread?: boolean;
   workerData?: unknown;
   threadId?: number;
+  environmentData?: Map<unknown, unknown>;
   // false when the parent process reads this one's stdout through a pipe
   stdoutIsTTY?: boolean;
 }
@@ -380,6 +381,7 @@ export interface WorkerToMain_WorkerThreadRequest {
   env: Record<string, string>;
   workerData: unknown;
   threadId: number;
+  environmentData?: Map<unknown, unknown>;
 }
 
 export interface WorkerToMain_WasiWorkerRequest {
