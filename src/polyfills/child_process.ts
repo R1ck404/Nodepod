@@ -1573,7 +1573,7 @@ export async function executeNodeBinary(
         if (typeof a === "string" && a.startsWith("Error: Process exited with code")) return;
       }
       const line = utilFormat(...cArgs) + "\n";
-      if (m === "error" || m === "warn" || m === "trace") pushErr(line);
+      if (m === "error" || m === "warn") pushErr(line);
       else pushOut(line);
     },
     onStdout: pushOut,

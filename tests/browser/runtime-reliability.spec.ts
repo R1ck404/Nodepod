@@ -94,6 +94,11 @@ test.describe("runtime", () => {
       expect(rec.stderr, name).toMatch(text);
       expect(rec.stdout, name).not.toContain("still alive");
     }
+    // these are the process's output, not the browser console's
+    expect(results["console-methods"].stdout).toBe(
+      "g\n  default: 1\n┌─────────┬───┐\n│ (index) │ a │\n├─────────┼───┤\n│ 0       │ 1 │\n└─────────┴───┘\n",
+    );
+    expect(results["console-methods"].stderr).toMatch(/^Trace: t\n {4}at [^\n]*\[eval\]/);
     expectClean(results["handled-rejection"]);
     expect(results["handled-rejection"].stdout).toBe("handled soft\n");
 
