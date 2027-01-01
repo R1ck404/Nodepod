@@ -9,7 +9,11 @@ export interface ShellResult {
   stdout: string;
   stderr: string;
   exitCode: number;
+  /** The command showed its outcome itself, in other words. */
+  isShown?: boolean;
 }
+
+export type WriteOutput = (text: string) => void;
 
 export interface ShellContext {
   cwd: string;
@@ -24,6 +28,10 @@ export interface ShellContext {
   // its result only, not to the terminal as it runs
   stdoutCaptured?: boolean;
   stderrCaptured?: boolean;
+  // Shows output while the command runs, if anyone sees it then. It has to be
+  // in the result as well: the shell shows what wasn't written here yet.
+  writeStdout?: WriteOutput;
+  writeStderr?: WriteOutput;
   // true inside a background job (`cmd &`): its processes don't hold the prompt or read the terminal
   background?: boolean;
   // run a sub-command through the shell (used by npm run, etc.)

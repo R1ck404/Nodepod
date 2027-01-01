@@ -9,8 +9,8 @@ import {
 } from "../polyfills/child_process";
 
 // `node` runs in a child worker that streams its output to the terminal. Output
-// going to a pipe, a file or a substitution must reach the shell's result
-// only, and input from a pipe must be the child's whole stdin.
+// going to a pipe, a file or a substitution must not get there, everything else
+// must, once and in order, and input from a pipe must be the child's whole stdin.
 
 type SpawnOptions = Parameters<NonNullable<Parameters<typeof setSpawnChildCallback>[0]>>[2];
 
@@ -63,15 +63,15 @@ describe("node in pipes and redirects", () => {
   });
 
   it("writes `node app.js > out.txt` to the file only", async () => {
-    const result = await run("node app.js > out.txt; cat out.txt", { out: "hi\n" });
-    expect(result.streamed.stdout).toBe("");
-    expect(result.stdout).toBe("hi\n");
+    const result = await run("node app.js > out.txt; echo then; cat out.txt", { out: "hi\n" });
+    expect(result.streamed.stdout).toBe("then\nhi\n");
+    expect(result.stdout).toBe("then\nhi\n");
     expect(result.spawns[0]?.stdio).toEqual(["inherit", "pipe", "inherit"]);
   });
 
   it("sends `node app.js | cmd` through the pipe only", async () => {
     const result = await run("node app.js | tr a-z A-Z", { out: "hello\n" });
-    expect(result.streamed.stdout).toBe("");
+    expect(result.streamed.stdout).toBe("HELLO\n");
     expect(result.stdout).toBe("HELLO\n");
   });
 
@@ -84,14 +84,14 @@ describe("node in pipes and redirects", () => {
 
   it("pipes stderr with `2>&1 |`", async () => {
     const result = await run("node app.js 2>&1 | wc -l", { err: "oops\n" });
-    expect(result.streamed).toEqual({ stdout: "", stderr: "" });
+    expect(result.streamed).toEqual({ stdout: "1\n", stderr: "" });
     expect(result.stdout).toBe("1\n");
     expect(result.spawns[0]?.stdio).toEqual(["inherit", "pipe", "pipe"]);
   });
 
   it("keeps stderr on the terminal when only stdout is piped", async () => {
     const result = await run("node app.js | cat", { out: "a\n", err: "warn\n" });
-    expect(result.streamed).toEqual({ stdout: "", stderr: "warn\n" });
+    expect(result.streamed).toEqual({ stdout: "a\n", stderr: "warn\n" });
     expect(result.stdout).toBe("a\n");
   });
 
@@ -111,13 +111,19 @@ describe("node in pipes and redirects", () => {
 
   it("captures node inside a command substitution", async () => {
     const result = await run("echo \"[$(node app.js)]\"", { out: "v\n" });
-    expect(result.streamed.stdout).toBe("");
+    expect(result.streamed.stdout).toBe("[v]\n");
     expect(result.stdout).toBe("[v]\n");
   });
 
   it("applies a compound command's redirect to node inside it", async () => {
-    const result = await run("{ node app.js; } > out.txt; cat out.txt", { out: "g\n" });
-    expect(result.streamed.stdout).toBe("");
-    expect(result.stdout).toBe("g\n");
+    const result = await run("{ node app.js; } > out.txt; echo then; cat out.txt", { out: "g\n" });
+    expect(result.streamed.stdout).toBe("then\ng\n");
+    expect(result.stdout).toBe("then\ng\n");
+  });
+
+  it("shows what comes before and after node in order", async () => {
+    const result = await run("echo one && node app.js && echo three; (node app.js; echo four)", { out: "two\n" });
+    expect(result.streamed.stdout).toBe("one\ntwo\nthree\ntwo\nfour\n");
+    expect(result.stdout).toBe("one\ntwo\nthree\ntwo\nfour\n");
   });
 });

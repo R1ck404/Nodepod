@@ -335,25 +335,37 @@ const find_cmd: BuiltinFn = async (args, ctx) => {
 };
 
 const xargs_cmd: BuiltinFn = async (args, ctx, stdin) => {
-  if (!stdin) return ok();
-
   let maxArgs = Infinity;
   let placeholder = "";
   let nullDelim = false;
-  const cmdParts: string[] = [];
+  let runsEmpty = true;
 
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "-n" && i + 1 < args.length) {
-      const parsed = parseInt(args[++i], 10);
-      if (!Number.isSafeInteger(parsed) || parsed <= 0) return fail(`xargs: invalid number for -n: '${args[i]}'\n`);
-      maxArgs = parsed;
+  // its own options end where the command begins
+  let next = 0;
+  for (; next < args.length && args[next].startsWith("-"); next++) {
+    const option = args[next];
+    if (option === "--") {
+      next++;
+      break;
     }
-    else if (args[i] === "-I" && i + 1 < args.length) placeholder = args[++i];
-    else if (args[i] === "-0" || args[i] === "--null") nullDelim = true;
-    else if (args[i] === "-t") {
-      /* */
-    } else cmdParts.push(args[i]);
+    // the value may be in the same argument: -n1, --max-args=1
+    const value = (): string => option.startsWith("--")
+      ? option.slice(option.indexOf("=") + 1)
+      : option.length > 2 ? option.slice(2) : args[++next] ?? "";
+    if (/^(?:-n|--max-args=)/.test(option)) {
+      const text = value();
+      const parsed = parseInt(text, 10);
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) return fail(`xargs: invalid number for -n: '${text}'\n`);
+      maxArgs = parsed;
+    } else if (/^(?:-I|--replace=)/.test(option)) placeholder = value();
+    else if (option === "-0" || option === "--null") nullDelim = true;
+    else if (option === "-r" || option === "--no-run-if-empty") runsEmpty = false;
+    // (one at a time, whatever the number is)
+    else if (/^(?:-P|--max-procs=)/.test(option)) value();
+    else if (option !== "-t" && option !== "--verbose") return fail(`xargs: invalid option -- '${option.replace(/^-+/, "")}'\n`);
   }
+  const cmdParts = args.slice(next);
+  stdin ??= "";
 
   if (cmdParts.length === 0) cmdParts.push("echo");
 
@@ -380,7 +392,8 @@ const xargs_cmd: BuiltinFn = async (args, ctx, stdin) => {
     ? items.length
     : maxArgs < Infinity
       ? Math.ceil(items.length / Math.max(1, maxArgs))
-      : items.length > 0 ? 1 : 0;
+      : 1;
+  if (items.length === 0 && (!runsEmpty || placeholder)) return ok();
   if (!Number.isSafeInteger(invocationCount) || invocationCount > iterationLimit) {
     return fail(`xargs: invocation limit ${iterationLimit} exceeded\n`);
   }
@@ -407,7 +420,7 @@ const xargs_cmd: BuiltinFn = async (args, ctx, stdin) => {
         return fail("xargs: output limit exceeded\n");
       }
     }
-  } else if (maxArgs < Infinity) {
+  } else if (maxArgs < Infinity && items.length > 0) {
     for (let i = 0; i < items.length; i += maxArgs) {
       if (ctx.signal?.aborted) return fail("xargs: command cancelled\n", 130);
       if (i > 0 && (i & 127) === 0) await yieldToEventLoop(ctx.signal);
@@ -425,7 +438,7 @@ const xargs_cmd: BuiltinFn = async (args, ctx, stdin) => {
       }
     }
   } else {
-    const expanded = `${cmd} ${items.map(shellQuote).join(" ")}`;
+    const expanded = [cmd, ...items.map(shellQuote)].join(" ");
     if (expanded.length > (ctx.limits?.maxExpansionBytes ?? 1024 * 1024)) return fail("xargs: command size limit exceeded\n");
     const result = await ctx.exec(expanded, {
       cwd: ctx.cwd,

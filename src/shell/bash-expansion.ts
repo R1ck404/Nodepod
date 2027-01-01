@@ -1,5 +1,5 @@
 import type { MemoryVolume } from "../memory-volume.js";
-import { expandGlob } from "./shell-parser.js";
+import { expandGlob, hasGlob } from "./shell-parser.js";
 import type { ShellLimits } from "./shell-options.js";
 import { ShellLimitError } from "./shell-options.js";
 import { ArithmeticError, evaluateArithmetic } from "./bash-arithmetic.js";
@@ -328,7 +328,7 @@ function splitReplacement(text: string): [string, string | undefined] {
 // splitting.
 async function expandOperand(text: string, ctx: BashExpansionContext): Promise<string> {
   if (!/[$`'"\\~]/.test(text)) return text;
-  return (await expandPart(expandTilde(text, ctx), ctx)).value;
+  return expandWhole(expandTilde(text, ctx), ctx);
 }
 
 const NAME = String.raw`[a-zA-Z_][a-zA-Z0-9_]*(?:\[[^\]]+\])?|\d+|[@*?#$!]`;
@@ -507,111 +507,140 @@ function ansiCQuote(raw: string, start: number): { text: string; end: number } {
   return { text, end: i };
 }
 
-// `escapeQuoted` rewrites quoted and backslash-escaped text, so a pattern
-// keeps `"*"` literal while an unquoted `*` still matches.
-async function expandPart(raw: string, ctx: BashExpansionContext, escapeQuoted?: (text: string) => string): Promise<{
-  value: string;
-  split: boolean;
-  glob: boolean;
-  preserveEmpty: boolean;
-}> {
-  let out = "";
-  let split = false;
-  let glob = false;
-  let preserveEmpty = false;
-  for (let i = 0; i < raw.length;) {
+/** Text as it's written, quoted text, the values of expansions that aren't quoted, and what's between two of a list. */
+type PartKind = "plain" | "quoted" | "expanded" | "between";
+
+/** Expands one word, and hands over its parts from left to right. */
+async function expandParts(
+  raw: string,
+  ctx: BashExpansionContext,
+  add: (text: string, kind: PartKind) => void,
+): Promise<void> {
+  let plainStart = 0;
+  let i = 0;
+  // the text before a part, and where the next one begins
+  const flush = (end: number): void => {
+    if (i > plainStart) add(raw.slice(plainStart, i), "plain");
+    plainStart = i = end;
+  };
+  const substitute = async (start: number, end: number): Promise<void> => {
+    if (end < 0) throw new Error("shell: unmatched command substitution");
+    flush(end + 1);
+    const { stdout } = await ctx.commandSubstitution(raw.slice(start, end));
+    add(stdout.replace(/\n+$/, ""), "expanded");
+  };
+  const addList = (values: string[]): void => {
+    values.forEach((value, index) => {
+      if (index > 0) add(" ", "between");
+      add(value, "expanded");
+    });
+  };
+  while (i < raw.length) {
+    const start = i;
     const ch = raw[i];
-    if (ch === "$" && raw[i + 1] === "'") {
+    const next = raw[i + 1];
+    if (ch === "$" && next === "'") {
       const { text, end } = ansiCQuote(raw, i + 2);
-      preserveEmpty = true;
-      out += escapeQuoted ? escapeQuoted(text) : text;
-      i = end + 1;
-      continue;
-    }
-    if (ch === "'") {
+      flush(end + 1);
+      add(text, "quoted");
+    } else if (ch === "'") {
       const end = findQuoteEnd(raw, i, "'");
       if (end < 0) throw new Error("shell: unmatched single quote");
-      preserveEmpty = true;
-      out += escapeQuoted ? escapeQuoted(raw.slice(i + 1, end)) : raw.slice(i + 1, end);
-      i = end + 1;
-      continue;
-    }
-    if (ch === '"') {
+      flush(end + 1);
+      add(raw.slice(start + 1, end), "quoted");
+    } else if (ch === '"') {
       const end = findQuoteEnd(raw, i, '"');
       if (end < 0) throw new Error("shell: unmatched double quote");
-      preserveEmpty = true;
-      const inner = await expandInner(raw.slice(i + 1, end), ctx, false);
-      out += escapeQuoted ? escapeQuoted(inner) : inner;
-      i = end + 1;
-      continue;
-    }
-    if (ch === "\\") {
-      if (i + 1 < raw.length) out += escapeQuoted ? escapeQuoted(raw[i + 1]) : raw[i + 1];
-      i += 2;
-      continue;
-    }
-    if (ch === "$" && raw[i + 1] === "(" && raw[i + 2] === "(") {
+      flush(end + 1);
+      add(await expandInner(raw.slice(start + 1, end), ctx, false), "quoted");
+    } else if (ch === "\\") {
+      flush(i + 2);
+      if (next !== undefined) add(next, "quoted");
+    } else if (ch === "$" && next === "(" && raw[i + 2] === "(") {
       const end = arithmeticEnd(raw, i);
       if (end < 0) throw new Error("shell: unmatched arithmetic expansion");
-      out += await expandArithmetic(raw.slice(i + 3, end - 1), ctx);
-      split = true;
-      i = end + 1;
-      continue;
-    }
-    if (ch === "$" && raw[i + 1] === "(") {
-      const end = findMatching(raw, i + 1, "(", ")");
-      if (end < 0) throw new Error("shell: unmatched command substitution");
-      const sub = await ctx.commandSubstitution(raw.slice(i + 2, end));
-      out += sub.stdout.replace(/\n+$/, "");
-      split = true;
-      i = end + 1;
-      continue;
-    }
-    if (ch === "`") {
-      let end = i + 1;
-      while (end < raw.length && raw[end] !== "`") end++;
-      if (end >= raw.length) throw new Error("shell: unmatched command substitution");
-      const sub = await ctx.commandSubstitution(raw.slice(i + 1, end));
-      out += sub.stdout.replace(/\n+$/, "");
-      split = true;
-      i = end + 1;
-      continue;
-    }
-    if ((ch === "<" || ch === ">") && raw[i + 1] === "(") {
+      flush(end + 1);
+      add(await expandArithmetic(raw.slice(start + 3, end - 1), ctx), "expanded");
+    } else if (ch === "$" && next === "(") {
+      await substitute(i + 2, findMatching(raw, i + 1, "(", ")"));
+    } else if (ch === "`") {
+      await substitute(i + 1, raw.indexOf("`", i + 1));
+    } else if ((ch === "<" || ch === ">") && next === "(") {
       const end = findMatching(raw, i + 1, "(", ")");
       if (end < 0) throw new Error("shell: unmatched process substitution");
-      if (ctx.processSubstitution) out += await ctx.processSubstitution(raw.slice(i + 2, end), ch === "<" ? "read" : "write");
-      else out += raw.slice(i, end + 1);
-      i = end + 1;
-      continue;
-    }
-    if (ch === "$" && raw[i + 1] === "{") {
+      flush(end + 1);
+      const path = await ctx.processSubstitution?.(raw.slice(start + 2, end), ch === "<" ? "read" : "write");
+      add(path ?? raw.slice(start, end + 1), "quoted");
+    } else if (ch === "$" && next === "{") {
       const end = findMatching(raw, i + 1, "{", "}");
       if (end < 0) throw new Error("shell: unmatched parameter expansion");
-      out += await expandParameter(raw.slice(i, end + 1), ctx);
-      split = true;
-      i = end + 1;
-      continue;
-    }
-    if (ch === "$" && i + 1 < raw.length) {
+      flush(end + 1);
+      const parameter = raw.slice(start, end + 1);
+      const list = parameter.match(/^\$\{(?:([A-Za-z_]\w*)\[[@*]\]|[@*])\}$/);
+      if (list?.[1] === "PIPESTATUS") addList(ctx.pipeStatuses.map(String));
+      else if (list) addList(list[1] ? arrayValues(ctx.env, list[1]) : ctx.positional);
+      else add(await expandParameter(parameter, ctx), "expanded");
+    } else if (ch === "$" && next !== undefined && /[\w?!@*$#]/.test(next)) {
       let end = i + 2;
-      if (/\d/.test(raw[i + 1]) || /[?!@$#]/.test(raw[i + 1])) {
-        end = i + 2;
-      } else {
-        while (end < raw.length && /[a-zA-Z0-9_]/.test(raw[end])) end++;
-      }
-      if (end > i + 1) {
-        out += lookupParameter(raw.slice(i + 1, end), ctx);
-        split = true;
-        i = end;
-        continue;
-      }
+      if (/[a-zA-Z_]/.test(next)) while (end < raw.length && /\w/.test(raw[end])) end++;
+      flush(end);
+      if (next === "@" || next === "*") addList(ctx.positional);
+      else add(lookupParameter(raw.slice(start + 1, end), ctx), "expanded");
+    } else {
+      i++;
     }
-    if (ch === "*" || ch === "?" || ch === "[") glob = true;
-    out += ch;
-    i++;
   }
-  return { value: out, split, glob, preserveEmpty };
+  flush(raw.length);
+}
+
+/** `escapeQuoted` is for patterns: `"*"` is an ordinary character in one, and `*` isn't. */
+async function expandWhole(raw: string, ctx: BashExpansionContext, escapeQuoted?: (text: string) => string): Promise<string> {
+  let value = "";
+  await expandParts(raw, ctx, (text, kind) => {
+    value += kind === "quoted" && escapeQuoted ? escapeQuoted(text) : text;
+  });
+  return value;
+}
+
+const escapeGlob = (text: string): string => text.replace(/[*?[\]\\]/g, "\\$&");
+
+/** The fields of one word: what comes out of an unquoted expansion is split, at the characters of IFS. */
+class Fields {
+  readonly done: Array<{ text: string; pattern: string }> = [];
+  private current: { text: string; pattern: string } | null = null;
+  // (spaces around another separator belong to it)
+  private endedBySpace = false;
+
+  constructor(private readonly separators: string) {}
+
+  add(text: string, kind: PartKind): void {
+    if (kind === "between") return this.end();
+    if (kind !== "expanded") return this.append(text, kind === "quoted" ? escapeGlob(text) : text);
+    let start = 0;
+    for (let i = 0; i < text.length; i++) {
+      if (!this.separators.includes(text[i])) continue;
+      if (i > start) this.append(text.slice(start, i), text.slice(start, i));
+      start = i + 1;
+      const isSpace = " \t\n".includes(text[i]);
+      if (this.current) this.end();
+      else if (isSpace) continue;
+      else if (!this.endedBySpace) this.done.push({ text: "", pattern: "" });
+      this.endedBySpace = isSpace;
+    }
+    if (start < text.length) this.append(text.slice(start), text.slice(start));
+  }
+
+  private append(text: string, pattern: string): void {
+    this.current ??= { text: "", pattern: "" };
+    this.current.text += text;
+    this.current.pattern += pattern;
+    this.endedBySpace = false;
+  }
+
+  end(): void {
+    if (this.current) this.done.push(this.current);
+    this.current = null;
+  }
 }
 
 // Body of a double-quoted string. Only $-expansions, command substitution
@@ -627,9 +656,8 @@ async function expandInner(text: string, ctx: BashExpansionContext, _allowSplit:
 }
 
 export async function expandWord(raw: string, ctx: BashExpansionContext): Promise<string[]> {
-  if (raw === '"$@"' || raw === "${@}") return [...ctx.positional];
+  if (raw === '"$@"' || raw === '"${@}"') return [...ctx.positional];
   if (raw === '"$*"' || raw === '"${*}"') return [ctx.positional.join(" ")];
-  if (raw === "$@") return [...ctx.positional];
   const quotedArray = raw.match(/^"\$\{([A-Za-z_][A-Za-z0-9_]*)\[@\]\}"$/);
   if (quotedArray) return arrayValues(ctx.env, quotedArray[1]);
   const values: string[] = [];
@@ -640,30 +668,23 @@ export async function expandWord(raw: string, ctx: BashExpansionContext): Promis
     0,
     ctx.limits.maxRecursionDepth,
   )) {
-    const result = await expandPart(braced, ctx);
-    let pieces = result.split
-      ? result.value.split(/[ \t\n]+/).filter(Boolean)
-      : [result.value];
-    if (pieces.length === 0 && result.preserveEmpty) pieces = [""];
-    if (result.glob && ctx.globOptions?.enabled !== false) {
-      const expanded: string[] = [];
-      for (const piece of pieces) {
-        const matches = expandGlob(piece, ctx.cwd, ctx.volume, {
-          dotglob: ctx.globOptions?.dotglob,
-          globstar: ctx.globOptions?.globstar,
-          maxEntries: ctx.limits.maxFilesystemEntries,
-          maxOperations: ctx.limits.maxLoopIterations,
-          maxPatternLength: ctx.limits.maxExpansionBytes,
-        });
-        if (ctx.globOptions?.nullglob && matches.length === 1 && matches[0] === piece) continue;
-        expanded.push(...matches);
+    const fields = new Fields(ctx.env.IFS ?? " \t\n");
+    await expandParts(braced, ctx, (text, kind) => fields.add(text, kind));
+    fields.end();
+    for (const { text, pattern } of fields.done) {
+      const matches = ctx.globOptions?.enabled === false ? [] : expandGlob(pattern, ctx.cwd, ctx.volume, {
+        dotglob: ctx.globOptions?.dotglob,
+        globstar: ctx.globOptions?.globstar,
+        maxEntries: ctx.limits.maxFilesystemEntries,
+        maxOperations: ctx.limits.maxLoopIterations,
+        maxPatternLength: ctx.limits.maxExpansionBytes,
+      });
+      if (matches.length === 0 && !(ctx.globOptions?.nullglob && hasGlob(pattern))) matches.push(text);
+      for (const match of matches) expandedLength += match.length;
+      if (expandedLength > ctx.limits.maxExpansionBytes) {
+        throw new ShellLimitError("maxExpansionBytes", "shell: expansion limit exceeded");
       }
-      pieces = expanded;
-    }
-    values.push(...pieces);
-    for (const piece of pieces) expandedLength += piece.length;
-    if (expandedLength > ctx.limits.maxExpansionBytes) {
-      throw new ShellLimitError("maxExpansionBytes", "shell: expansion limit exceeded");
+      values.push(...matches);
     }
   }
   return values;
@@ -671,17 +692,17 @@ export async function expandWord(raw: string, ctx: BashExpansionContext): Promis
 
 /** One word expanded without splitting or globbing: `case` words and `[[ ]]` operands. */
 export async function expandText(raw: string, ctx: BashExpansionContext): Promise<string> {
-  return (await expandPart(expandTilde(raw, ctx), ctx)).value;
+  return await expandWhole(expandTilde(raw, ctx), ctx);
 }
 
 /** A pattern word (`case`, `[[ == ]]`): quoted characters come back backslash-escaped. */
 export async function expandPattern(raw: string, ctx: BashExpansionContext): Promise<string> {
-  return (await expandPart(expandTilde(raw, ctx), ctx, (text) => text.replace(/[*?[\]\\]/g, "\\$&"))).value;
+  return expandWhole(expandTilde(raw, ctx), ctx, escapeGlob);
 }
 
 /** The right side of `[[ =~ ]]`: quoted characters match themselves. */
 export async function expandRegex(raw: string, ctx: BashExpansionContext): Promise<string> {
-  return (await expandPart(raw, ctx, (text) => text.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&"))).value;
+  return await expandWhole(raw, ctx, (text) => text.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&"));
 }
 
 export async function expandWords(words: string[], ctx: BashExpansionContext): Promise<string[]> {

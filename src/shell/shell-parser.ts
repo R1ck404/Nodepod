@@ -133,6 +133,7 @@ export function expandVariables(
 // it names, and keeps the path as written: `notes/*.md` gives `notes/a.md`,
 // `../*.txt` gives `../x.txt`. With `globstar`, a `**` segment matches the
 // directory and every directory below it.
+/** The files a pattern matches, if any. In the pattern, `\*` is an ordinary `*`. */
 export function expandGlob(
   pattern: string,
   cwd: string,
@@ -145,7 +146,7 @@ export function expandGlob(
     maxPatternLength?: number;
   },
 ): string[] {
-  if (!hasGlob(pattern)) return [pattern];
+  if (!hasGlob(pattern)) return [];
   if (pattern.length > (options?.maxPatternLength ?? Infinity)) {
     throw new Error("shell: glob pattern limit exceeded");
   }
@@ -203,10 +204,10 @@ export function expandGlob(
         next.push(...all);
       }
     } else if (!hasGlob(segment)) {
-      for (const path of paths) next.push(join(path, segment));
+      for (const path of paths) next.push(join(path, segment.replace(/\\(.)/g, "$1")));
     } else {
       let regex: RegExp;
-      try { regex = globToRegex(segment); } catch { return [pattern]; }
+      try { regex = globToRegex(segment); } catch { return []; }
       for (const path of paths) {
         if (path !== "" && path !== "/" && !isDir(path)) continue;
         for (const name of list(path)) {
@@ -218,11 +219,10 @@ export function expandGlob(
     if (paths.length === 0) break;
   }
   const matches = [...new Set(paths)].filter((path) => path !== "" && volume.existsSync(real(path).replace(/\/$/, "") || "/"));
-  if (matches.length === 0) return [pattern];
   return matches.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
-function hasGlob(text: string): boolean {
+export function hasGlob(text: string): boolean {
   for (let i = 0; i < text.length; i++) {
     if (text[i] === "\\") { i++; continue; }
     if (text[i] === "*" || text[i] === "?") return true;
@@ -235,7 +235,9 @@ function globToRegex(pattern: string): RegExp {
   let regex = "^";
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i];
-    if (ch === "*") {
+    if (ch === "\\" && i + 1 < pattern.length) {
+      regex += pattern[++i].replace(/[.*+?^${}()|[\]\\]/, "\\$&");
+    } else if (ch === "*") {
       regex += ".*";
       while (pattern[i + 1] === "*") i++;
     }

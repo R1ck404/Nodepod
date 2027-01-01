@@ -348,7 +348,7 @@ const cd: BuiltinFn = (args, ctx) => {
     } catch {}
     return ok();
   } catch {
-    return fail(`cd: no such file or directory: ${target}\n`);
+    return fail(`cd: ${target}: No such file or directory\n`);
   }
 };
 

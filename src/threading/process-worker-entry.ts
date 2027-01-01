@@ -592,8 +592,9 @@ async function handleShellExec(msg: MainToWorker_Exec): Promise<void> {
       isTTY: msg.stdoutIsTTY !== false,
     });
 
-    // shellExec(), NOT child_process.exec() — the latter spawns a new worker and recurses
-    shell.shellExec(shellCmd, {}, (error, stdout, stderr) => {
+    // shellExec(), NOT child_process.exec() — the latter spawns a new worker and recurses.
+    // The output was posted while it ran.
+    shell.shellExec(shellCmd, {}, (error) => {
       // don't clearStreamingCallbacks here — background children (e.g. vite dev) still need the sinks, cleaned up on worker termination
 
       const newCwd = shell.getShellCwd();
@@ -605,14 +606,8 @@ async function handleShellExec(msg: MainToWorker_Exec): Promise<void> {
       postStdinRawStatus(false);
 
       const exitCode = error ? ((error as any).code ?? 1) : 0;
-      const outStr = String(stdout ?? "");
-      const errStr = String(stderr ?? "");
-
-      if (persistent) {
-        post({ type: "shell-done", exitCode, stdout: outStr, stderr: errStr });
-      } else {
-        postExit(exitCode, outStr, errStr);
-      }
+      if (persistent) post({ type: "shell-done", exitCode, stdout: "", stderr: "" });
+      else postExit(exitCode, "", "");
     });
   } catch (e: any) {
     postError(e?.message || String(e), e?.stack);
