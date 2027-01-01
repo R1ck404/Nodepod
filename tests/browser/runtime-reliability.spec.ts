@@ -107,6 +107,37 @@ test.describe("runtime", () => {
       "EventEmitter Socket Server ReadStream Dirent Promise Promise Response Request Buffer TextDecoder Timeout\n",
     );
 
+    expectClean(results["inspect"]);
+    expect(results["inspect"].stdout).toBe(
+      [
+        "{",
+        "  name: 'nodepod',",
+        "  list: [ 1, 2, 3 ],",
+        "  nested: { a: { b: [Object] } },",
+        "  text: 'a longer text so this takes lines'",
+        "}",
+        "Map(1) { 'a' => Set(1) { 1 } } [ undefined, <1 empty item>, null ] [class A]",
+        "URL {",
+        "  href: 'https://a.b/c',",
+        "  origin: 'https://a.b',",
+        "  protocol: 'https:',",
+        "  username: '',",
+        "  password: '',",
+        "  host: 'a.b',",
+        "  hostname: 'a.b',",
+        "  port: '',",
+        "  pathname: '/c',",
+        "  search: '',",
+        "  searchParams: URLSearchParams {},",
+        "  hash: ''",
+        "} Headers { 'x-a': '1' } AbortController { signal: AbortSignal { aborted: false } } Blob { size: 3, type: '' }",
+        "TextDecoder { encoding: 'utf-8', fatal: false, ignoreBOM: false }",
+        "Promise { 1 } Promise { <pending> }",
+        "{ a: \u001b[33m1\u001b[39m, b: \u001b[32m'x'\u001b[39m }",
+        "",
+      ].join("\n"),
+    );
+
     // node:sqlite: a cold synchronous DatabaseSync works with no engine
     // warm at worker init (host-fetched bytes, then VFS-cached bytes).
     expectClean(results["sqlite-cold-first"]);

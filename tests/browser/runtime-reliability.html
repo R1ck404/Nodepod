@@ -139,6 +139,16 @@
           " Buffer.from('a'), new TextDecoder(), setTimeout(() => {}, 1)].map((value) => value.constructor.name).join(' '))",
       ]);
 
+      // objects look as in Node, those of the browser's own classes too
+      await run("inspect", "node", [
+        "-e",
+        "const long = { name: 'nodepod', list: [1, 2, 3], nested: { a: { b: { c: 1 } } }, text: 'a longer text so this takes lines' };" +
+          "console.log(long); console.log(new Map([['a', new Set([1])]]), [undefined, , null], class A {});" +
+          "console.log(new URL('https://a.b/c'), new Headers({ 'x-a': '1' }), new AbortController(), new Blob(['abc']));" +
+          "console.log(new TextDecoder()); console.log(Promise.resolve(1), new Promise(() => {}));" +
+          "console.log(require('util').inspect({ a: 1, b: 'x' }, { colors: true }))",
+      ]);
+
       // node:sqlite is lazy: the worker did not boot the engine at init, so
       // a cold `new DatabaseSync()` has to pull the wasm from the host and
       // instantiate synchronously. Run it twice — the first process fetches

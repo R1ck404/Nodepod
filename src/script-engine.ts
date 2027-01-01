@@ -3907,6 +3907,12 @@ export class ScriptEngine {
         return new Original("utf-8").decode(safe, options);
       }
 
+      get encoding(): string {
+        return this.inner?.encoding ?? this.enc;
+      }
+      get [Symbol.toStringTag](): string {
+        return "TextDecoder";
+      }
       get fatal(): boolean {
         return this.inner?.fatal ?? false;
       }

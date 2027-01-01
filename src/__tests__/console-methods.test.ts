@@ -185,7 +185,7 @@ describe("util", () => {
     }
     const custom = { [nodeUtil.inspect.custom]: () => "custom" };
     expect(inspect(custom)).toBe("custom");
-    expect(inspect(custom, { customInspect: false })).not.toContain("custom");
-    expect(inspect({ a: { b: { c: { d: {} } } } }, { depth: null })).toBe("{ a: { b: { c: { d: {} } } } }");
+    expect(inspect(custom, { customInspect: false })).toContain("[Function");
+    expect(inspect({ a: { b: { c: { d: {} } } } }, { depth: null })).toBe("{\n  a: { b: { c: { d: {} } } }\n}");
   });
 });
