@@ -29,7 +29,7 @@ import { createYarnCommand } from "../shell/commands/yarn.js";
 import { createBunCommand, createBunxCommand } from "../shell/commands/bun.js";
 import { createNodeCommand, createNpxCommand } from "../shell/commands/node.js";
 import { createGitCommand } from "../shell/commands/git.js";
-import { format as utilFormat, stripVTControlCharacters } from "./util.js";
+import { format as utilFormat, inspect, stripVTControlCharacters } from "./util.js";
 import { VERSIONS, NPM_REGISTRY_URL_SLASH, DEFAULT_ENV, MOCK_PID } from "../constants/config.js";
 import { closeAllServers, getAllServers } from "./http.js";
 import { disposeAllTimers } from "./timers.js";
@@ -128,18 +128,21 @@ function getTermRows(): number {
   return ctx?.termRows?.() ?? _termRows?.() ?? 24;
 }
 
-function formatThrown(e: unknown): string {
-  if (e instanceof Error) {
-    const prefix =
-      e.constructor?.name && e.constructor.name !== "Error"
-        ? `${e.constructor.name}: `
-        : "";
-    let msg = prefix + (e.message || e.name || "Unknown error");
-    if (e.stack) msg += "\n" + e.stack;
-    return msg;
-  }
-  if (e === null || e === undefined) return "Script threw a falsy value";
-  return String(e) || "Unknown error (non-Error object thrown)";
+/** What node prints for an error that nobody caught. */
+function formatUncaught(e: unknown): string {
+  return `${typeof e === "string" ? e : inspect(e)}\n`;
+}
+
+/** And for a promise that is rejected with something else than an error. */
+function formatUnhandledRejection(reason: unknown): string {
+  if (reason instanceof Error) return formatUncaught(reason);
+  const text =
+    reason !== null && typeof reason === "object" ? `#<${reason.constructor?.name || "Object"}>` : String(reason);
+  return (
+    "UnhandledPromiseRejection: This error originated either by throwing inside of an async function without a " +
+    "catch block, or by rejecting a promise which was not handled with .catch(). " +
+    `The promise rejected with the reason "${text}". {\n  code: 'ERR_UNHANDLED_REJECTION'\n}\n`
+  );
 }
 
 export function setStreamingCallbacks(cfg: {
@@ -1569,9 +1572,9 @@ export async function executeNodeBinary(
         // log line that happens to start with the same prefix.
         if (typeof a === "string" && a.startsWith("Error: Process exited with code")) return;
       }
-      // error/warn → stderr, everything else → stdout
       const line = utilFormat(...cArgs) + "\n";
-      m === "error" ? pushErr(line) : pushOut(line);
+      if (m === "error" || m === "warn" || m === "trace") pushErr(line);
+      else pushOut(line);
     },
     onStdout: pushOut,
     onStderr: pushErr,
@@ -1737,56 +1740,34 @@ export async function executeNodeBinary(
     }
   }
 
-  let scriptError: Error | null = null;
   let tlaSettled = false;
   // wake the loop on TLA settle so we don't have to poll
   let tlaResolve!: () => void;
   const tlaDonePromise = new Promise<void>((r) => { tlaResolve = r; });
 
-  try {
-    const tlaPromise = sandbox.runFileTLA(
+  sandbox
+    .runFileTLA(
       resolved,
       isEvalScriptPath(resolved) ? { resolveDir: ctx.cwd, sourceName: "[eval]" } : undefined,
-    );
-    tlaPromise
-      .catch((e) => {
-        if (isExitSentinel(e)) {
-          return;
-        }
-        const msg = formatThrown(e);
-        pushErr(`Error: ${msg}\n`);
-        if (!didExit) {
-          didExit = true;
-          code = 1;
-        }
-      })
-      .finally(() => {
-        tlaSettled = true;
-        tlaResolve();
-      });
-  } catch (e) {
-    if (isExitSentinel(e)) {
-      // handled by didExit flag
-    } else {
-      const msg = formatThrown(e);
-      scriptError = e instanceof Error ? e : new Error(msg);
-    }
-  }
+    )
+    .catch((e) => {
+      if (isExitSentinel(e)) {
+        return;
+      }
+      pushErr(formatUncaught(e));
+      if (!didExit) {
+        didExit = true;
+        code = 1;
+      }
+    })
+    .finally(() => {
+      tlaSettled = true;
+      tlaResolve();
+    });
 
   const cleanup = () => {
     if (savedProcess) (globalThis as any).process = savedProcess;
   };
-
-  if (scriptError) {
-    cleanup();
-    const errMsg = scriptError.message || scriptError.name || "Unknown error";
-    const errStack = scriptError.stack || "";
-    const fullMsg =
-      errStack && !errStack.includes(errMsg)
-        ? `${errMsg}\n${errStack}`
-        : errStack || errMsg;
-    return { stdout: out, stderr: err + `Error: ${fullMsg}\n`, exitCode: 1 };
-  }
 
   // process.exit() called synchronously -- bail
   if (didExit) {
@@ -1908,10 +1889,7 @@ export async function executeNodeBinary(
       proc.emit("unhandledRejection", r, ev.promise);
       if (hasHandler) return;
     } catch { /* ignore */ }
-    const rejMsg = r instanceof Error
-      ? `Unhandled rejection: ${r.message}\n${r.stack ?? ""}\n`
-      : `Unhandled rejection: ${String(r)}\n`;
-    pushErr(rejMsg);
+    pushErr(formatUnhandledRejection(r));
     fatalError();
   };
   const errHandler = (ev: ErrorEvent) => {
@@ -1938,10 +1916,7 @@ export async function executeNodeBinary(
         : false;
       if (hasRej) return;
     } catch { /* ignore */ }
-    const msg = e instanceof Error
-      ? `${e.stack || e.message}\n`
-      : `Uncaught: ${String(e)}\n`;
-    pushErr(msg);
+    pushErr(formatUncaught(e));
     fatalError();
   };
   // browser and Worker globalThis has addEventListener, node-test doesn't.

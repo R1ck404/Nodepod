@@ -125,6 +125,7 @@
       // an unhandled rejection / uncaught exception without a listener ends
       // the process with code 1 (node parity); with a listener it does not.
       await run("unhandled-rejection", "node", ["-e", "Promise.reject(new Error('boom')); setTimeout(() => console.log('still alive'), 200)"]);
+      await run("unhandled-rejection-value", "node", ["-e", "Promise.reject(3); setTimeout(() => console.log('still alive'), 200)"]);
       await run("uncaught-exception", "node", ["-e", "setTimeout(() => { throw new Error('kaboom') }, 10); setTimeout(() => console.log('still alive'), 200)"]);
       await run("handled-rejection", "node", ["-e", "process.on('unhandledRejection', (e) => console.log('handled', e.message)); Promise.reject(new Error('soft'))"]);
 
