@@ -19,11 +19,22 @@ export const VERSIONS = {
 
 export const NODE_SUB_VERSIONS = {
   node: VERSIONS.NODE_BARE,
-  v8: "11.3.244.8",
-  uv: "1.44.2",
-  modules: "115",
-  openssl: "3.0.13",
-  napi: "9",
+  ada: "2.9.2",
+  brotli: "1.1.0",
+  cldr: "47.0",
+  icu: "77.1",
+  llhttp: "9.3.0",
+  modules: "127",
+  napi: "10",
+  nghttp2: "1.64.0",
+  openssl: "3.5.4",
+  sqlite: "3.50.4",
+  tz: "2025b",
+  undici: "6.23.0",
+  unicode: "16.0",
+  uv: "1.51.0",
+  v8: "12.4.254.21-node.33",
+  zlib: "1.3.1-470d3a2",
   webcontainer: "1.0.0",
 } as const;
 

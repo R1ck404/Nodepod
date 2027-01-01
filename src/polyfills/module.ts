@@ -1,5 +1,10 @@
 // Module polyfill (builtinModules, createRequire, Module class)
 
+import { invalidArgType, nodeError, requireString } from "../helpers/argument-errors.js";
+import { bytesToBase64 } from "../helpers/byte-encoding.js";
+import { stripTypeScript } from "../strip-typescript.js";
+import { inspect } from "./inspect.js";
+
 export const builtinModules: string[] = [
   "assert",
   "assert/strict",
@@ -154,6 +159,49 @@ export const wrapper = [
 ];
 
 export function syncBuiltinESMExports(): void {
+}
+
+/** What keeps compiled code between runs in Node. Here the browser does that. */
+export const constants = Object.freeze({
+  __proto__: null,
+  compileCacheStatus: Object.freeze({ __proto__: null, FAILED: 0, ENABLED: 1, ALREADY_ENABLED: 2, DISABLED: 3 }),
+}) as unknown as { compileCacheStatus: Record<"FAILED" | "ENABLED" | "ALREADY_ENABLED" | "DISABLED", number> };
+
+export function enableCompileCache(_cacheDir?: string): { status: number; message?: string; directory?: string } {
+  return { status: constants.compileCacheStatus.DISABLED, message: "Compiled code is kept by the browser" };
+}
+
+export function flushCompileCache(): void {}
+
+export function getCompileCacheDir(): string | undefined {
+  return undefined;
+}
+
+export interface StripTypeScriptOptions {
+  mode?: "strip" | "transform";
+  sourceMap?: boolean;
+  sourceUrl?: string;
+}
+
+/** The code without its types. Every line stays where it was. */
+export function stripTypeScriptTypes(code: string, options: StripTypeScriptOptions = {}): string {
+  requireString(code, "code");
+  if (options === null || typeof options !== "object") throw invalidArgType("options", "of type object", options);
+  const { mode = "strip", sourceMap = false, sourceUrl = "" } = options;
+  const oneOf = (name: string, value: unknown, allowed: string) =>
+    nodeError(TypeError, "ERR_INVALID_ARG_VALUE", `The property 'options.${name}' must be one of: ${allowed}. Received ${inspect(value)}`);
+  if (mode !== "strip" && mode !== "transform") throw oneOf("mode", mode, "'strip', 'transform'");
+  if (typeof sourceMap !== "boolean") throw invalidArgType("options.sourceMap", "of type boolean", sourceMap);
+  requireString(sourceUrl, "options.sourceUrl");
+  if (mode === "strip" && sourceMap) throw oneOf("sourceMap", sourceMap, "false, undefined");
+  const stripped = stripTypeScript(code, sourceUrl || undefined);
+  if (sourceMap) {
+    // each line comes from the same line of the source
+    const mappings = stripped.split("\n").map((_line, index) => (index === 0 ? "AAAA" : "AACA")).join(";");
+    const map = { version: 3, sources: [sourceUrl], names: [], mappings };
+    return `${stripped}\n\n//# sourceMappingURL=data:application/json;base64,${bytesToBase64(new TextEncoder().encode(JSON.stringify(map)))}`;
+  }
+  return sourceUrl ? `${stripped}\n\n//# sourceURL=${sourceUrl}` : stripped;
 }
 
 // Node's module.findSourceMap — we don't track source maps, returning
@@ -402,6 +450,11 @@ Module._findPath = _findPath;
 Module.syncBuiltinESMExports = syncBuiltinESMExports;
 Module.findSourceMap = findSourceMap;
 Module.SourceMap = SourceMap;
+Module.constants = constants;
+Module.enableCompileCache = enableCompileCache;
+Module.flushCompileCache = flushCompileCache;
+Module.getCompileCacheDir = getCompileCacheDir;
+Module.stripTypeScriptTypes = stripTypeScriptTypes;
 Module.wrap = wrap;
 Module.wrapper = wrapper;
 Module.Module = Module; 
