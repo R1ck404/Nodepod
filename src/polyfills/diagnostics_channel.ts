@@ -1,6 +1,8 @@
 // stub - minimal diagnostics_channel for compatibility
 
 
+import { withName } from "../helpers/class-names.js";
+
 export interface DiagChannel {
   name: string;
   readonly hasSubscribers: boolean;
@@ -14,6 +16,7 @@ export const DiagChannel = function DiagChannel(this: any, name: string) {
   this.name = name;
   this._listeners = [];
 } as unknown as { new(name: string): DiagChannel; prototype: any };
+withName("Channel", DiagChannel);
 
 Object.defineProperty(DiagChannel.prototype, 'hasSubscribers', {
   get(this: any) { return this._listeners.length > 0; },

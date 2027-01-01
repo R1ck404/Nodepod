@@ -10,6 +10,7 @@ import type {
 } from "../memory-volume.js";
 import { makeSystemError } from "../memory-volume.js";
 import { precompileWasm } from "../helpers/wasm-cache.js";
+import { nameClasses, withName } from "../helpers/class-names.js";
 import {
   prefetchWasmFromCdn,
   resolveWasmAssetPath,
@@ -117,6 +118,8 @@ export const Dirent = function Dirent(
   this.path = this.parentPath;
 } as unknown as DirentConstructor;
 
+withName("Dirent", Dirent);
+
 Dirent.prototype.isDirectory = function isDirectory(this: any): boolean {
   return this._dir;
 };
@@ -166,6 +169,8 @@ export const Dir = function Dir(this: any, dirPath: string, entries: Dirent[]) {
   this._pos = 0;
   this._closed = false;
 } as unknown as DirConstructor;
+
+withName("Dir", Dir);
 
 Dir.prototype.readSync = function readSync(this: any): Dirent | null {
   if (this._closed) throw new Error("ERR_DIR_CLOSED: Directory handle was closed");
@@ -1128,6 +1133,7 @@ export function buildFileSystemBridge(
     entry.prev = curr;
   }
   class FileHandle {
+    static { withName("FileHandle", this); }
     fd: number;
     constructor(fd: number) {
       this.fd = fd;
@@ -3505,6 +3511,7 @@ export function buildFileSystemBridge(
     enumerable: false,
   });
 
+  nameClasses(bridge);
   return bridge;
 }
 

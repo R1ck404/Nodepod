@@ -3,6 +3,7 @@
 
 import { EventEmitter } from "./events.js";
 import { builtinModules } from "./module.js";
+import { withName } from "../helpers/class-names.js";
 
 export const _builtinLibs = builtinModules.filter(name => !name.startsWith("node:") && !name.startsWith("_"));
 
@@ -36,8 +37,7 @@ export const Recoverable = function Recoverable(this: any, err: Error) {
   if (Error.captureStackTrace) Error.captureStackTrace(this, Recoverable);
 } as unknown as RecoverableConstructor;
 
-// printed with the error; the minified build renames the function
-Object.defineProperty(Recoverable, "name", { value: "Recoverable" });
+withName("Recoverable", Recoverable);
 Object.setPrototypeOf(Recoverable.prototype, SyntaxError.prototype);
 
 /* ------------------------------------------------------------------ */

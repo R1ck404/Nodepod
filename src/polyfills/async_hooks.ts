@@ -10,6 +10,7 @@
 // the frame is still current when await registers its continuation handler.
 
 import { registerExitCleanup } from "../helpers/promise-exit.js";
+import { withName } from "../helpers/class-names.js";
 
 type StoreFrame = Map<object, unknown>;
 
@@ -148,6 +149,8 @@ function wrapCallback<T extends (...args: any[]) => any>(
 }
 
 class ContextPromise<T = unknown> extends NativePromise<T> {
+  static { withName("Promise", this); }
+
   static get [Symbol.species]() {
     return ContextPromise;
   }

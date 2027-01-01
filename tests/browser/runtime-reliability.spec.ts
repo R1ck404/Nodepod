@@ -102,6 +102,11 @@ test.describe("runtime", () => {
     expectClean(results["handled-rejection"]);
     expect(results["handled-rejection"].stdout).toBe("handled soft\n");
 
+    expectClean(results["class-names"]);
+    expect(results["class-names"].stdout).toBe(
+      "EventEmitter Socket Server ReadStream Dirent Promise Promise Response Request Buffer TextDecoder Timeout\n",
+    );
+
     // node:sqlite: a cold synchronous DatabaseSync works with no engine
     // warm at worker init (host-fetched bytes, then VFS-cached bytes).
     expectClean(results["sqlite-cold-first"]);

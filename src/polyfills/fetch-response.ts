@@ -4,6 +4,7 @@
 import { splitCookiesString } from "set-cookie-parser";
 import type { ServerResponse } from "./http.js";
 import { getRegistry } from "../helpers/event-loop.js";
+import { withName } from "../helpers/class-names.js";
 
 const HEADERS_PATCH = Symbol.for("nodepod.fetchHeadersSetCookieParity");
 const FETCH_CLASS_PATCH = Symbol.for("nodepod.fetchClassHeaderParity");
@@ -229,8 +230,8 @@ export function installNodeFetchClassParity(): void {
     value: (value: unknown) => value instanceof NativeResponse,
   });
 
-  g.Request = NodeRequest;
-  g.Response = NodeResponse;
+  g.Request = withName("Request", NodeRequest);
+  g.Response = withName("Response", NodeResponse);
 }
 
 /**
