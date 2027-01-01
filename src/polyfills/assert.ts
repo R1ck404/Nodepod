@@ -1,5 +1,11 @@
 // Node.js assert polyfill
 
+import { nodeError } from "../helpers/argument-errors.js";
+import { makeCallTracker } from "../helpers/call-tracker.js";
+import { withName } from "../helpers/class-names.js";
+import { isDeepEqual, isDeepStrictEqual, isPartialStrictEqual } from "../helpers/deep-equal.js";
+import { inspect } from "./inspect.js";
+import { deprecate } from "./util.js";
 
 /* ------------------------------------------------------------------ */
 /*  AssertionError                                                     */
@@ -63,74 +69,6 @@ function formatValue(v: unknown): string {
 }
 
 /* ------------------------------------------------------------------ */
-/*  Deep comparison engine                                             */
-/* ------------------------------------------------------------------ */
-
-function deepMatch(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true;
-  if (a === null || b === null || a === undefined || b === undefined) return a === b;
-  if (typeof a !== typeof b) return false;
-
-  // NaN
-  if (typeof a === 'number' && Number.isNaN(a) && Number.isNaN(b as number)) return true;
-
-  // Dates
-  if (a instanceof Date && b instanceof Date) return a.getTime() === b.getTime();
-
-  // RegExp
-  if (a instanceof RegExp && b instanceof RegExp)
-    return a.source === b.source && a.flags === b.flags;
-
-  // Arrays
-  if (Array.isArray(a) && Array.isArray(b)) {
-    if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) if (!deepMatch(a[i], b[i])) return false;
-    return true;
-  }
-
-  // Typed arrays
-  if (a instanceof Uint8Array && b instanceof Uint8Array) {
-    if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
-    return true;
-  }
-
-  // Map
-  if (a instanceof Map && b instanceof Map) {
-    if (a.size !== b.size) return false;
-    for (const [k, v] of a) if (!b.has(k) || !deepMatch(v, b.get(k))) return false;
-    return true;
-  }
-
-  // Set
-  if (a instanceof Set && b instanceof Set) {
-    if (a.size !== b.size) return false;
-    for (const v of a) {
-      if (!b.has(v)) {
-        let found = false;
-        for (const bv of b) { if (deepMatch(v, bv)) { found = true; break; } }
-        if (!found) return false;
-      }
-    }
-    return true;
-  }
-
-  // Plain objects
-  if (typeof a === 'object' && typeof b === 'object') {
-    const ka = Object.keys(a as object);
-    const kb = Object.keys(b as object);
-    if (ka.length !== kb.length) return false;
-    for (const k of ka) {
-      if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
-      if (!deepMatch((a as any)[k], (b as any)[k])) return false;
-    }
-    return true;
-  }
-
-  return false;
-}
-
-/* ------------------------------------------------------------------ */
 /*  Throw helper                                                       */
 /* ------------------------------------------------------------------ */
 
@@ -157,36 +95,52 @@ assert.ok = function ok(value: unknown, message?: string | Error): asserts value
 
 /* ---- equal / notEqual (loose) ---- */
 
+const isNaN = (value: unknown): boolean => value !== value;
+
 assert.equal = function equal(actual: unknown, expected: unknown, message?: string | Error): void {
-  raiseIf(actual != expected, { actual, expected, operator: '==', stackStartFn: equal }, message);
+  raiseIf(actual != expected && !(isNaN(actual) && isNaN(expected)), { actual, expected, operator: '==', stackStartFn: equal }, message);
 };
 
 assert.notEqual = function notEqual(actual: unknown, expected: unknown, message?: string | Error): void {
-  raiseIf(actual == expected, { actual, expected, operator: '!=', stackStartFn: notEqual }, message);
+  raiseIf(actual == expected || (isNaN(actual) && isNaN(expected)), { actual, expected, operator: '!=', stackStartFn: notEqual }, message);
 };
 
 /* ---- strictEqual / notStrictEqual ---- */
 
 assert.strictEqual = function strictEqual(actual: unknown, expected: unknown, message?: string | Error): void {
-  raiseIf(actual !== expected, { actual, expected, operator: '===', stackStartFn: strictEqual }, message);
+  raiseIf(!Object.is(actual, expected), { actual, expected, operator: '===', stackStartFn: strictEqual }, message);
 };
 
 assert.notStrictEqual = function notStrictEqual(actual: unknown, expected: unknown, message?: string | Error): void {
-  raiseIf(actual === expected, { actual, expected, operator: '!==', stackStartFn: notStrictEqual }, message);
+  raiseIf(Object.is(actual, expected), { actual, expected, operator: '!==', stackStartFn: notStrictEqual }, message);
 };
 
 /* ---- deepEqual / deepStrictEqual ---- */
 
+const missingArguments = (): TypeError =>
+  nodeError(TypeError, 'ERR_MISSING_ARGS', 'The "actual" and "expected" arguments must be specified');
+
 assert.deepEqual = function deepEqual<T>(actual: T, expected: T, message?: string | Error): void {
-  raiseIf(!deepMatch(actual, expected), { actual, expected, operator: 'deepEqual', stackStartFn: deepEqual }, message);
+  raiseIf(!isDeepEqual(actual, expected), { actual, expected, operator: 'deepEqual', stackStartFn: deepEqual }, message);
+};
+
+assert.notDeepEqual = function notDeepEqual(actual: unknown, expected: unknown, message?: string | Error): void {
+  if (arguments.length < 2) throw missingArguments();
+  raiseIf(isDeepEqual(actual, expected), { actual, expected, operator: 'notDeepEqual', stackStartFn: notDeepEqual }, message);
 };
 
 assert.deepStrictEqual = function deepStrictEqual<T>(actual: T, expected: T, message?: string | Error): void {
-  raiseIf(!deepMatch(actual, expected), { actual, expected, operator: 'deepStrictEqual', stackStartFn: deepStrictEqual }, message);
+  raiseIf(!isDeepStrictEqual(actual, expected), { actual, expected, operator: 'deepStrictEqual', stackStartFn: deepStrictEqual }, message);
 };
 
 assert.notDeepStrictEqual = function notDeepStrictEqual<T>(actual: T, expected: T, message?: string | Error): void {
-  raiseIf(deepMatch(actual, expected), { actual, expected, operator: 'notDeepStrictEqual', stackStartFn: notDeepStrictEqual }, message);
+  raiseIf(isDeepStrictEqual(actual, expected), { actual, expected, operator: 'notDeepStrictEqual', stackStartFn: notDeepStrictEqual }, message);
+};
+
+/** Passes when all that is in `expected` is in `actual`, which may have more. */
+assert.partialDeepStrictEqual = function partialDeepStrictEqual(actual: unknown, expected: unknown, message?: string | Error): void {
+  if (arguments.length < 2) throw missingArguments();
+  raiseIf(!isPartialStrictEqual(actual, expected), { actual, expected, operator: 'partialDeepStrictEqual', stackStartFn: partialDeepStrictEqual }, message);
 };
 
 /* ---- throws ---- */
@@ -339,6 +293,46 @@ assert.ifError = function ifError(value: unknown): void {
 
 assert.AssertionError = AssertionError;
 
+assert.CallTracker = withName(
+  'CallTracker',
+  deprecate(makeCallTracker(AssertionError), 'assert.CallTracker is deprecated.', 'DEP0173'),
+);
+
+const METHODS = [
+  'fail', 'ok', 'equal', 'notEqual', 'deepEqual', 'notDeepEqual', 'deepStrictEqual', 'notDeepStrictEqual', 'strictEqual',
+  'notStrictEqual', 'partialDeepStrictEqual', 'match', 'doesNotMatch', 'throws', 'rejects', 'doesNotThrow',
+  'doesNotReject', 'ifError',
+] as const;
+
+export interface AssertOptions {
+  strict?: boolean;
+  diff?: 'simple' | 'full';
+}
+
+/** The assertions as an object, strict unless told otherwise. */
+export const Assert = withName('Assert', function (this: any, options?: AssertOptions) {
+  if (!new.target) {
+    throw nodeError(TypeError, 'ERR_CONSTRUCT_CALL_REQUIRED', "Class constructor Assert cannot be invoked without `new`");
+  }
+  const diff = options?.diff;
+  if (diff !== undefined && diff !== 'simple' && diff !== 'full') {
+    throw nodeError(
+      TypeError,
+      'ERR_INVALID_ARG_VALUE',
+      `The property 'options.diff' must be one of: 'simple', 'full'. Received ${inspect(diff)}`,
+    );
+  }
+  this.AssertionError = AssertionError;
+  if (options?.strict ?? true) {
+    this.equal = this.strictEqual;
+    this.deepEqual = this.deepStrictEqual;
+    this.notEqual = this.notStrictEqual;
+    this.notDeepEqual = this.notDeepStrictEqual;
+  }
+} as unknown as new (options?: AssertOptions) => Pick<typeof assert, (typeof METHODS)[number] | 'AssertionError'>);
+for (const name of METHODS) Assert.prototype[name] = assert[name];
+assert.Assert = Assert;
+
 /** Node's `assert.strict` namespace: loose names map to strict operators. */
 const strictAssert = function strictAssert(
   value: unknown,
@@ -356,6 +350,9 @@ strictAssert.deepEqual = assert.deepStrictEqual;
 strictAssert.notDeepEqual = assert.notDeepStrictEqual;
 strictAssert.deepStrictEqual = assert.deepStrictEqual;
 strictAssert.notDeepStrictEqual = assert.notDeepStrictEqual;
+strictAssert.partialDeepStrictEqual = assert.partialDeepStrictEqual;
+strictAssert.CallTracker = assert.CallTracker;
+strictAssert.Assert = Assert;
 strictAssert.throws = assert.throws;
 strictAssert.doesNotThrow = assert.doesNotThrow;
 strictAssert.rejects = assert.rejects;

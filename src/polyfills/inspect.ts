@@ -11,6 +11,7 @@
 import { isModuleNamespace } from "../helpers/module-namespace.js";
 import { Buffer } from "./buffer.js";
 import { errorStack, withFullMessage } from "../helpers/error-stack.js";
+import { isA, isInstance, kindOf, PROBES, typedArrayName } from "../helpers/value-kinds.js";
 
 export type Stylize = (text: string, style: string) => string;
 
@@ -263,68 +264,6 @@ const BUILT_INS = new Set(
   ).split(" "),
 );
 
-/** What Object.prototype.toString calls it. */
-const kindOf = (value: unknown): string => Object.prototype.toString.call(value).slice(8, -1);
-
-type Probe = (value: unknown) => unknown;
-
-const method =
-  (method: Function, ...args: unknown[]): Probe =>
-  (value) => method.call(value, ...args);
-const getter = (prototype: object | undefined, name: PropertyKey): Probe =>
-  method((prototype && Object.getOwnPropertyDescriptor(prototype, name)?.get) ?? fail);
-
-function fail(): never {
-  throw new TypeError("not supported here");
-}
-
-const typedArrayName = getter(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag) as (
-  value: unknown,
-) => string;
-
-// each throws for a value that isn't one, whatever its prototype says
-const PROBES: Record<string, Probe> = {
-  Map: getter(Map.prototype, "size"),
-  Set: getter(Set.prototype, "size"),
-  WeakMap: method(WeakMap.prototype.has, {}),
-  WeakSet: method(WeakSet.prototype.has, {}),
-  Date: method(Date.prototype.getTime),
-  RegExp: method(RegExp.prototype.exec, ""),
-  ArrayBuffer: getter(ArrayBuffer.prototype, "byteLength"),
-  SharedArrayBuffer: getter(globalThis.SharedArrayBuffer?.prototype, "byteLength"),
-  Number: method(Number.prototype.valueOf),
-  String: method(String.prototype.valueOf),
-  Boolean: method(Boolean.prototype.valueOf),
-  BigInt: method(BigInt.prototype.valueOf),
-  Symbol: method(Symbol.prototype.valueOf),
-};
-
-/**
- * Whether the value really is a `name`. Only values that may be one are
- * tried, as throwing is slow: those that inherit from it or say they are one,
- * and those without a prototype to tell.
- */
-function isA(name: string, value: object, kind: string, noPrototype: boolean): boolean {
-  if (!noPrototype && kind !== name) {
-    const type = (globalThis as any)[name];
-    if (typeof type !== "function" || !isInstance(value, type)) return false;
-  }
-  try {
-    PROBES[name](value);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function isInstance(value: unknown, type: Function): boolean {
-  try {
-    return value instanceof type;
-  } catch {
-    return false;
-  }
-}
-
 const isError = (value: unknown): value is Error =>
   value instanceof Error ||
   // an error of another realm
@@ -555,7 +494,7 @@ function formatObject(ctx: Context, value: any, level: number, inTypedArray: boo
   } else if (ArrayBuffer.isView(value) && typedArrayName(value) !== undefined) {
     if (Buffer.isBuffer(value)) return inspectBuffer(value as unknown as Uint8Array);
     const list = value as unknown as ArrayLike<number | bigint>;
-    type = typedArrayName(value);
+    type = typedArrayName(value)!;
     keys = extraKeysOf(list, ctx.showHidden);
     open = `${prefixOf(constructor, tag, type, `(${list.length})`)}[`;
     close = "]";

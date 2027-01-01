@@ -2,9 +2,18 @@
 
 ## Node.js
 
-`src/polyfills/inspect.ts` (`util.inspect` and `util.format`) follows the
-layout rules of `lib/internal/util/inspect.js` in Node.js 22, which comes
-under this licence:
+These files follow code of Node.js 22:
+
+| File | What it is | Follows |
+| --- | --- | --- |
+| `src/polyfills/inspect.ts` | `util.inspect` and `util.format` | `lib/internal/util/inspect.js` |
+| `src/helpers/array-diff.ts` | `util.diff` | `lib/internal/assert/myers_diff.js` |
+| `src/helpers/call-tracker.ts` | `assert.CallTracker` | `lib/internal/assert/calltracker.js` |
+| `src/helpers/deep-equal.ts` | deep equality of `assert` and `util` | `lib/internal/util/comparisons.js` |
+| `src/helpers/env-file.ts` | `util.parseEnv` | `src/node_dotenv.cc` |
+| `src/helpers/mime-type.ts` | `util.MIMEType` and `util.MIMEParams` | `lib/internal/mime.js` |
+
+Node.js comes under this licence:
 
 > Copyright Node.js contributors. All rights reserved.
 >

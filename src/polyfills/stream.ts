@@ -3,6 +3,7 @@
 
 import { EventEmitter } from "./events.js";
 import { Buffer } from "./buffer.js";
+import { withName } from "../helpers/class-names.js";
 
 function bufferByteLength(chunk: unknown): number {
   if (chunk instanceof Uint8Array) return chunk.byteLength;
@@ -1970,7 +1971,81 @@ export function isErrored(stream: unknown): boolean {
   return s.errored != null;
 }
 
+// objects with a destroy() of their own that doesn't set `destroyed`
+const destroyedByUs = new WeakSet<object>();
+
+/** null when it isn't a stream. */
+export function isDestroyed(stream: unknown): boolean | null {
+  const s = stream as any;
+  const isStream =
+    s && (s._readableState || s._writableState || (typeof s.on === "function" && (typeof s.write === "function" || typeof s.pipe === "function")));
+  if (!isStream) return null;
+  return !!(s.destroyed || destroyedByUs.has(s) || (s._writableState || s._readableState)?.destroyed);
+}
+
+/** Ends any kind of stream at once: with an AbortError if it wasn't done yet. */
+export function destroy(stream: unknown, err?: Error | null): void {
+  const s = stream as any;
+  if (!s || isDestroyed(s)) return;
+  if (!err && ((s.readable === true && isReadable(s)) || (s.writable === true && isWritable(s)))) {
+    err = Object.assign(new Error("The operation was aborted"), { name: "AbortError", code: "ABORT_ERR" });
+  }
+  if (typeof s.destroy === "function") s.destroy(err);
+  else if (typeof s.close === "function") s.close();
+  else {
+    queueMicrotask(() => {
+      if (err) s.emit("error", err);
+      queueMicrotask(() => s.emit("close"));
+    });
+  }
+  if (!s.destroyed) destroyedByUs.add(s);
+}
+
+/** One of two connected streams: what is written to it is read from the other. */
+class DuplexSide extends (Duplex as unknown as new (opts?: any) => any) {
+  #other: DuplexSide | null = null;
+  // the writes of the other side that wait until this side reads
+  #waiting: Array<() => void> = [];
+
+  static connect(a: DuplexSide, b: DuplexSide): void {
+    a.#other = b;
+    b.#other = a;
+  }
+
+  _read(): void {
+    for (const callback of this.#waiting.splice(0)) callback();
+  }
+
+  _write(chunk: any, _encoding: string, callback: () => void): void {
+    if (chunk.length === 0) {
+      queueMicrotask(callback);
+      return;
+    }
+    this.#other!.push(chunk);
+    this.#other!.#waiting.push(callback);
+  }
+
+  _final(callback: () => void): void {
+    this.#other!.on("end", () => {
+      callback();
+      if (this.readableEnded) this.destroy();
+    });
+    this.#other!.push(null);
+  }
+}
+
+withName("DuplexSide", DuplexSide);
+
+export function duplexPair(options?: object): [Duplex, Duplex] {
+  const sides = [new DuplexSide(options), new DuplexSide(options)] as const;
+  DuplexSide.connect(...sides);
+  return sides as unknown as [Duplex, Duplex];
+}
+
 StreamAny.compose = compose;
+StreamAny.isDestroyed = isDestroyed;
+StreamAny.destroy = destroy;
+StreamAny.duplexPair = duplexPair;
 StreamAny.isReadable = isReadable;
 StreamAny.isWritable = isWritable;
 StreamAny.isDisturbed = isDisturbed;
