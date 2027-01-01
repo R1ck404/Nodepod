@@ -42,6 +42,17 @@ export function requireString(value: unknown, name: string): asserts value is st
   if (typeof value !== "string") throw invalidArgType(name, "of type string", value);
 }
 
+export function requireObject(value: unknown, name: string): asserts value is object {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) throw invalidArgType(name, "of type object", value);
+}
+
+/** An AbortSignal, or nothing. */
+export function requireSignal(value: unknown, name: string): asserts value is AbortSignal | undefined {
+  if (value !== undefined && (value === null || typeof value !== "object" || !("aborted" in value))) {
+    throw invalidArgType(name, "an instance of AbortSignal", value);
+  }
+}
+
 /** An integer between `min` and `max`, both included. */
 export function requireInteger(value: unknown, name: string, min = Number.MIN_SAFE_INTEGER, max = Number.MAX_SAFE_INTEGER): asserts value is number {
   if (typeof value !== "number") throw invalidArgType(name, "of type number", value);

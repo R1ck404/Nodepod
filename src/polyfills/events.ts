@@ -6,6 +6,7 @@ import { isExitSentinel } from "../helpers/event-loop.js";
 import { isInternalVfsPath } from "../constants/internal-vfs-paths.js";
 import { setImmediate, clearImmediate } from "./timers.js";
 import { invalidArgType, nodeError, requireFunction } from "../helpers/argument-errors.js";
+import { on, once } from "../helpers/event-waiting.js";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type EventHandler = (...args: any[]) => void;
@@ -391,8 +392,8 @@ Object.defineProperty(EventEmitter, "defaultMaxListeners", {
 // supports both `import EventEmitter from 'events'` and `import { EventEmitter }`
 const moduleFacade = EventEmitter as EventEmitterConstructor & {
   EventEmitter: EventEmitterConstructor;
-  once: (target: EventEmitter, name: string) => Promise<unknown[]>;
-  on: (target: EventEmitter, name: string) => AsyncIterable<unknown[]>;
+  once: typeof once;
+  on: typeof on;
   getEventListeners: (target: EventEmitter, name: string) => EventHandler[];
   listenerCount: (target: EventEmitter, name: string) => number;
   EventEmitterAsyncResource: typeof EventEmitterAsyncResource;
@@ -400,106 +401,8 @@ const moduleFacade = EventEmitter as EventEmitterConstructor & {
 
 moduleFacade.EventEmitter = EventEmitter;
 
-moduleFacade.once = async (
-  target: EventEmitter,
-  name: string,
-): Promise<unknown[]> => {
-  return new Promise((fulfill, reject) => {
-    const onSuccess: EventHandler = (...args: unknown[]) => {
-      target.removeListener("error", onFailure);
-      fulfill(args);
-    };
-    const onFailure: EventHandler = (...args: unknown[]) => {
-      target.removeListener(name, onSuccess);
-      reject(args[0] as Error);
-    };
-    target.once(name, onSuccess);
-    target.once("error", onFailure);
-  });
-};
-
-moduleFacade.on = (target: EventEmitter, name: string) => {
-  // node's events.on(emitter, name) returns an async iterator that:
-  //  - buffers events as they arrive so nothing is dropped between awaits
-  //  - supports return()/throw() so `for await ... break/throw` cleans up
-  //    the internal listener instead of leaking it
-  //  - rejects on 'error' emitted from the source emitter
-  const unread: unknown[][] = [];
-  const waiting: Array<(r: { value: unknown[]; done: boolean }) => void> = [];
-  const rejecters: Array<(e: unknown) => void> = [];
-  let finished = false;
-  let errored: unknown = null;
-
-  const onEvent = (...args: unknown[]) => {
-    if (finished) return;
-    const w = waiting.shift();
-    rejecters.shift();
-    if (w) w({ value: args, done: false });
-    else unread.push(args);
-  };
-  const onError = (err: unknown) => {
-    if (finished) return;
-    errored = err;
-    cleanup();
-    const r = rejecters.shift();
-    waiting.shift();
-    if (r) r(err);
-  };
-  const cleanup = () => {
-    if (finished) return;
-    finished = true;
-    target.removeListener(name, onEvent);
-    target.removeListener("error", onError);
-  };
-
-  target.on(name, onEvent);
-  target.on("error", onError);
-
-  const iter: AsyncIterator<unknown[]> & AsyncIterable<unknown[]> = {
-    async next() {
-      if (errored) {
-        const e = errored;
-        errored = null;
-        throw e;
-      }
-      if (unread.length > 0) {
-        return { value: unread.shift() as unknown[], done: false };
-      }
-      if (finished) {
-        return { value: undefined as unknown as unknown[], done: true };
-      }
-      return new Promise<{ value: unknown[]; done: boolean }>(
-        (fulfill, reject) => {
-          waiting.push(fulfill);
-          rejecters.push(reject);
-        },
-      );
-    },
-    async return(value?: unknown) {
-      cleanup();
-      // wake pending awaiters so the for-await exits cleanly
-      while (waiting.length > 0) {
-        const w = waiting.shift();
-        rejecters.shift();
-        w?.({ value: undefined as unknown as unknown[], done: true });
-      }
-      return { value, done: true } as IteratorResult<unknown[]>;
-    },
-    async throw(err?: unknown) {
-      cleanup();
-      while (rejecters.length > 0) {
-        const r = rejecters.shift();
-        waiting.shift();
-        r?.(err);
-      }
-      throw err;
-    },
-    [Symbol.asyncIterator]() {
-      return this;
-    },
-  };
-  return iter;
-};
+moduleFacade.once = once;
+moduleFacade.on = on;
 
 /**
  * EventEmitterAsyncResource: an EventEmitter tied to an async resource (Node >= 17.4). Nodepod has no
@@ -618,8 +521,9 @@ Object.defineProperty(EventEmitter, "captureRejections", {
   configurable: true,
 });
 
+// (a browser doesn't tell which listeners an EventTarget has)
 moduleFacade.getEventListeners = (target: EventEmitter, name: string) =>
-  target.listeners(name);
+  typeof target.listeners !== "function" && isEventTarget(target) ? [] : target.listeners(name);
 
 moduleFacade.listenerCount = (target: EventEmitter, name: string) =>
   target.listenerCount(name);

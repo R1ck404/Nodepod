@@ -104,7 +104,7 @@ describe("HTTP request body parity", () => {
 });
 
 describe("Readable push(null) with buffered data", () => {
-  it("keeps readable=true until queued data is drained", () => {
+  it("keeps readable=true until queued data is drained", async () => {
     const r = new Readable({ read() {} });
     r.pause();
     r.push("hello");
@@ -115,6 +115,7 @@ describe("Readable push(null) with buffered data", () => {
     const chunks: string[] = [];
     r.on("data", (chunk: unknown) => chunks.push(String(chunk)));
     r.resume();
+    await new Promise((resolve) => r.once("end", resolve));
     expect(chunks).toContain("hello");
     expect(r.readableEnded).toBe(true);
   });

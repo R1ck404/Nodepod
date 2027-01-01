@@ -50,7 +50,7 @@ export interface Server extends EventEmitter {
 }
 
 export const Server = function Server(this: any, _opts?: unknown, _handler?: (sock: TLSSocket) => void) {
-  if (!this) return;
+  if (!(this instanceof (Server as any))) return new (Server as any)(_opts, _handler);
   EventEmitter.call(this);
 } as unknown as { new(_opts?: unknown, _handler?: (sock: TLSSocket) => void): Server; prototype: any };
 

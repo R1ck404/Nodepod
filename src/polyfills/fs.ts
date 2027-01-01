@@ -20,7 +20,7 @@ import {
 } from "../helpers/wasm-cdn.js";
 import { Readable, Writable } from "./stream.js";
 import { Buffer } from "./buffer.js";
-import type { FsReadStreamInstance, FsReadableState, FsWriteStreamInstance, FsWriteStreamOptions } from "../types/fs-streams.js";
+import type { FsReadStreamInstance, FsReadStreamOptions, FsWriteStreamInstance, FsWriteStreamOptions } from "../types/fs-streams.js";
 import { getRegistry, isExitSentinel, type Handle } from "../helpers/event-loop.js";
 import { setImmediate as scheduleImmediate } from "./timers.js";
 import { settledPromise, settledResolve, settledReject } from "../helpers/sync-scope.js";
@@ -517,23 +517,14 @@ export interface FsBridge {
   ): void;
   createReadStream(
     target: string,
-    opts?: {
-      encoding?: string;
-      start?: number;
-      end?: number;
-      highWaterMark?: number;
-      flags?: string;
-      mode?: number;
-      autoClose?: boolean;
-      fd?: number;
-    },
+    opts?: FsReadStreamOptions | string,
   ): import("./stream.js").Readable;
   createWriteStream(
     target: string,
-    opts?: FsWriteStreamOptions,
+    opts?: FsWriteStreamOptions | string,
   ): FsWriteStreamInstance;
-  ReadStream: new (path: unknown, opts?: Record<string, unknown>) => import("./stream.js").Readable;
-  WriteStream: new (path: unknown, opts?: FsWriteStreamOptions) => FsWriteStreamInstance;
+  ReadStream: new (path: unknown, opts?: FsReadStreamOptions | string) => import("./stream.js").Readable;
+  WriteStream: new (path: unknown, opts?: FsWriteStreamOptions | string) => FsWriteStreamInstance;
   cpSync(src: unknown, dest: unknown, opts?: CpOptions): void;
   cp(src: unknown, dest: unknown, optsOrCb?: unknown, cb?: (err: Error | null) => void): void;
   readvSync(fd: number, buffers: ArrayBufferView[], pos?: number | null): number;
@@ -1049,60 +1040,23 @@ export function buildFileSystemBridge(
       }
     }
 
-    createReadStream(opts?: { encoding?: string; start?: number; end?: number; highWaterMark?: number }): Readable {
+    createReadStream(opts?: FsReadStreamOptions): Readable {
       const entry = openFiles.get(this.fd);
       if (!entry) throw makeBadfError("createReadStream");
       if (entry.isDirectory) throw makeSystemError("EISDIR", "read", entry.filePath);
-      const start = opts?.start ?? 0;
-      const end = opts?.end ?? Infinity;
-      let pos = start;
-      const hwm = opts?.highWaterMark ?? 64 * 1024;
-      const stream: any = new Readable({
-        highWaterMark: hwm,
-        read(size: number) {
-          try {
-            if (pos > end) {
-              stream.push(null);
-              return;
-            }
-            const toRead = Math.min(size || hwm, Math.max(0, (end === Infinity ? entry.data.length - 1 : end) - pos + 1));
-            if (toRead <= 0 || pos >= entry.data.length) {
-              stream.push(null);
-              return;
-            }
-            const chunk = entry.data.subarray(pos, pos + toRead);
-            pos += chunk.length;
-            stream.push(Buffer.from(chunk));
-            if (pos > end || pos >= entry.data.length) stream.push(null);
-          } catch (err) {
-            stream.destroy(err as Error);
-          }
-        },
-      });
-      stream.path = entry.filePath;
-      stream.fd = this.fd;
-      return stream;
+      return this.#closedBy(bridge.createReadStream(entry.filePath, { ...opts, fd: this.fd }));
     }
 
-    createWriteStream(_opts?: { encoding?: string }): Writable {
+    createWriteStream(opts?: FsWriteStreamOptions): Writable {
       const entry = openFiles.get(this.fd);
       if (!entry) throw makeBadfError("createWriteStream");
-      const chunks: Uint8Array[] = [];
-      const stream: any = new Writable();
-      stream.path = entry.filePath;
-      stream.fd = this.fd;
-      stream._write = (chunk: Uint8Array | string, _enc: string, cb: (err?: Error | null) => void) => {
-        const bytes = typeof chunk === "string" ? encoder.encode(chunk) : chunk;
-        chunks.push(bytes);
-        cb(null);
-      };
-      stream.on("finish", () => {
-        const totalLen = chunks.reduce((sum, c) => sum + c.length, 0);
-        const merged = new Uint8Array(totalLen);
-        let pos = 0;
-        for (const c of chunks) { merged.set(c, pos); pos += c.length; }
-        entry.data = merged;
-        entry.cursor = merged.length;
+      return this.#closedBy(bridge.createWriteStream(entry.filePath, { ...opts, fd: this.fd }));
+    }
+
+    /** A stream closes the file when it is done with it, unless asked not to. */
+    #closedBy<T extends Readable | Writable>(stream: T): T {
+      stream.once("close", () => {
+        this.fd = -1;
       });
       return stream;
     }
@@ -1728,6 +1682,60 @@ export function buildFileSystemBridge(
       throw err;
     }
   }
+
+  // File streams open their file before anything else, and close it when they
+  // are destroyed.
+
+  type FileStream = FsReadStreamInstance | FsWriteStreamInstance;
+
+  function openFile(this: FileStream): void {
+    try {
+      this.fd = bridge.openSync(this.path, this.flags, this.mode);
+    } catch (error) {
+      this.emit("error", error);
+      return;
+    }
+    this.emit("open", this.fd);
+    this.emit("ready");
+  }
+
+  // open() may have been replaced (graceful-fs does): its events tell how it went
+  function openWithStream(this: FileStream, callback: (error?: Error | null) => void): void {
+    if (this.fd !== null) {
+      callback();
+      return;
+    }
+    const { emit } = this;
+    this.emit = (name: string, ...args: any[]): boolean => {
+      if (name !== "open" && name !== "error") return emit.call(this, name, ...args);
+      this.emit = emit;
+      callback(name === "error" ? args[0] : null);
+      return name === "error" || emit.call(this, name, ...args);
+    };
+    this.open();
+  }
+
+  function closeWithStream(
+    this: FileStream,
+    fault: Error | null,
+    callback: (error?: Error | null) => void,
+  ): void {
+    const { fd } = this;
+    this.fd = null;
+    try {
+      if (fd !== null) bridge.closeSync(fd);
+    } catch (error) {
+      fault ??= error as Error;
+    }
+    callback(fault);
+  }
+
+  const waitsForFile = {
+    get(this: FileStream): boolean {
+      return this.fd === null;
+    },
+    configurable: true,
+  };
 
   const bridge: FsBridge = {
     __openFileHandleSync(target: PathArg): VolumeFileHandle {
@@ -2859,123 +2867,57 @@ export function buildFileSystemBridge(
     Dir,
     // function constructor, not class -- graceful-fs calls fs$ReadStream.apply(this, args)
     ReadStream: (() => {
-      function FsReadStream(this: FsReadStreamInstance, pathArg: unknown, opts?: Record<string, unknown>) {
-        if (!(this instanceof FsReadStream)) return new (FsReadStream as unknown as new (p: unknown, o?: Record<string, unknown>) => FsReadStreamInstance)(pathArg, opts);
+      function FsReadStream(this: FsReadStreamInstance, pathArg: unknown, options?: FsReadStreamOptions | string) {
+        if (!(this instanceof FsReadStream)) return new (FsReadStream as unknown as new (p: unknown, o?: unknown) => FsReadStreamInstance)(pathArg, options);
         const self: FsReadStreamInstance = this;
-        self._queue = [];
-        self._active = false;
-        self._terminated = false;
-        self._endFired = false;
-        self._endEmitted = false;
-        self._objectMode = false;
-        self._reading = false;
-        self._highWaterMark = 16384;
-        self._autoDestroy = true;
-        self._encoding = null;
-        self._readableByteLength = 0;
-        self._draining = false;
-        self.readable = true;
-        self.readableEnded = false;
-        self.readableFlowing = null;
-        self.destroyed = false;
-        self.closed = false;
-        self.errored = null;
-        self.readableObjectMode = false;
-        self.readableHighWaterMark = 16384;
-        self.readableDidRead = false;
-        self.readableAborted = false;
-        self._readableState = {
-          get objectMode() { return self._objectMode; },
-          get highWaterMark() { return self._highWaterMark; },
-          get ended() { return self._terminated; },
-          get endEmitted() { return self._endEmitted; },
-          set endEmitted(v: boolean) { self._endEmitted = v; },
-          get flowing() { return self.readableFlowing; },
-          set flowing(v: boolean | null) { self.readableFlowing = v; },
-          get reading() { return self._reading; },
-          get length() { return self._queue ? self._queue.length : 0; },
-          get destroyed() { return self.destroyed; },
-          get errored() { return self.errored; },
-          get closed() { return self.closed; },
-          pipes: [],
-          awaitDrainWriters: null,
-          multiAwaitDrain: false,
-          readableListening: false,
-          resumeScheduled: false,
-          paused: true,
-          emitClose: true,
-          get autoDestroy() { return self._autoDestroy; },
-          defaultEncoding: "utf8",
-          needReadable: false,
-          emittedReadable: false,
-          readingMore: false,
-          dataEmitted: false,
-        };
+        const opts = typeof options === "string" ? { encoding: options } : (options ?? {});
+        Readable.call(self, { ...opts, autoDestroy: opts.autoClose !== false });
         self.path = abs(pathArg);
-        self.fd = (opts?.fd as number | null) ?? null;
-        self.flags = (opts?.flags as string) ?? "r";
-        self.mode = (opts?.mode as number) ?? 0o666;
-        self.autoClose = opts?.autoClose !== false;
-        (self as any)._start = typeof opts?.start === "number" ? opts.start : 0;
-        (self as any)._end = typeof opts?.end === "number" ? opts.end : Infinity;
-        (self as any)._pos = (self as any)._start;
-        if (typeof opts?.highWaterMark === "number") {
-          self._highWaterMark = opts.highWaterMark;
-          self.readableHighWaterMark = opts.highWaterMark;
-        }
-        queueMicrotask(() => self.open());
+        self.fd = opts.fd ?? null;
+        self.flags = opts.flags ?? "r";
+        self.mode = opts.mode ?? 0o666;
+        self.autoClose = opts.autoClose !== false;
+        self.bytesRead = 0;
+        self._end = typeof opts.end === "number" ? opts.end : Infinity;
+        self._pos = typeof opts.start === "number" ? opts.start : 0;
       }
       FsReadStream.prototype = Object.create(Readable.prototype);
       FsReadStream.prototype.constructor = FsReadStream;
+      FsReadStream.prototype.open = openFile;
+      FsReadStream.prototype._construct = openWithStream;
 
-      FsReadStream.prototype.open = function () {
-        try {
-          if (this.fd === null) {
-            this.fd = bridge.openSync(this.path, this.flags, this.mode);
-          }
-          this.emit("open", this.fd);
-          this.emit("ready");
-        } catch (err) {
-          this.destroy(err);
-        }
+      // (never inside the call, as with a real file: graceful-fs calls read()
+      // when the file is open, which would take the first chunk away)
+      FsReadStream.prototype._read = function (this: FsReadStreamInstance, size: number) {
+        queueMicrotask(() => {
+          if (!this.destroyed) readPiece(this, size);
+        });
       };
 
-      FsReadStream.prototype._read = function (size?: number) {
-        if (this.fd === null) return;
-        try {
-          const end = (this as any)._end as number;
-          let pos = (this as any)._pos as number;
-          if (pos > end) {
-            this.push(null);
-            return;
-          }
-          const hwm = size || this._highWaterMark || 64 * 1024;
-          const maxLen = end === Infinity ? hwm : Math.min(hwm, end - pos + 1);
-          if (maxLen <= 0) {
-            this.push(null);
-            return;
-          }
-          const buf = Buffer.alloc(maxLen);
-          const n = bridge.readSync(this.fd, buf, 0, maxLen, pos);
-          if (n <= 0) {
-            this.push(null);
-            return;
-          }
-          (this as any)._pos = pos + n;
-          this.push(buf.subarray(0, n));
-          if ((this as any)._pos > end) this.push(null);
-        } catch (err) {
-          this.destroy(err);
+      function readPiece(stream: FsReadStreamInstance, size: number): void {
+        const { _end: end, _pos: pos } = stream;
+        const length = Math.min(size, end - pos + 1);
+        if (length <= 0) {
+          stream.push(null);
+          return;
         }
-      };
+        const buffer = Buffer.alloc(length);
+        let count: number;
+        try {
+          count = bridge.readSync(stream.fd!, buffer, 0, length, pos);
+        } catch (error) {
+          stream.destroy(error as Error);
+          return;
+        }
+        stream._pos += count;
+        stream.bytesRead += count;
+        stream.push(count > 0 ? buffer.subarray(0, count) : null);
+      }
+
+      FsReadStream.prototype._destroy = closeWithStream;
+      Object.defineProperty(FsReadStream.prototype, "pending", waitsForFile);
 
       FsReadStream.prototype.close = function (cb?: (err?: Error | null) => void) {
-        if (this.fd !== null) {
-          try {
-            bridge.closeSync(this.fd);
-          } catch {}
-          this.fd = null;
-        }
         this.destroy();
         if (cb) cb(null);
       };
@@ -2985,43 +2927,28 @@ export function buildFileSystemBridge(
 
     // Function constructor: graceful-fs calls WriteStream.apply(this, args).
     WriteStream: (() => {
-      function FsWriteStream(this: FsWriteStreamInstance, pathArg: unknown, opts?: FsWriteStreamOptions) {
-        if (!(this instanceof FsWriteStream)) return new (FsWriteStream as unknown as FsBridge["WriteStream"])(pathArg, opts);
+      function FsWriteStream(this: FsWriteStreamInstance, pathArg: unknown, options?: FsWriteStreamOptions | string) {
+        if (!(this instanceof FsWriteStream)) return new (FsWriteStream as unknown as FsBridge["WriteStream"])(pathArg, options);
         const self = this;
-        Writable.call(self, { ...opts, autoDestroy: opts?.autoClose !== false });
+        const opts = typeof options === "string" ? { encoding: options } : (options ?? {});
+        Writable.call(self, { ...opts, defaultEncoding: opts.encoding, autoDestroy: opts.autoClose !== false });
         self.path = abs(pathArg);
-        self.fd = opts?.fd ?? null;
-        self.flags = opts?.flags ?? "w";
-        self.mode = opts?.mode ?? 0o666;
-        self.autoClose = opts?.autoClose !== false;
+        self.fd = opts.fd ?? null;
+        self.flags = opts.flags ?? "w";
+        self.mode = opts.mode ?? 0o666;
+        self.autoClose = opts.autoClose !== false;
         self.bytesWritten = 0;
-        self.pos = opts?.start;
-        queueMicrotask(() => {
-          if (self.destroyed) return;
-          if (self.fd === null) self.open();
-          else self.emit("ready");
-        });
+        self.pos = opts.start;
       }
       FsWriteStream.prototype = Object.create(Writable.prototype);
       FsWriteStream.prototype.constructor = FsWriteStream;
-      FsWriteStream.prototype.open = function (this: FsWriteStreamInstance) {
-        try {
-          this.fd = bridge.openSync(this.path, this.flags, this.mode);
-          this.emit("open", this.fd);
-          this.emit("ready");
-        } catch (err) {
-          this.destroy(err as Error);
-        }
-      };
+      FsWriteStream.prototype.open = openFile;
+      FsWriteStream.prototype._construct = openWithStream;
       FsWriteStream.prototype._write = function (this: FsWriteStreamInstance, chunk: Uint8Array | string, encoding: string, cb: (err?: Error | null) => void) {
-        if (this.fd === null) {
-          this.once("open", () => this._write(chunk, encoding, cb));
-          return;
-        }
         let error: Error | null = null;
         try {
           const bytes = typeof chunk === "string" ? normalizeWriteData(chunk, encoding) : chunk;
-          const count = bridge.writeSync(this.fd, bytes as Buffer, 0, bytes.length, this.pos ?? null);
+          const count = bridge.writeSync(this.fd!, bytes as Buffer, 0, bytes.length, this.pos ?? null);
           this.bytesWritten += count;
           if (this.pos !== undefined) this.pos += count;
         } catch (err) {
@@ -3032,43 +2959,20 @@ export function buildFileSystemBridge(
         deferCallback(() => cb(error));
       };
       FsWriteStream.prototype._final = function (this: FsWriteStreamInstance, cb: (err?: Error | null) => void) {
-        if (this.fd === null) {
-          this.once("open", () => this._final(cb));
-          return;
-        }
         let error: Error | null = null;
         try {
+          const { fd } = this;
           if (this.autoClose) {
-            bridge.closeSync(this.fd);
             this.fd = null;
-          } else bridge.fsyncSync(this.fd);
+            bridge.closeSync(fd!);
+          } else bridge.fsyncSync(fd!);
         } catch (err) {
           error = err as Error;
         }
         deferCallback(() => cb(error));
       };
-      FsWriteStream.prototype._destroy = function (this: FsWriteStreamInstance, err: Error | null, cb: (err?: Error | null) => void) {
-        let error = err;
-        try {
-          if (this.fd !== null && this.autoClose) {
-            bridge.closeSync(this.fd);
-            this.fd = null;
-          }
-        } catch (closeError) {
-          error ??= closeError as Error;
-        }
-        cb(error);
-      };
-      FsWriteStream.prototype.end = function (this: FsWriteStreamInstance, chunkOrCb?: any, encOrCb?: any, cb?: () => void) {
-        if (typeof chunkOrCb === "function") cb = chunkOrCb;
-        else {
-          if (typeof encOrCb === "function") cb = encOrCb;
-          if (chunkOrCb !== undefined) this.write(chunkOrCb, typeof encOrCb === "string" ? encOrCb : undefined);
-        }
-        // end() flushes all nested corks before finalizing the descriptor.
-        while (this._corked > 0) this.uncork();
-        return Writable.prototype.end.call(this, cb);
-      };
+      FsWriteStream.prototype._destroy = closeWithStream;
+      Object.defineProperty(FsWriteStream.prototype, "pending", waitsForFile);
       FsWriteStream.prototype.close = function (this: FsWriteStreamInstance, cb?: () => void) {
         if (cb) {
           if (this.closed) queueMicrotask(cb);
@@ -3076,7 +2980,7 @@ export function buildFileSystemBridge(
         }
         // Explicit close also owns the descriptor when autoClose was disabled.
         this.autoClose = true;
-        this._autoDestroy = true;
+        this._writableState.autoDestroy = true;
         if (!this.writableEnded) this.end();
         else if (this.writableFinished && !this.closed) this.destroy();
       };
@@ -3084,12 +2988,12 @@ export function buildFileSystemBridge(
     })(),
     createReadStream(
       target: unknown,
-      opts?: { encoding?: string; start?: number; end?: number; highWaterMark?: number; flags?: string; mode?: number; autoClose?: boolean; fd?: number },
+      opts?: FsReadStreamOptions | string,
     ): Readable {
       return new (bridge.ReadStream as any)(target, opts);
     },
 
-    createWriteStream(target: unknown, opts?: FsWriteStreamOptions): FsWriteStreamInstance {
+    createWriteStream(target: unknown, opts?: FsWriteStreamOptions | string): FsWriteStreamInstance {
       return new bridge.WriteStream(target, opts);
     },
     opendirSync(target: unknown, _opts?: unknown): Dir {
