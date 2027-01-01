@@ -4,6 +4,7 @@
 // the timer is cleared. script-engine's globalThis patch routes through
 // here too, so `node:timers` and bare setTimeout share the same path.
 
+import { invalidArgType, nodeError } from "../helpers/argument-errors.js";
 import { withName } from "../helpers/class-names.js";
 import {
   getRegistry,
@@ -508,6 +509,56 @@ export const promises = {
   },
 };
 
+// The functions of before Node 10, with which any object could be a timer: it
+// keeps its time in `_idleTimeout`, and `_onTimeout` is called when that is up.
+interface EnrolledItem {
+  _idleTimeout?: number;
+  _onTimeout?: () => void;
+}
+const _enrolled = new WeakMap<EnrolledItem, TimeoutLike>();
+
+export function enroll(item: EnrolledItem, msecs: number): void {
+  if (typeof msecs !== "number") throw invalidArgType("msecs", "of type number", msecs);
+  if (!(msecs >= 0 && Number.isFinite(msecs))) {
+    throw nodeError(
+      RangeError,
+      "ERR_OUT_OF_RANGE",
+      `The value of "msecs" is out of range. It must be a non-negative finite number. Received ${msecs}`,
+    );
+  }
+  clearTimeout(_enrolled.get(item));
+  _enrolled.delete(item);
+  item._idleTimeout = Math.min(msecs, TIMEOUT_MAX);
+}
+
+/** Starts the time of an enrolled object, or starts it again. */
+export function active(item: EnrolledItem): void {
+  activate(item, true);
+}
+
+/** The same, without keeping the process alive for it. */
+export function _unrefActive(item: EnrolledItem): void {
+  activate(item, false);
+}
+
+function activate(item: EnrolledItem, keepsAlive: boolean): void {
+  const ms = item._idleTimeout;
+  if (ms === undefined || ms < 0) return;
+  clearTimeout(_enrolled.get(item));
+  const timer = setTimeout(() => {
+    _enrolled.delete(item);
+    item._onTimeout?.();
+  }, ms);
+  if (!keepsAlive) timer.unref();
+  _enrolled.set(item, timer);
+}
+
+export function unenroll(item: EnrolledItem): void {
+  clearTimeout(_enrolled.get(item));
+  _enrolled.delete(item);
+  item._idleTimeout = -1;
+}
+
 // util.promisify(setTimeout)(ms, value) resolves with value, like Node
 const kPromisifyCustom = Symbol.for("nodejs.util.promisify.custom");
 (setTimeout as any)[kPromisifyCustom] = promises.setTimeout;
@@ -520,5 +571,9 @@ export default {
   clearTimeout,
   clearInterval,
   clearImmediate,
+  enroll,
+  unenroll,
+  active,
+  _unrefActive,
   promises,
 };

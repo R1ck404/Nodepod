@@ -848,6 +848,7 @@ export const SlowBuffer = Buffer;
 // (so not SlowBuffer)
 withName('Buffer', Buffer);
 export const kMaxLength = 2147483647;
+export const kStringMaxLength = 536870888;
 export const INSPECT_MAX_BYTES = 50;
 
 // These are also exposed by node:buffer. Keep the host constructors so blobs
@@ -929,7 +930,7 @@ export function isUtf8(input: ArrayBuffer | SharedArrayBuffer | ArrayBufferView)
 
 export const constants = {
   MAX_LENGTH: kMaxLength,
-  MAX_STRING_LENGTH: 536870888,
+  MAX_STRING_LENGTH: kStringMaxLength,
 };
 
 export function transcode(
@@ -956,6 +957,7 @@ const bufferModule: Record<string, unknown> = {
   Buffer: BufferPolyfill,
   SlowBuffer,
   kMaxLength,
+  kStringMaxLength,
   INSPECT_MAX_BYTES,
   Blob,
   File,

@@ -5,6 +5,7 @@
 import { isExitSentinel } from "../helpers/event-loop.js";
 import { isInternalVfsPath } from "../constants/internal-vfs-paths.js";
 import { setImmediate, clearImmediate } from "./timers.js";
+import { invalidArgType, nodeError, requireFunction } from "../helpers/argument-errors.js";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type EventHandler = (...args: any[]) => void;
@@ -13,6 +14,24 @@ export type EventHandler = (...args: any[]) => void;
 // sets it to 0 (meaning "unlimited") to silence the warning in its test
 // suite, pino does the same. module-level so reads and writes share state.
 let DEFAULT_CEILING = 10;
+
+/** Listeners of this event see each 'error' first, without handling it. */
+export const errorMonitor: unique symbol = Symbol("events.errorMonitor");
+/** The method that gets the rejections of async listeners (captureRejections). */
+export const captureRejectionSymbol: unique symbol = Symbol.for("nodejs.rejection") as never;
+let captureRejectionsByDefault = false;
+const kCapture = Symbol("kCapture");
+
+// where setMaxListeners() keeps the number for an EventTarget
+export const kMaxEventTargetListeners: unique symbol = Symbol("events.maxEventTargetListeners");
+export const kMaxEventTargetListenersWarned: unique symbol = Symbol("events.maxEventTargetListenersWarned");
+
+function checkListenerCount(value: unknown, name: string): void {
+  if (typeof value !== "number") throw invalidArgType(name, "of type number", value);
+  if (Number.isNaN(value) || value < 0) {
+    throw nodeError(RangeError, "ERR_OUT_OF_RANGE", `The value of "${name}" is out of range. It must be >= 0. Received ${value}`);
+  }
+}
 
 // VFS->chokidar HMR bridge: chokidar's async fs.watch() setup chain doesn't
 // complete in browser, so we detect FSWatchers by _watched Map and bridge
@@ -104,9 +123,13 @@ export interface EventEmitter {
   prependOnceListener(name: string, handler: EventHandler): this;
 }
 
+export interface EventEmitterOptions {
+  captureRejections?: boolean;
+}
+
 export interface EventEmitterConstructor {
-  new(): EventEmitter;
-  (): void;
+  new(options?: EventEmitterOptions): EventEmitter;
+  (options?: EventEmitterOptions): void;
   prototype: EventEmitter;
   EventEmitter: EventEmitterConstructor;
   defaultMaxListeners: number;
@@ -116,7 +139,7 @@ export interface EventEmitterConstructor {
   getEventListeners(target: EventEmitter, name: string): EventHandler[];
 }
 
-export const EventEmitter = function EventEmitter(this: any) {
+export const EventEmitter = function EventEmitter(this: any, options?: EventEmitterOptions) {
   // guard against double-init (e.g. super() + EventEmitter.call(this))
   if (this && !this._registry) {
     this._registry = new Map<string, EventHandler[]>();
@@ -124,7 +147,37 @@ export const EventEmitter = function EventEmitter(this: any) {
   if (this && this._ceiling === undefined) {
     this._ceiling = DEFAULT_CEILING;
   }
+  const capture = options?.captureRejections;
+  if (capture !== undefined && typeof capture !== "boolean") {
+    throw invalidArgType("options.captureRejections", "of type boolean", capture);
+  }
+  if (this && (capture ?? captureRejectionsByDefault)) {
+    Object.defineProperty(this, kCapture, { value: true, configurable: true });
+  }
 } as unknown as EventEmitterConstructor;
+
+// What an async listener rejects with goes to the emitter's own handler, or
+// to 'error'. In a tick of its own, so that an error thrown there is uncaught.
+function captureRejection(emitter: any, result: unknown, name: string, payload: unknown[]): void {
+  const then = (result as PromiseLike<unknown> | undefined)?.then;
+  if (typeof then !== "function") return;
+  then.call(result, undefined, (error: unknown) => {
+    globalThis.process.nextTick(() => {
+      if (typeof emitter[captureRejectionSymbol] === "function") {
+        emitter[captureRejectionSymbol](error, name, ...payload);
+        return;
+      }
+      // (an async 'error' listener that rejects must not call itself again)
+      const capturing = Object.getOwnPropertyDescriptor(emitter, kCapture)!;
+      Object.defineProperty(emitter, kCapture, { value: false, configurable: true });
+      try {
+        emitter.emit("error", error);
+      } finally {
+        Object.defineProperty(emitter, kCapture, capturing);
+      }
+    });
+  });
+}
 
 // node emits 'newListener' before a listener is added and 'removeListener'
 // after one is removed, with the original function for once() wrappers.
@@ -218,6 +271,7 @@ EventEmitter.prototype.removeAllListeners = function removeAllListeners(name?: s
 
 EventEmitter.prototype.emit = function emit(name: string, ...payload: unknown[]): boolean {
   const slot = _reg(this).get(name);
+  if (name === "error" && _reg(this).has(errorMonitor as never)) this.emit(errorMonitor as never, ...payload);
   if (!slot || slot.length === 0) {
     if (name === "error") {
       const problem = payload[0];
@@ -242,7 +296,8 @@ EventEmitter.prototype.emit = function emit(name: string, ...payload: unknown[])
   // fast path: single listener, avoid slice()
   if (slot.length === 1) {
     try {
-      slot[0].apply(this, payload);
+      const result = slot[0].apply(this, payload) as unknown;
+      if (result !== undefined && (this as any)[kCapture]) captureRejection(this, result, name, payload);
     } catch (e) {
       if (isExitSentinel(e)) throw e;
       /* ignore */
@@ -253,7 +308,8 @@ EventEmitter.prototype.emit = function emit(name: string, ...payload: unknown[])
   const snapshot = slot.slice();
   for (const handler of snapshot) {
     try {
-      handler.apply(this, payload);
+      const result = handler.apply(this, payload) as unknown;
+      if (result !== undefined && (this as any)[kCapture]) captureRejection(this, result, name, payload);
     } catch (e) {
       if (isExitSentinel(e)) throw e;
       /* ignore */
@@ -281,6 +337,7 @@ EventEmitter.prototype.eventNames = function eventNames(): string[] {
 };
 
 EventEmitter.prototype.setMaxListeners = function setMaxListeners(limit: number): any {
+  checkListenerCount(limit, "setMaxListeners");
   this._ceiling = limit;
   return this;
 };
@@ -490,6 +547,76 @@ export class EventEmitterAsyncResource extends (EventEmitter as unknown as { new
 }
 
 moduleFacade.EventEmitterAsyncResource = EventEmitterAsyncResource;
+
+const isEventTarget = (value: unknown): value is EventTarget =>
+  typeof value === "object" && value !== null && typeof (value as EventTarget).addEventListener === "function";
+const isAbortSignal = (value: unknown): value is AbortSignal =>
+  typeof value === "object" && value !== null && "aborted" in value;
+
+/** For the given emitters and event targets, or for all that are still to be made. */
+export function setMaxListeners(limit: number = DEFAULT_CEILING, ...eventTargets: unknown[]): void {
+  checkListenerCount(limit, "setMaxListeners");
+  if (eventTargets.length === 0) {
+    DEFAULT_CEILING = limit;
+    return;
+  }
+  for (const target of eventTargets as any[]) {
+    if (isEventTarget(target)) {
+      Object.defineProperty(target, kMaxEventTargetListeners, { value: limit, writable: true, configurable: true });
+    } else if (typeof target?.setMaxListeners === "function") {
+      target.setMaxListeners(limit);
+    } else {
+      throw invalidArgType("eventTargets", "an instance of EventEmitter or EventTarget", target);
+    }
+  }
+}
+
+export function getMaxListeners(emitter: unknown): number {
+  const target = emitter as any;
+  if (typeof target?.getMaxListeners === "function") return target.getMaxListeners();
+  // (Node sets no limit for abort signals)
+  if (isEventTarget(target)) return (target as any)[kMaxEventTargetListeners] ?? (isAbortSignal(target) ? 0 : DEFAULT_CEILING);
+  throw invalidArgType("emitter", "an instance of EventEmitter or EventTarget", target);
+}
+
+/** Calls `listener` once when `signal` aborts, also if something stops the event's propagation. */
+export function addAbortListener(signal: AbortSignal, listener: (event?: Event) => void): { [Symbol.dispose](): void } {
+  if (!isAbortSignal(signal)) throw invalidArgType("signal", "an instance of AbortSignal", signal);
+  requireFunction(listener, "listener");
+  let remove: (() => void) | undefined;
+  if (signal.aborted) {
+    queueMicrotask(() => listener());
+  } else {
+    signal.addEventListener("abort", listener, { once: true });
+    remove = () => signal.removeEventListener("abort", listener);
+  }
+  return {
+    [Symbol.dispose]() {
+      remove?.();
+    },
+  };
+}
+
+Object.assign(moduleFacade, {
+  setMaxListeners,
+  getMaxListeners,
+  addAbortListener,
+  errorMonitor,
+  captureRejectionSymbol,
+  kMaxEventTargetListeners,
+  kMaxEventTargetListenersWarned,
+  usingDomains: false,
+});
+
+Object.defineProperty(EventEmitter, "captureRejections", {
+  get: () => captureRejectionsByDefault,
+  set(value: unknown) {
+    if (typeof value !== "boolean") throw invalidArgType("EventEmitter.captureRejections", "of type boolean", value);
+    captureRejectionsByDefault = value;
+  },
+  enumerable: true,
+  configurable: true,
+});
 
 moduleFacade.getEventListeners = (target: EventEmitter, name: string) =>
   target.listeners(name);

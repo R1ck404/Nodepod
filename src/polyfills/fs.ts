@@ -11,6 +11,9 @@ import type {
 import { makeSystemError } from "../memory-volume.js";
 import { precompileWasm } from "../helpers/wasm-cache.js";
 import { nameClasses, withName } from "../helpers/class-names.js";
+import { FS_CONSTANTS } from "../constants/system.js";
+import { requireFunction } from "../helpers/argument-errors.js";
+import { BigIntStats, Stats } from "../helpers/stats.js";
 import {
   prefetchWasmFromCdn,
   resolveWasmAssetPath,
@@ -67,80 +70,47 @@ function deferCallback(fn: () => void): void {
 
 export type PathArg = string | URL;
 
-export interface Dirent {
+// what kind of entry a Dirent is, as libuv numbers them (fs.constants)
+const UV_DIRENT = { UNKNOWN: 0, FILE: 1, DIR: 2, LINK: 3, FIFO: 4, SOCKET: 5, CHAR: 6, BLOCK: 7 } as const;
+const kDirentType = Symbol("type");
+
+export class Dirent {
+  static { withName("Dirent", this); }
+
   name: string;
   parentPath: string;
   path: string;
-  _dir: boolean;
-  _file: boolean;
-  isDirectory(): boolean;
-  isFile(): boolean;
-  isBlockDevice(): boolean;
-  isCharacterDevice(): boolean;
-  isFIFO(): boolean;
-  isSocket(): boolean;
-  isSymbolicLink(): boolean;
+  [kDirentType]: number;
+
+  constructor(name: string, type: number, parentPath: string) {
+    this.name = name;
+    this.parentPath = parentPath;
+    this.path = parentPath;
+    this[kDirentType] = type;
+  }
+
+  isDirectory(): boolean {
+    return this[kDirentType] === UV_DIRENT.DIR;
+  }
+  isFile(): boolean {
+    return this[kDirentType] === UV_DIRENT.FILE;
+  }
+  isBlockDevice(): boolean {
+    return this[kDirentType] === UV_DIRENT.BLOCK;
+  }
+  isCharacterDevice(): boolean {
+    return this[kDirentType] === UV_DIRENT.CHAR;
+  }
+  isSymbolicLink(): boolean {
+    return this[kDirentType] === UV_DIRENT.LINK;
+  }
+  isFIFO(): boolean {
+    return this[kDirentType] === UV_DIRENT.FIFO;
+  }
+  isSocket(): boolean {
+    return this[kDirentType] === UV_DIRENT.SOCKET;
+  }
 }
-
-interface DirentConstructor {
-  new (
-    entryName: string,
-    isDir: boolean,
-    isFile: boolean,
-    parentPath?: string,
-    isSymlink?: boolean,
-  ): Dirent;
-  (
-    this: any,
-    entryName: string,
-    isDir: boolean,
-    isFile: boolean,
-    parentPath?: string,
-    isSymlink?: boolean,
-  ): void;
-  prototype: any;
-}
-
-export const Dirent = function Dirent(
-  this: any,
-  entryName: string,
-  isDir: boolean,
-  isFile: boolean,
-  parentPath?: string,
-  isSymlink = false,
-) {
-  if (!this) return;
-  this.name = entryName;
-  this._dir = isDir;
-  this._file = isFile;
-  this._symlink = isSymlink;
-  this.parentPath = parentPath ?? "";
-  this.path = this.parentPath;
-} as unknown as DirentConstructor;
-
-withName("Dirent", Dirent);
-
-Dirent.prototype.isDirectory = function isDirectory(this: any): boolean {
-  return this._dir;
-};
-Dirent.prototype.isFile = function isFile(this: any): boolean {
-  return this._file;
-};
-Dirent.prototype.isBlockDevice = function isBlockDevice(): boolean {
-  return false;
-};
-Dirent.prototype.isCharacterDevice = function isCharacterDevice(): boolean {
-  return false;
-};
-Dirent.prototype.isFIFO = function isFIFO(): boolean {
-  return false;
-};
-Dirent.prototype.isSocket = function isSocket(): boolean {
-  return false;
-};
-Dirent.prototype.isSymbolicLink = function isSymbolicLink(this: any): boolean {
-  return !!this._symlink;
-};
 
 export interface Dir {
   readonly path: string;
@@ -312,50 +282,7 @@ export class StatWatcher {
   }
 }
 
-interface FsConstantsShape {
-  F_OK: number;
-  R_OK: number;
-  W_OK: number;
-  X_OK: number;
-  O_RDONLY: number;
-  O_WRONLY: number;
-  O_RDWR: number;
-  O_CREAT: number;
-  O_EXCL: number;
-  O_TRUNC: number;
-  O_APPEND: number;
-  O_DIRECTORY: number;
-  O_NOFOLLOW: number;
-  O_SYNC: number;
-  O_DSYNC: number;
-  O_NONBLOCK: number;
-  O_NOCTTY: number;
-  S_IFMT: number;
-  S_IFREG: number;
-  S_IFDIR: number;
-  S_IFLNK: number;
-  S_IFCHR: number;
-  S_IFBLK: number;
-  S_IFIFO: number;
-  S_IFSOCK: number;
-  S_IRWXU: number;
-  S_IRUSR: number;
-  S_IWUSR: number;
-  S_IXUSR: number;
-  S_IRWXG: number;
-  S_IRGRP: number;
-  S_IWGRP: number;
-  S_IXGRP: number;
-  S_IRWXO: number;
-  S_IROTH: number;
-  S_IWOTH: number;
-  S_IXOTH: number;
-  COPYFILE_EXCL: number;
-  COPYFILE_FICLONE: number;
-  COPYFILE_FICLONE_FORCE: number;
-  UV_FS_SYMLINK_DIR: number;
-  UV_FS_SYMLINK_JUNCTION: number;
-}
+type FsConstantsShape = typeof FS_CONSTANTS;
 
 type StatOptions = { bigint?: boolean; throwIfNoEntry?: boolean };
 type WriteFileOptions = { encoding?: string | null; mode?: number; flag?: string };
@@ -552,6 +479,13 @@ export interface FsBridge {
   unlink(target: string, cb: (err: Error | null) => void): void;
   rmdir(target: string, cb: (err: Error | null) => void): void;
   rename(oldPath: string, newPath: string, cb: (err: Error | null) => void): void;
+  copyFile(src: PathArg, dest: PathArg, cb: (err: Error | null) => void): void;
+  copyFile(src: PathArg, dest: PathArg, mode: number, cb: (err: Error | null) => void): void;
+  rm(target: PathArg, cb: (err: Error | null) => void): void;
+  rm(target: PathArg, opts: RmOptions, cb: (err: Error | null) => void): void;
+  Stats: typeof Stats;
+  Dirent: typeof Dirent;
+  Dir: typeof Dir;
   realpath(
     target: string,
     cb: (err: Error | null, resolved?: string) => void,
@@ -805,50 +739,7 @@ export function buildFileSystemBridge(
     volume.utimesSync(entry.filePath, entry.times[0], entry.times[1]);
   }
 
-  const fsConst: FsConstantsShape = {
-    F_OK: 0,
-    R_OK: 4,
-    W_OK: 2,
-    X_OK: 1,
-    O_RDONLY: 0,
-    O_WRONLY: 1,
-    O_RDWR: 2,
-    O_CREAT: 64,
-    O_EXCL: 128,
-    O_TRUNC: 512,
-    O_APPEND: 1024,
-    O_DIRECTORY: 65536,
-    O_NOFOLLOW: 131072,
-    O_SYNC: 1052672,
-    O_DSYNC: 4096,
-    O_NONBLOCK: 2048,
-    O_NOCTTY: 256,
-    S_IFMT: 61440,
-    S_IFREG: 32768,
-    S_IFDIR: 16384,
-    S_IFLNK: 40960,
-    S_IFCHR: 8192,
-    S_IFBLK: 24576,
-    S_IFIFO: 4096,
-    S_IFSOCK: 49152,
-    S_IRWXU: 448,   // 0o700
-    S_IRUSR: 256,   // 0o400
-    S_IWUSR: 128,   // 0o200
-    S_IXUSR: 64,    // 0o100
-    S_IRWXG: 56,    // 0o070
-    S_IRGRP: 32,    // 0o040
-    S_IWGRP: 16,    // 0o020
-    S_IXGRP: 8,     // 0o010
-    S_IRWXO: 7,     // 0o007
-    S_IROTH: 4,     // 0o004
-    S_IWOTH: 2,     // 0o002
-    S_IXOTH: 1,     // 0o001
-    COPYFILE_EXCL: 1,
-    COPYFILE_FICLONE: 2,
-    COPYFILE_FICLONE_FORCE: 4,
-    UV_FS_SYMLINK_DIR: 1,
-    UV_FS_SYMLINK_JUNCTION: 2,
-  };
+  const fsConst: FsConstantsShape = { ...FS_CONSTANTS };
 
   // Helper to build Dirent array from directory entries
   function toDirents(dirPath: string, names: string[]): Dirent[] {
@@ -860,23 +751,20 @@ export function buildFileSystemBridge(
     return names.map((name, i) => {
       const kind = kinds ? kinds[i] : null;
       if (kind !== null) {
-        return new Dirent(name, kind === "directory", kind === "file", dirPath, kind === "symlink");
+        return new Dirent(name, kind === "directory" ? UV_DIRENT.DIR : kind === "symlink" ? UV_DIRENT.LINK : UV_DIRENT.FILE, dirPath);
       }
       const full = dirPath.endsWith("/")
         ? dirPath + name
         : dirPath + "/" + name;
-      let isDir = false;
-      let isFile = false;
-      let isSymlink = false;
+      let type: number = UV_DIRENT.FILE;
       try {
         const st = volume.lstatSync(full);
-        isSymlink = st.isSymbolicLink();
-        isDir = !isSymlink && st.isDirectory();
-        isFile = !isSymlink && st.isFile();
+        if (st.isSymbolicLink()) type = UV_DIRENT.LINK;
+        else if (st.isDirectory()) type = UV_DIRENT.DIR;
       } catch {
-        isFile = true;
+        // gone since it was listed
       }
-      return new Dirent(name, isDir, isFile, dirPath, isSymlink);
+      return new Dirent(name, type, dirPath);
     });
   }
 
@@ -884,34 +772,10 @@ export function buildFileSystemBridge(
     return !!(err && typeof err === "object" && (err as { code?: string }).code === "ENOENT");
   }
 
-  function toBigIntStats(st: FileStat): FileStat {
-    const wrap = (n: number) => BigInt(n) as unknown as number;
-    return {
-      ...st,
-      size: wrap(st.size),
-      mode: wrap(st.mode),
-      nlink: wrap(st.nlink),
-      uid: wrap(st.uid),
-      gid: wrap(st.gid),
-      dev: wrap(st.dev),
-      ino: wrap(st.ino),
-      rdev: wrap(st.rdev),
-      blksize: wrap(st.blksize),
-      blocks: wrap(st.blocks),
-      atimeMs: wrap(st.atimeMs) as unknown as number,
-      mtimeMs: wrap(st.mtimeMs) as unknown as number,
-      ctimeMs: wrap(st.ctimeMs) as unknown as number,
-      birthtimeMs: wrap(st.birthtimeMs) as unknown as number,
-      atimeNs: BigInt(Math.trunc(st.atimeMs)) * 1000000n,
-      mtimeNs: BigInt(Math.trunc(st.mtimeMs)) * 1000000n,
-      ctimeNs: BigInt(Math.trunc(st.ctimeMs)) * 1000000n,
-      birthtimeNs: BigInt(Math.trunc(st.birthtimeMs)) * 1000000n,
-    };
-  }
 
   function applyStatOptions(st: FileStat | undefined, opts?: StatOptions): FileStat | undefined {
     if (st === undefined) return undefined;
-    return opts?.bigint ? toBigIntStats(st) : st;
+    return opts?.bigint ? new BigIntStats(st) as unknown as FileStat : st;
   }
 
   function runStat(
@@ -1953,15 +1817,10 @@ export function buildFileSystemBridge(
       if (!entry && (fd === 0 || fd === 1 || fd === 2)) {
         // stdin/stdout/stderr are always open in Node. Emscripten's NODERAWFS
         // (sharp's wasm32 build, others) fstat's them while initializing.
-        return runStat(() => ({
-          ...volume.statSync("/"),
-          isDirectory: () => false,
-          isCharacterDevice: () => true,
-          mode: 0o20620,
-          size: 0,
-          blocks: 0,
-          ino: fd + 1,
-        }), opts);
+        return runStat(() => {
+          const { uid, gid, blksize, atimeMs, mtimeMs, ctimeMs, birthtimeMs } = volume.statSync("/");
+          return new Stats(0, 0o20620, 1, uid, gid, 0, blksize, fd + 1, 0, 0, atimeMs, mtimeMs, ctimeMs, birthtimeMs);
+        }, opts);
       }
       if (!entry) {
         const err = new Error("EBADF: bad file descriptor, fstat") as Error & {
@@ -2587,6 +2446,28 @@ export function buildFileSystemBridge(
       }
     },
 
+    copyFile(src: unknown, dest: unknown, modeOrCb: unknown, maybeCb?: unknown): void {
+      const cb = typeof modeOrCb === "function" ? modeOrCb : maybeCb;
+      requireFunction(cb, "cb");
+      try {
+        bridge.copyFileSync(src as PathArg, dest as PathArg, typeof modeOrCb === "number" ? modeOrCb : 0);
+      } catch (e) {
+        deferCallback(() => cb(e));
+        return;
+      }
+      deferCallback(() => cb(null));
+    },
+
+    rm(target: unknown, optsOrCb: unknown, maybeCb?: unknown): void {
+      const cb = typeof optsOrCb === "function" ? optsOrCb : maybeCb;
+      requireFunction(cb, "cb");
+      // (retries, which wait, are in the promise form)
+      promisesApi.rm(target as PathArg, typeof optsOrCb === "object" ? optsOrCb as RmOptions : undefined).then(
+        () => deferCallback(() => cb(null)),
+        (e: unknown) => deferCallback(() => cb(e)),
+      );
+    },
+
     realpath(
       target: unknown,
       optsOrCb?: unknown,
@@ -2973,6 +2854,9 @@ export function buildFileSystemBridge(
         if (cb) deferCallback(() => cb(e as Error));
       }
     },
+    Stats,
+    Dirent,
+    Dir,
     // function constructor, not class -- graceful-fs calls fs$ReadStream.apply(this, args)
     ReadStream: (() => {
       function FsReadStream(this: FsReadStreamInstance, pathArg: unknown, opts?: Record<string, unknown>) {
@@ -3511,6 +3395,14 @@ export function buildFileSystemBridge(
     enumerable: false,
   });
 
+  Object.assign(bridge, {
+    FileReadStream: bridge.ReadStream,
+    FileWriteStream: bridge.WriteStream,
+    F_OK: fsConst.F_OK,
+    R_OK: fsConst.R_OK,
+    W_OK: fsConst.W_OK,
+    X_OK: fsConst.X_OK,
+  });
   nameClasses(bridge);
   return bridge;
 }

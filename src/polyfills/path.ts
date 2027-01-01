@@ -239,8 +239,31 @@ export function format(components: {
   return directory + '/' + filename;
 }
 
+/** Only Windows paths have a namespaced form; any other comes back as it is. */
+export function toNamespacedPath<T>(path: T): T {
+  return path;
+}
+
+interface PathModule {
+  sep: string;
+  delimiter: string;
+  normalize: typeof normalize;
+  join: typeof join;
+  resolve: typeof resolve;
+  isAbsolute: typeof isAbsolute;
+  dirname: typeof dirname;
+  basename: typeof basename;
+  extname: typeof extname;
+  relative: typeof relative;
+  parse: typeof parse;
+  format: typeof format;
+  toNamespacedPath: typeof toNamespacedPath;
+  posix?: PathModule;
+  win32?: PathModule;
+}
+
 // The posix namespace mirrors all path functions (this IS a POSIX implementation)
-export const posix = {
+export const posix: PathModule = {
   sep,
   delimiter,
   normalize,
@@ -253,10 +276,11 @@ export const posix = {
   relative,
   parse,
   format,
+  toNamespacedPath,
 };
 
 // Win32 namespace provided as a stub; all operations delegate to POSIX logic
-export const win32 = {
+export const win32: PathModule = {
   sep: '\\',
   delimiter: ';',
   normalize,
@@ -269,7 +293,12 @@ export const win32 = {
   relative,
   parse,
   format,
+  toNamespacedPath,
 };
+
+// each holds both, like Node's: `path.win32.posix`, `path.posix.posix`
+posix.posix = win32.posix = posix;
+posix.win32 = win32.win32 = win32;
 
 export default {
   sep,
@@ -284,6 +313,7 @@ export default {
   relative,
   parse,
   format,
+  toNamespacedPath,
   posix,
   win32,
 };
