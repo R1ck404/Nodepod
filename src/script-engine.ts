@@ -173,6 +173,8 @@ import {
   patchDynamicImports,
 } from "./helpers/module-lexer.js";
 import { blankShebang, keepLines } from "./helpers/keep-lines.js";
+import { findLateAssignments } from "./helpers/late-assignments.js";
+import { followExports, isLive, liveExporter, makeLive, updateImporter } from "./helpers/live-bindings.js";
 
 // CSS files must never go through stripTypeScript
 function isCSSFile(filename: string): boolean {
@@ -555,6 +557,7 @@ function transformSalt(): string {
         topLevelParser,
         convertViaRegex,
         collectEsmCjsPatches,
+        findLateAssignments,
         applyPatches,
         demoteLexicalRequire,
         pickModuleExportName,
@@ -1723,8 +1726,10 @@ function toImportNamespace(loaded: unknown): Record<string, unknown> {
 
   const mod = loaded as Record<string, unknown>;
   const ns: Record<string, unknown> = {};
+  const live = isLive(mod);
   for (const key of Object.getOwnPropertyNames(mod)) {
-    ns[key] = mod[key];
+    if (live) Object.defineProperty(ns, key, { get: () => mod[key], enumerable: true, configurable: true });
+    else ns[key] = mod[key];
   }
 
   // native import() exposes CommonJS module.exports as default. without this,
@@ -3291,6 +3296,7 @@ function buildResolver(
     try {
       rec = loadModule(resolved, resolver._ownerRecord, viaImport);
       lastLoaded = rec;
+      lastLoadedId = id;
     } catch (loadErr: any) {
       // When a bare module fails to load (e.g. native binding not found inside
       // the module), try a WASM drop-in replacement: {name}-wasm or {name}-wasm32-wasi
@@ -3372,6 +3378,7 @@ function buildResolver(
   // the record requireFrom() last loaded a file module for (null for core
   // modules and polyfills): how an import finds out it has to wait
   let lastLoaded: ModuleRecord | null = null;
+  let lastLoadedId = "";
   const importRecord = (id: string): { record: ModuleRecord | null; exports: unknown; pending: Promise<void> | null } => {
     lastLoaded = null;
     const exports = requireFrom(id, true);
@@ -3420,22 +3427,30 @@ function buildResolver(
   };
 
   // `__liveImport` in the wrapper (see ESMToCJSOptions.liveImports): an
-  // import of a module that is still loading re-reads its bindings once
-  // that module finishes
+  // import reads its bindings again once a module that is still loading
+  // finishes, and when one that assigns its exports later on does so. It
+  // comes right after the import, so that loaded the module last.
+  const liveImport = (id: string, update: (exports: unknown) => void, passesOn?: 1): void => {
+    const rec = lastLoaded;
+    if (!rec || id !== lastLoadedId) return;
+    const own = passesOn ? (resolver._ownerRecord?.exports as object) ?? null : null;
+    if (rec.loaded) {
+      followExports(rec.exports, update, own);
+      return;
+    }
+    // whoever imports this module has to hear of it too
+    if (own) makeLive(own);
+    const settle = (exports: unknown): void => {
+      if (!followExports(exports, update, own)) updateImporter(exports as object, update, own);
+    };
+    const pending = pendingLiveImports.get(rec);
+    if (pending) pending.push(settle);
+    else pendingLiveImports.set(rec, [settle]);
+  };
   Object.defineProperty(resolver, "__liveImport", {
-    value: (id: string, update: (exports: unknown) => void): void => {
-      let resolved: string;
-      try {
-        resolved = resolver.resolve(id);
-      } catch {
-        return;
-      }
-      const rec = cache[resolved];
-      if (!rec || rec.loaded) return;
-      const pending = pendingLiveImports.get(rec);
-      if (pending) pending.push(update);
-      else pendingLiveImports.set(rec, [update]);
-    },
+    value: Object.assign(liveImport, {
+      exporter: () => liveExporter(resolver._ownerRecord!.exports as object),
+    }),
   });
 
   resolver.cache = cache;
