@@ -17,6 +17,7 @@ import {
   ProcessExitSentinel,
   type Handle,
 } from "./../helpers/event-loop.js";
+import { createWarnings } from "../helpers/process-warnings.js";
 import { constants as osConstants } from "./os.js";
 
 // capture before engine wrapper overrides globalThis.console
@@ -191,11 +192,7 @@ export interface ProcessObject {
   _getActiveRequests?: () => unknown[];
   _getActiveHandles?: () => unknown[];
   getActiveResourcesInfo?: () => string[];
-  emitWarning?: (
-    warning: string | Error,
-    typeOrOptions?: string | { type?: string; code?: string; detail?: string },
-    code?: string,
-  ) => void;
+  emitWarning?: ReturnType<typeof createWarnings>["emitWarning"];
   hasUncaughtExceptionCaptureCallback?: () => boolean;
   setUncaughtExceptionCaptureCallback?: (
     fn: ((err: Error) => void) | null,
@@ -981,20 +978,6 @@ export function buildProcessEnv(config?: {
         .filter((h) => h.refed)
         .map((h) => h.type);
     },
-    emitWarning(
-      warning: string | Error,
-      typeOrOptions?:
-        | string
-        | { type?: string; code?: string; detail?: string },
-      code?: string,
-    ): void {
-      const msg = typeof warning === "string" ? warning : warning.message;
-      const type =
-        typeof typeOrOptions === "string"
-          ? typeOrOptions
-          : (typeOrOptions?.type ?? "Warning");
-      bus.emit("warning", { name: type, message: msg, code });
-    },
     hasUncaughtExceptionCaptureCallback(): boolean {
       return false;
     },
@@ -1062,6 +1045,10 @@ export function buildProcessEnv(config?: {
       return bus.getMaxListeners();
     },
   };
+
+  const { emitWarning, printWarning } = createWarnings(proc);
+  proc.emitWarning = emitWarning;
+  bus.on("warning", printWarning);
 
   return proc;
 }

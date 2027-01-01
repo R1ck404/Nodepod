@@ -453,8 +453,8 @@ export function initShellExec(volume: MemoryVolume, opts?: { cwd?: string; env?:
     npmCacheClean: () => clearPmCaches(),
     npxExecute,
     executeNodeBinary: executeShellNodeBinary,
-    evalCode: (code, ctx) => evalNodeCode(code, ctx, executeShellNodeBinary),
-    printCode: (code, ctx) => printNodeCode(code, ctx, executeShellNodeBinary),
+    evalCode: (code, ctx, opts) => evalNodeCode(code, ctx, executeShellNodeBinary, opts),
+    printCode: (code, ctx, opts) => printNodeCode(code, ctx, executeShellNodeBinary, opts),
     removeNodeModules: (cwd) => {
       const dir = `${cwd}/node_modules`.replace(/\/+/g, "/");
       if (_vol!.existsSync(dir)) removeDir(_vol!, dir);
@@ -550,11 +550,12 @@ function evalNodeCode(
   code: string,
   ctx: ShellContext,
   executor: typeof executeNodeBinary = executeNodeBinary,
+  opts?: { execArgv?: string[] },
 ): Promise<ShellResult> {
   if (!_vol) return Promise.resolve({ stdout: "", stderr: "Volume unavailable\n", exitCode: 1 });
   const evalPath = `${EVAL_SCRIPT_PREFIX}${Date.now()}-${Math.random().toString(36).slice(2)}>.js`;
   _vol.writeFileSync(evalPath, code);
-  return executor(evalPath, [], ctx).finally(() => {
+  return executor(evalPath, [], ctx, opts).finally(() => {
     try {
       if (_vol!.existsSync(evalPath)) _vol!.unlinkSync(evalPath);
     } catch {
@@ -567,9 +568,10 @@ function printNodeCode(
   code: string,
   ctx: ShellContext,
   executor: typeof executeNodeBinary = executeNodeBinary,
+  opts?: { execArgv?: string[] },
 ): Promise<ShellResult> {
   const wrapped = `const __nodepodPrintResult = (${code});\nif (typeof __nodepodPrintResult !== 'undefined') { process.stdout.write(String(__nodepodPrintResult) + '\\n'); }\n`;
-  return evalNodeCode(wrapped, ctx, executor);
+  return evalNodeCode(wrapped, ctx, executor, opts);
 }
 
 // npm helpers

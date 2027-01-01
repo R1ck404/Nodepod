@@ -67,7 +67,7 @@ export function createNodeCommand(deps: PmDeps): ShellCommand {
             stderr: "",
             exitCode: 0,
           };
-        } else if (params[i] === "--conditions" || params[i] === "-C") {
+        } else if (params[i] === "--conditions" || params[i] === "-C" || params[i] === "--disable-warning") {
           execArgv.push(params[i], params[++i] ?? "");
         } else if (
           params[i] === "-r" ||
@@ -87,7 +87,7 @@ export function createNodeCommand(deps: PmDeps): ShellCommand {
       }
 
       if (evalCode !== null) {
-        return deps.evalCode(evalCode, ctx);
+        return deps.evalCode(evalCode, ctx, { execArgv });
       }
 
       if (testMode) {
@@ -100,7 +100,7 @@ export function createNodeCommand(deps: PmDeps): ShellCommand {
         return runTestFiles(deps, ctx, testFiles, execArgv);
       }
       if (printCode !== null) {
-        return deps.printCode(printCode, ctx);
+        return deps.printCode(printCode, ctx, { execArgv });
       }
 
       if (!target)
