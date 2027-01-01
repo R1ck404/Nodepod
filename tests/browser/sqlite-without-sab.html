@@ -1,0 +1,23 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <title>Nodepod node:sqlite without SharedArrayBuffer</title>
+  </head>
+  <body>
+    <p id="status">booting</p>
+    <script type="module">
+      // The spec serves this page without COOP/COEP, so neither it nor its
+      // workers have SharedArrayBuffer.
+      import { Nodepod } from "/dist/index.mjs";
+
+      const pod = await Nodepod.boot({ watermark: false, serviceWorker: false, workdir: "/workspace" });
+      window.run = async (code) => {
+        const proc = await pod.spawn("node", ["-e", code], { cwd: "/workspace" });
+        const { stdout, stderr, exitCode } = await proc.completion;
+        return { stdout, stderr, exitCode };
+      };
+      document.querySelector("#status").dataset.done = "true";
+    </script>
+  </body>
+</html>
