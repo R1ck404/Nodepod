@@ -272,12 +272,12 @@ describe("fs fidelity (flags, excl, fsync, access, symlink, Dirent)", () => {
     expect(() => fs.openSync("/x.txt", O_WRONLY | O_CREAT | O_EXCL | O_TRUNC)).toThrow(/EEXIST/);
   });
 
-  it("fsync persists FileHandle / FD writes before close", () => {
+  it("shows what is written to a descriptor before it is closed", () => {
     const vol = new MemoryVolume();
     const fs = buildFileSystemBridge(vol);
     const fd = fs.openSync("/sync.txt", "w");
     fs.writeSync(fd, Buffer.from("visible"));
-    expect(vol.existsSync("/sync.txt")).toBe(false);
+    expect(vol.readFileSync("/sync.txt", "utf8")).toBe("visible");
     fs.fsyncSync(fd);
     expect(vol.readFileSync("/sync.txt", "utf8")).toBe("visible");
     fs.closeSync(fd);

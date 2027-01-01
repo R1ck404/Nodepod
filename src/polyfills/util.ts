@@ -2,12 +2,13 @@
 
 import { Buffer } from "./buffer.js";
 import { format, formatWithOptions, inspect, stripVTControlCharacters } from "./inspect.js";
-import { invalidArgType, invalidArgValue, outOfRange, requireString } from "../helpers/argument-errors.js";
+import { invalidArgType, invalidArgValue, outOfRange, requireFunction, requireString } from "../helpers/argument-errors.js";
 import { callSitesAbove, type CallSite } from "../helpers/call-sites.js";
 import { diff } from "../helpers/array-diff.js";
 import { isDeepStrictEqual } from "../helpers/deep-equal.js";
 import { parseEnvFile } from "../helpers/env-file.js";
 import { MIMEParams, MIMEType } from "../helpers/mime-type.js";
+import { resultNamesOf } from "../helpers/promisify-results.js";
 import { isNodeStream, isWebStream } from "../helpers/stream-checks.js";
 import { shouldColorize } from "../helpers/terminal-colors.js";
 import { SYSTEM_ERRORS } from "../constants/errno.js";
@@ -68,32 +69,27 @@ const kPromisifyCustom = Symbol.for("nodejs.util.promisify.custom");
 export function promisify<T>(
   fn: (...args: any[]) => void,
 ): (...args: any[]) => Promise<T> {
-  if (typeof fn !== "function") {
-    const err = new TypeError('The "original" argument must be of type function');
-    (err as any).code = "ERR_INVALID_ARG_TYPE";
-    throw err;
-  }
+  requireFunction(fn, "original");
   // a function can provide its own promise form (exec, setTimeout, ...)
   const custom = (fn as any)[kPromisifyCustom];
-  if (custom !== undefined) {
-    if (typeof custom !== "function") {
-      const err = new TypeError('The "util.promisify.custom" argument must be of type function');
-      (err as any).code = "ERR_INVALID_ARG_TYPE";
-      throw err;
-    }
-    return custom;
+  if (custom) {
+    requireFunction(custom, "util.promisify.custom");
+    return Object.defineProperty(custom, kPromisifyCustom, { value: custom, configurable: true }) as any;
   }
+  const names = resultNamesOf(fn);
   const promisified = function (this: unknown, ...args: any[]): Promise<T> {
     return new Promise((ok, fail) => {
-      fn.call(this, ...args, (err: Error | null, result: T) => {
+      Reflect.apply(fn, this, [...args, (err: Error | null, ...results: any[]) => {
         if (err) fail(err);
-        else ok(result);
-      });
+        else if (names && results.length > 1) ok(Object.fromEntries(names.map((name, i) => [name, results[i]])) as T);
+        else ok(results[0]);
+      }]);
     });
   };
   Object.setPrototypeOf(promisified, Object.getPrototypeOf(fn));
   Object.defineProperty(promisified, kPromisifyCustom, { value: promisified, configurable: true });
-  return promisified;
+  // (its name, its length and whatever was put on it)
+  return Object.defineProperties(promisified, Object.getOwnPropertyDescriptors(fn));
 }
 promisify.custom = kPromisifyCustom;
 

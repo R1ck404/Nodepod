@@ -480,7 +480,7 @@ async function executeShellNodeBinary(
   ctx: ShellContext,
   opts?: { execArgv?: string[] },
 ): Promise<ShellResult> {
-  if (!_spawnChildFn) return executeNodeBinary(filePath, args, ctx, opts);
+  if (!_spawnChildFn) return executeNodeBinary(filePath, args, ctx, { ...opts, input: ctx.stdin });
   // package scripts run Node binaries in a dedicated worker. stream output and
   // inherit stdin so long-running interactive CLIs behave like local processes.
   // Output going to a pipe, a file or a substitution (ctx.stdoutCaptured,
@@ -1437,6 +1437,8 @@ export async function executeNodeBinary(
   opts?: {
     isFork?: boolean;
     execArgv?: string[];
+    /** All of its stdin, when that is a pipe or a file. */
+    input?: string;
     workerThreadsOverride?: {
       isMainThread: boolean;
       parentPort: unknown;
@@ -1661,6 +1663,11 @@ export async function executeNodeBinary(
         flushMessages();
       });
     }
+  }
+
+  if (opts?.input !== undefined) {
+    if (opts.input) proc.stdin._feedData(opts.input);
+    proc.stdin._feedEnd();
   }
 
   const prevLiveStdin = _liveStdin;
@@ -2332,6 +2339,8 @@ export function execSync(cmd: string, opts?: RunOptions): string | Buffer {
   const cwd = opts?.cwd ?? (globalThis as any).process?.cwd?.() ?? "/";
   const env = (opts?.env as Record<string, string>) ?? {};
 
+  // (the child may read what this process is still writing)
+  _vol?.settleWrites();
   (self as any).postMessage({
     type: "spawn-sync",
     requestId: _nextSyncRequestId++,
@@ -2843,6 +2852,7 @@ export function spawnSync(
   // handler in process-manager.ts.
   const stdioArr = normalizeStdio(cfg.stdio);
 
+  _vol?.settleWrites();
   (self as any).postMessage({
     type: "spawn-sync",
     requestId: _nextSyncRequestId++,

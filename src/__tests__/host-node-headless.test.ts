@@ -201,6 +201,51 @@ describe("node headless host", () => {
     await pod.teardown();
   }, 60_000);
 
+  it("shares files that are still open, and reads stdin as a file", async () => {
+    setRuntimeHost(
+      createNodeHost({
+        workerPath,
+        httpHost: "127.0.0.1",
+        httpPort: 0,
+      }),
+    );
+    const pod = await Nodepod.boot({
+      workdir: "/app",
+      packageStore: "memory",
+      enableSnapshotCache: false,
+      files: {
+        // never closed, and gone at once
+        "/app/exit.js": "const fs = require('fs'); fs.writeSync(fs.openSync('exit.log', 'w'), 'last words'); process.exit(0);",
+        "/app/parent.js": [
+          "const fs = require('fs'), { exec, execSync } = require('child_process');",
+          "const fd = fs.openSync('shared.log', 'w');",
+          "fs.writeSync(fd, 'one');",
+          "exec('cat shared.log', (error, stdout) => {",
+          "  fs.writeSync(fd, ' two');",
+          "  fs.writeSync(1, stdout + '|' + execSync('node read.js') + '\\n');",
+          "});",
+        ].join("\n"),
+        "/app/read.js": "process.stdout.write(require('fs').readFileSync('shared.log'))",
+        "/app/sync.js": "console.log(JSON.stringify(require('fs').readFileSync(0, 'utf8')))",
+        "/app/async.js": "require('fs').readFile('/dev/stdin', 'utf8', (error, text) => console.log(JSON.stringify(text)))",
+        "/app/stream.js": "require('fs').createReadStream(null, { fd: 0 }).on('data', (chunk) => console.log(JSON.stringify(String(chunk))))",
+      },
+    });
+    const run = async (command: string) => {
+      const { stdout, stderr } = await (await pod.spawn("sh", ["-c", command])).completion;
+      return stdout + stderr;
+    };
+
+    expect(await run("node exit.js")).toBe("");
+    expect(await pod.fs.readFile("/app/exit.log", "utf8")).toBe("last words");
+    expect(await run("node parent.js")).toBe("one|one two\n");
+    for (const name of ["sync", "async", "stream"]) {
+      expect(await run(`echo hi | node ${name}.js`)).toBe('"hi\\n"\n');
+      expect(await run(`node ${name}.js < exit.log`)).toBe('"last words"\n');
+    }
+    await pod.teardown();
+  }, 60_000);
+
   it("ends stdin with endStdin(), for the process and for a child that inherits it", async () => {
     setRuntimeHost(
       createNodeHost({

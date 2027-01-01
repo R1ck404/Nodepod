@@ -6,7 +6,7 @@ import { Buffer } from "./buffer.js";
 import { StringDecoder } from "./string_decoder.js";
 import { withName } from "../helpers/class-names.js";
 import { isExitSentinel } from "../helpers/event-loop.js";
-import { nodeError, requireFunction, requireObject, requireSignal } from "../helpers/argument-errors.js";
+import { invalidArgType, nodeError, requireFunction, requireObject, requireSignal } from "../helpers/argument-errors.js";
 import {
   abortError,
   canRead,
@@ -1118,6 +1118,9 @@ function write(this: any, chunk: any, encOrCb?: string | Callback | null, cb?: C
         encoding = "buffer";
       }
     } else {
+      if (!ArrayBuffer.isView(chunk)) {
+        throw invalidArgType("chunk", "of type string or an instance of Buffer, TypedArray, or DataView", chunk);
+      }
       chunk = toBuffer(chunk);
       encoding = "buffer";
     }

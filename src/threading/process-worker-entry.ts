@@ -167,7 +167,18 @@ let _vfsBurstDepth = 0;
 let _vfsBatch: VfsOp[] = [];
 let _vfsBatchTransfer: Transferable[] = [];
 
+// what starts with these may look for the files this process is still writing
+const SETTLE_BEFORE = new Set<WorkerToMainMessage["type"]>([
+  "exit",
+  "shell-done",
+  "spawn-request",
+  "fork-request",
+  "workerthread-request",
+  "wasiworker-request",
+]);
+
 function post(msg: WorkerToMainMessage, transfer?: Transferable[]): void {
+  if (SETTLE_BEFORE.has(msg.type)) _volume?.settleWrites();
   // vfs changes batched so far go first: the main thread sees everything in
   // the order it happened here
   if (_vfsBatch.length > 0) flushVfsBatch();

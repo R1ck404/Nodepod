@@ -8,27 +8,68 @@ import type {
   WatchEventKind,
   VolumeFileHandle,
 } from "../memory-volume.js";
-import { makeSystemError } from "../memory-volume.js";
 import { precompileWasm } from "../helpers/wasm-cache.js";
 import { nameClasses, withName } from "../helpers/class-names.js";
 import { FS_CONSTANTS } from "../constants/system.js";
-import { requireFunction } from "../helpers/argument-errors.js";
+import {
+  invalidArgType,
+  invalidArgValue,
+  nodeError,
+  requireBoolean,
+  requireFunction,
+  requireInteger,
+} from "../helpers/argument-errors.js";
+import {
+  isDescriptor,
+  isView,
+  parseFileMode,
+  parseFileTime,
+  parseOpenFlags,
+  parseOwner,
+  requireBuffers,
+  requireDescriptor,
+  somewhere,
+  toBytes,
+  toContent,
+  toFileOptions,
+  toRead,
+  toReadWith,
+  toWrite,
+  type FileOptions,
+  type Transfer,
+  type TransferOptions,
+  type View,
+} from "../helpers/file-arguments.js";
+import { FileHandle, isIterable, stopIfAborted, type FileAccess } from "../helpers/file-handle.js";
+import {
+  createFileStreams,
+  type FileOperations,
+  type ReadStream,
+  type ReadStreamOptions,
+  type WriteStream,
+  type WriteStreamOptions,
+} from "../helpers/file-streams.js";
+import { isDevice, makeParent, OpenFiles, promiseWork, retryLater } from "../helpers/open-files.js";
+import { nameResults } from "../helpers/promisify-results.js";
 import { BigIntStats, Stats } from "../helpers/stats.js";
+import { makeSystemError } from "../helpers/system-error.js";
 import {
   prefetchWasmFromCdn,
   resolveWasmAssetPath,
 } from "../helpers/wasm-cdn.js";
-import { Readable, Writable } from "./stream.js";
 import { Buffer } from "./buffer.js";
-import type { FsReadStreamInstance, FsReadStreamOptions, FsWriteStreamInstance, FsWriteStreamOptions } from "../types/fs-streams.js";
 import { getRegistry, isExitSentinel, type Handle } from "../helpers/event-loop.js";
 import { setImmediate as scheduleImmediate } from "./timers.js";
-import { settledPromise, settledResolve, settledReject } from "../helpers/sync-scope.js";
+import { settledResolve } from "../helpers/sync-scope.js";
 
 export type { FileStat, FileWatchHandle, WatchCallback, WatchEventKind };
 
-const decoder = new TextDecoder();
-const encoder = new TextEncoder();
+type AnyFunction = (...args: any[]) => any;
+
+// what a new file may have: the umask takes some of it away
+const DEFAULT_MODE = 0o666;
+const SYMLINK_TYPES = ["dir", "file", "junction"];
+const WRITE_ANEW = FS_CONSTANTS.O_WRONLY | FS_CONSTANTS.O_CREAT | FS_CONSTANTS.O_TRUNC;
 
 // Callback-style fs completions, like node's I/O callbacks: each runs in a
 // task of its own (so promise continuations and nextTicks run between two
@@ -36,15 +77,20 @@ const encoder = new TextEncoder();
 // message per callback: setTimeout(0) cost >= 1ms per call and browsers
 // clamp nested timers to 4ms, which made callback-driven directory walks
 // crawl.
-const _fsCallbacks: Array<{ handle: Handle; fn: () => void }> = [];
+type FsCallback = { handle: Handle; fn: () => void; next: FsCallback | null };
+// (a linked list: shift() takes long on an array with many thousands)
+let _firstFsCallback: FsCallback | null = null;
+let _lastFsCallback: FsCallback | null = null;
 let _fsCallbackPort: MessagePort | null = null;
 
 function runNextFsCallback(): void {
-  const next = _fsCallbacks.shift();
-  if (!next) return;
-  next.handle.close();
+  const current = _firstFsCallback;
+  if (!current) return;
+  _firstFsCallback = current.next;
+  if (!_firstFsCallback) _lastFsCallback = null;
+  current.handle.close();
   try {
-    next.fn();
+    current.fn();
   } catch (e) {
     if (isExitSentinel(e)) return;
     // an uncaught error in a callback, as in node
@@ -64,8 +110,73 @@ function deferCallback(fn: () => void): void {
     channel.port1.onmessage = runNextFsCallback;
     _fsCallbackPort = channel.port2;
   }
-  _fsCallbacks.push({ handle: getRegistry().register("FSReqCallback"), fn });
+  const added: FsCallback = { handle: getRegistry().register("FSReqCallback"), fn, next: null };
+  if (_lastFsCallback) _lastFsCallback.next = added;
+  else _firstFsCallback = added;
+  _lastFsCallback = added;
   _fsCallbackPort.postMessage(0);
+}
+
+/** Does the work now, and calls back later: with its results, or with an error (and `failed`). */
+function answer(callback: unknown, work: () => unknown[], failed: unknown[] = [], signal?: AbortSignal): void {
+  requireFunction(callback, "cb");
+  const attempt = () => {
+    let results: unknown[];
+    try {
+      stopIfAborted(signal);
+      results = [null, ...work()];
+    } catch (error) {
+      // a mistake in the arguments is for the caller
+      if (/^ERR_(?!FS_(?:CP|EISDIR))/.test((error as { code?: string } | null)?.code ?? "")) throw error;
+      if (retryLater(error, attempt)) return;
+      results = [error, ...failed];
+    }
+    deferCallback(() => {
+      try {
+        stopIfAborted(signal);
+      } catch (error) {
+        results = [error];
+      }
+      callback(...results);
+    });
+  };
+  attempt();
+}
+
+/** `fs.stat(path, options, callback)` from `fs.statSync(path, options)`. */
+function callbackForm(work: AnyFunction): AnyFunction {
+  return (...args) => {
+    const at = args.findIndex((arg) => typeof arg === "function");
+    const given = at < 0 ? args : args.slice(0, at);
+    const run = () => {
+      const result = work(...given);
+      return result === undefined ? [] : [result];
+    };
+    answer(at < 0 ? args.at(-1) : args[at], run, [], given.find((arg) => arg?.signal)?.signal);
+  };
+}
+
+/** A promise for work that is done right away. With a signal, there's still time to stop it. */
+function promised<T>(work: () => T, options?: unknown): Promise<T> {
+  const signal = (options as FileOptions | null | undefined)?.signal;
+  const promise = promiseWork(() => {
+    stopIfAborted(signal);
+    return work();
+  });
+  if (!signal) return promise;
+  return promise.then((result) => {
+    stopIfAborted(signal);
+    return result;
+  });
+}
+
+function rethrow(error: unknown): void {
+  if (error) throw error;
+}
+
+function addFunction(target: object, name: string, value: AnyFunction): void {
+  Object.defineProperty(value, "name", { value: name, configurable: true });
+  (target as Record<string, unknown>)[name] = value;
 }
 
 export type PathArg = string | URL;
@@ -285,7 +396,8 @@ export class StatWatcher {
 type FsConstantsShape = typeof FS_CONSTANTS;
 
 type StatOptions = { bigint?: boolean; throwIfNoEntry?: boolean };
-type WriteFileOptions = { encoding?: string | null; mode?: number; flag?: string };
+type WriteFileOptions = FileOptions;
+type Callback<T extends unknown[] = []> = (error: Error | null, ...results: T) => void;
 type CpOptions = {
   recursive?: boolean;
   force?: boolean;
@@ -351,9 +463,9 @@ interface FsPromisesShape {
     pattern: string | string[],
     opts?: GlobOptions,
   ): AsyncIterable<string | Dirent>;
+  open(target: PathArg, flags?: string | number, mode?: number | string): Promise<FileHandle>;
   constants: FsConstantsShape;
 }
-
 
 export interface FsBridge {
   __openFileHandleSync(target: PathArg): VolumeFileHandle;
@@ -404,22 +516,13 @@ export interface FsBridge {
   futimesSync(fd: number, atime: unknown, mtime: unknown): void;
   fchownSync(fd: number, uid: number, gid: number): void;
   fchmodSync(fd: number, mode: number): void;
-  openSync(target: string, flags: string | number, mode?: number): number;
+  openSync(target: PathArg, flags?: string | number | null, mode?: number | string): number;
   closeSync(fd: number): void;
-  readSync(
-    fd: number,
-    buf: Buffer | Uint8Array,
-    off: number,
-    len: number,
-    pos: number | null,
-  ): number;
-  writeSync(
-    fd: number,
-    buf: Buffer | Uint8Array | string,
-    off?: number,
-    len?: number,
-    pos?: number | null,
-  ): number;
+  readSync(fd: number, buffer: View, offset?: number | null, length?: number, position?: number | bigint | null): number;
+  readSync(fd: number, buffer: View, options?: TransferOptions): number;
+  writeSync(fd: number, buffer: View, offset?: number | null, length?: number | null, position?: number | null): number;
+  writeSync(fd: number, text: string, position?: number | null, encoding?: string | null): number;
+  writevSync(fd: number, buffers: View[], position?: number | null): number;
   ftruncateSync(fd: number, len?: number): void;
   fsyncSync(fd: number): void;
   fdatasyncSync(fd: number): void;
@@ -515,16 +618,24 @@ export interface FsBridge {
     gid: number,
     cb: (err: Error | null) => void,
   ): void;
-  createReadStream(
-    target: string,
-    opts?: FsReadStreamOptions | string,
-  ): import("./stream.js").Readable;
-  createWriteStream(
-    target: string,
-    opts?: FsWriteStreamOptions | string,
-  ): FsWriteStreamInstance;
-  ReadStream: new (path: unknown, opts?: FsReadStreamOptions | string) => import("./stream.js").Readable;
-  WriteStream: new (path: unknown, opts?: FsWriteStreamOptions | string) => FsWriteStreamInstance;
+  open(target: string, callback: Callback<[fd: number]>): void;
+  open(target: string, flags: string | number, callback: Callback<[fd: number]>): void;
+  open(target: string, flags: string | number, mode: number, callback: Callback<[fd: number]>): void;
+  close(fd: number, callback?: Callback): void;
+  read(fd: number, callback: Callback<[bytesRead: number, buffer: View]>): void;
+  read(fd: number, options: View | TransferOptions, callback: Callback<[bytesRead: number, buffer: View]>): void;
+  read(fd: number, buffer: View, options: TransferOptions, callback: Callback<[bytesRead: number, buffer: View]>): void;
+  read(fd: number, buffer: View, offset: number, length: number, position: number | bigint | null, callback: Callback<[bytesRead: number, buffer: View]>): void;
+  write(fd: number, data: View | string, ...rest: unknown[]): void;
+  writev(fd: number, buffers: View[], ...rest: unknown[]): void;
+  fstat(fd: number, ...rest: unknown[]): void;
+  futimes(fd: number, atime: unknown, mtime: unknown, callback: Callback): void;
+  fchmod(fd: number, mode: number | string, callback: Callback): void;
+  fchown(fd: number, uid: number, gid: number, callback: Callback): void;
+  createReadStream(target: unknown, options?: ReadStreamOptions | string): ReadStream;
+  createWriteStream(target: unknown, options?: WriteStreamOptions | string): WriteStream;
+  ReadStream: new (path?: unknown, options?: ReadStreamOptions | string) => ReadStream;
+  WriteStream: new (path?: unknown, options?: WriteStreamOptions | string) => WriteStream;
   cpSync(src: unknown, dest: unknown, opts?: CpOptions): void;
   cp(src: unknown, dest: unknown, optsOrCb?: unknown, cb?: (err: Error | null) => void): void;
   readvSync(fd: number, buffers: ArrayBufferView[], pos?: number | null): number;
@@ -552,7 +663,11 @@ export interface FsBridge {
 // just detect "<scheme>:" since thats all we ever see leak into fs paths.
 const URL_SCHEME_RE = /^[a-z][a-z0-9+\-.]*:/i;
 
-function resolvePath(target: unknown, cwdFn?: () => string): string {
+/** (not in Node, which only takes strings, bytes and URLs) */
+const describesPath = (target: object): boolean =>
+  !Array.isArray(target) && typeof target.toString === "function" && target.toString !== Object.prototype.toString;
+
+function resolvePath(target: unknown, cwdFn?: () => string, name = "path"): string {
   let p: string;
 
   if (typeof target === "string") {
@@ -566,13 +681,24 @@ function resolvePath(target: unknown, cwdFn?: () => string): string {
   ) {
     const url = target as { protocol: string; pathname: string };
     if (url.protocol !== "file:") {
-      throw new Error(`Unsupported protocol: ${url.protocol}`);
+      throw nodeError(TypeError, "ERR_INVALID_URL_SCHEME", "The URL must be of scheme file");
+    }
+    if ((url as { hostname?: string }).hostname) {
+      throw nodeError(TypeError, "ERR_INVALID_FILE_URL_HOST", 'File URL host must be "localhost" or empty on linux');
+    }
+    if (/%2f/i.test(url.pathname)) {
+      throw nodeError(TypeError, "ERR_INVALID_FILE_URL_PATH", "File URL path must not include encoded / characters");
     }
     p = decodeURIComponent(url.pathname);
-  } else if (target && typeof target === "object" && "toString" in target) {
+  } else if (target instanceof Uint8Array) {
+    p = Buffer.from(target.buffer as ArrayBuffer, target.byteOffset, target.length).toString();
+  } else if (target && typeof target === "object" && describesPath(target)) {
     p = String(target);
   } else {
-    throw new TypeError(`Path must be a string or URL. Got: ${typeof target}`);
+    throw invalidArgType(name, "of type string or an instance of Buffer or URL", target);
+  }
+  if (p.includes("\0")) {
+    throw invalidArgValue(name, target, "must be a string, Uint8Array, or URL without null bytes");
   }
 
   // url polyfill in src/polyfills/url.ts auto-roots relative URLs at
@@ -596,79 +722,6 @@ function resolvePath(target: unknown, cwdFn?: () => string): string {
   return p;
 }
 
-// plain Uint8Array.toString() returns comma-separated bytes, not UTF-8 text --
-// must wrap with Buffer.from() so .toString() works like Node's Buffer
-// dst[dstOff + i] = src[srcOff + i] for i < count: one native copy when both
-// are byte arrays and the range fits, the element loop otherwise (it
-// silently skips out-of-range indices, which set() would throw on)
-function copyBytes(
-  dst: ArrayLike<number> & { [i: number]: number },
-  dstOff: number,
-  src: ArrayLike<number>,
-  srcOff: number,
-  count: number,
-): void {
-  if (
-    count > 16 &&
-    dst instanceof Uint8Array &&
-    src instanceof Uint8Array &&
-    Number.isInteger(dstOff) &&
-    Number.isInteger(srcOff) &&
-    dstOff >= 0 &&
-    srcOff >= 0 &&
-    dstOff + count <= dst.length &&
-    srcOff + count <= src.length
-  ) {
-    dst.set(new Uint8Array(src.buffer, src.byteOffset + srcOff, count), dstOff);
-    return;
-  }
-  for (let i = 0; i < count; i++) dst[dstOff + i] = src[srcOff + i];
-}
-
-function wrapAsBuffer(raw: Uint8Array): Buffer {
-  if (typeof (raw as any).readUInt8 === "function") return raw as Buffer;
-  return Buffer.from(raw) as Buffer;
-}
-
-interface OpenFile {
-  filePath: string;
-  cursor: number;
-  mode: string;
-  data: Uint8Array;
-  isDirectory?: boolean;
-  /** Permission bits to apply on first persist of a newly created file. */
-  createMode?: number;
-  /** the volume's stored array, lent to a read-only open: never written into */
-  borrowed?: Uint8Array;
-  /** futimes times, re-applied after each persist (which stamps "now") */
-  times?: [atime: number | Date, mtime: number | Date];
-}
-
-// an fd's bytes are about to be written in place: its own copy first if
-// they are still the volume's
-function ownFdData(entry: OpenFile): void {
-  if (entry.borrowed === undefined) return;
-  if (entry.data === entry.borrowed) entry.data = new Uint8Array(entry.data);
-  entry.borrowed = undefined;
-}
-
-// Keep logical length separate from spare backing capacity. Sequential small
-// writes otherwise allocate and copy the entire file on every append.
-function extendFdData(entry: OpenFile, length: number): void {
-  ownFdData(entry);
-  if (length <= entry.data.length) return;
-  const previous = entry.data;
-  const capacity = previous.buffer.byteLength - previous.byteOffset;
-  if (length <= capacity) {
-    entry.data = new Uint8Array(previous.buffer, previous.byteOffset, length);
-    entry.data.fill(0, previous.length);
-  } else {
-    const storage = new Uint8Array(Math.max(length, capacity * 2));
-    storage.set(previous);
-    entry.data = storage.subarray(0, length);
-  }
-}
-
 /** Key of the fs bridge's proxy helpers (a symbol, so user code never meets them). */
 export const FS_PROXY_INTERNALS = Symbol.for("nodepod.fsProxyInternals");
 
@@ -676,61 +729,11 @@ export function buildFileSystemBridge(
   volume: MemoryVolume,
   getCwd?: () => string,
 ): FsBridge {
-  // each bridge gets its own FD namespace (per-process isolation)
-  const openFiles = new Map<number, OpenFile>();
-  let fdCounter = 3;
+  // each bridge has its own open files, like a process
+  const files = new OpenFiles(volume);
+  const abs = (target: unknown, name?: string) => resolvePath(target, getCwd, name);
 
-  function numericFlagsToString(f: number): string {
-    const O_WRONLY = 1;
-    const O_RDWR = 2;
-    const O_TRUNC = 512;
-    const O_APPEND = 1024;
-    const readWrite = (f & O_RDWR) === O_RDWR;
-    const writeOnly = (f & O_WRONLY) === O_WRONLY;
-    const append = (f & O_APPEND) === O_APPEND;
-    const trunc = (f & O_TRUNC) === O_TRUNC;
-    if (append) return readWrite ? "a+" : "a";
-    // O_WRONLY without O_TRUNC must not truncate (Node preserves); map to "r+"
-    if (writeOnly) return trunc ? "w" : "r+";
-    if (readWrite) return trunc ? "w+" : "r+";
-    return "r";
-  }
-  const abs = (target: unknown) => resolvePath(target, getCwd);
-  // symlink targets: keep relative strings; only absolutize absolute targets
-  const symlinkTargetArg = (target: unknown): string => {
-    const t = String(target ?? "");
-    if (t.startsWith("/")) return abs(t);
-    return t;
-  };
-
-  function persistWritableFd(fd: number): void {
-    const entry = openFiles.get(fd);
-    if (!entry || entry.isDirectory) return;
-    if (
-      entry.mode.includes("w") ||
-      entry.mode.includes("a") ||
-      entry.mode.includes("+")
-    ) {
-      volume.writeFileSync(entry.filePath, entry.data);
-      if (entry.createMode !== undefined) {
-        volume.chmodSync(entry.filePath, entry.createMode & 0o777);
-        entry.createMode = undefined;
-      }
-      if (entry.times) volume.utimesSync(entry.filePath, entry.times[0], entry.times[1]);
-    }
-  }
-
-  // futimes: a file created through this fd only reaches the volume on
-  // fsync/close, so persist it first; the persist at close keeps the times
-  function setFdTimes(fd: number, atime: unknown, mtime: unknown): void {
-    const entry = openFiles.get(fd);
-    if (!entry) throw makeBadfError("futimes");
-    entry.times = [atime as number | Date, mtime as number | Date];
-    persistWritableFd(fd);
-    volume.utimesSync(entry.filePath, entry.times[0], entry.times[1]);
-  }
-
-  const fsConst: FsConstantsShape = { ...FS_CONSTANTS };
+  const fsConst: FsConstantsShape = Object.assign(Object.create(null), FS_CONSTANTS);
 
   // Helper to build Dirent array from directory entries
   function toDirents(dirPath: string, names: string[]): Dirent[] {
@@ -759,51 +762,71 @@ export function buildFileSystemBridge(
     });
   }
 
-  function isEnoent(err: unknown): boolean {
-    return !!(err && typeof err === "object" && (err as { code?: string }).code === "ENOENT");
-  }
-
-
-  function applyStatOptions(st: FileStat | undefined, opts?: StatOptions): FileStat | undefined {
-    if (st === undefined) return undefined;
-    return opts?.bigint ? new BigIntStats(st) as unknown as FileStat : st;
-  }
-
-  function runStat(
-    fn: () => FileStat,
-    opts?: StatOptions,
-  ): FileStat | undefined {
+  function runStat(fn: () => FileStat, opts?: StatOptions): FileStat | undefined {
     try {
-      return applyStatOptions(fn(), opts);
+      const stats = fn();
+      return opts?.bigint ? (new BigIntStats(stats) as unknown as FileStat) : stats;
     } catch (err) {
-      if (opts?.throwIfNoEntry === false && isEnoent(err)) return undefined;
+      if (opts?.throwIfNoEntry === false && (err as { code?: string }).code === "ENOENT") return undefined;
       throw err;
     }
   }
 
-  function decodeBytes(raw: Uint8Array, enc?: string | null): Buffer | string {
-    if (!enc || enc === "buffer") return wrapAsBuffer(raw);
+  function decodeBytes(raw: Uint8Array, encoding?: string | null): Buffer | string {
+    if (!encoding || encoding === "buffer") return Buffer.from(raw) as Buffer;
     // decoding never writes: a view over the stored bytes, not a copy
-    return Buffer.from(raw.buffer as ArrayBuffer, raw.byteOffset, raw.byteLength).toString(enc as BufferEncoding);
+    return Buffer.from(raw.buffer as ArrayBuffer, raw.byteOffset, raw.byteLength).toString(encoding as BufferEncoding);
   }
 
-  function normalizeWriteData(
-    data: string | Uint8Array | ArrayBuffer | ArrayBufferView | unknown,
-    encoding?: string | null,
-  ): Uint8Array {
-    if (typeof data === "string") {
-      return Buffer.from(data, (encoding || "utf8") as BufferEncoding) as unknown as Uint8Array;
+  /** All of a file, or what is left of an open one. */
+  function readWhole(target: unknown, given: unknown, readStored: (path: string) => Uint8Array): Buffer | string {
+    const { encoding, flag } = toFileOptions(given);
+    if (isDescriptor(target)) return decodeBytes(files.readAll(target), encoding);
+    const path = abs(target);
+    const flags = parseOpenFlags(flag ?? "r", "options.flag");
+    if (flags === fsConst.O_RDONLY && !isDevice(path)) return decodeBytes(readStored(path), encoding);
+    const fd = files.open(path, flags, DEFAULT_MODE);
+    try {
+      return decodeBytes(files.readAll(fd), encoding);
+    } finally {
+      files.close(fd);
     }
-    if (data instanceof Uint8Array) return data;
-    if (data instanceof ArrayBuffer) return new Uint8Array(data);
-    if (data && ArrayBuffer.isView(data as ArrayBufferView)) {
-      const view = data as ArrayBufferView;
-      return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+  }
+
+  function writeWhole(target: unknown, data: unknown, given: unknown, defaultFlag: "w" | "a"): void {
+    const { encoding, mode, flag, flush } = toFileOptions(given);
+    if (flush != null) requireBoolean(flush, "options.flush");
+    const bytes = toContent(data, encoding);
+    if (isDescriptor(target)) {
+      files.write(target, bytes, null);
+      return;
     }
-    if (Array.isArray(data) || (data && typeof (data as { length?: number }).length === "number")) {
-      return Uint8Array.from(data as ArrayLike<number>);
+    const path = abs(target);
+    const permissions = parseFileMode(mode, "mode", DEFAULT_MODE);
+    const flags = parseOpenFlags(flag || defaultFlag);
+    if (flags === WRITE_ANEW && permissions === DEFAULT_MODE && !isDevice(path)) {
+      makeParent(volume, path);
+      // the volume keeps the bytes: those of a string are new, others belong to the program
+      const isNew = typeof data === "string";
+      volume.writeFileSync(path, isNew ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.length) : new Uint8Array(bytes));
+      return;
     }
-    return new Uint8Array(0);
+    const fd = files.open(path, flags, permissions);
+    try {
+      files.write(fd, bytes, null);
+    } finally {
+      files.close(fd);
+    }
+  }
+
+  function toOwner(uid: unknown, gid: unknown, now: () => FileStat): [uid: number, gid: number] {
+    const given = [parseOwner(uid, "uid"), parseOwner(gid, "gid")];
+    return [given[0] ?? now().uid, given[1] ?? now().gid];
+  }
+
+  function requireLength(length: unknown): number {
+    requireInteger(length, "len");
+    return Math.max(0, length);
   }
 
   // readdir's result for every API form. With `recursive` (Node 20+), names
@@ -932,30 +955,6 @@ export function buildFileSystemBridge(
     return matched;
   }
 
-  function busyWait(ms: number): void {
-    if (ms <= 0) return;
-    const end = Date.now() + ms;
-    while (Date.now() < end) { /* sync retry delay */ }
-  }
-
-  function rmWithRetry(fn: () => void, opts?: RmOptions): void {
-    const maxRetries = opts?.maxRetries ?? 0;
-    const retryDelay = opts?.retryDelay ?? 100;
-    let lastErr: unknown;
-    for (let i = 0; i <= maxRetries; i++) {
-      try {
-        fn();
-        return;
-      } catch (err) {
-        lastErr = err;
-        const code = (err as { code?: string })?.code;
-        if (i >= maxRetries || (code !== "EBUSY" && code !== "EPERM" && code !== "EACCES")) throw err;
-        busyWait(retryDelay);
-      }
-    }
-    throw lastErr;
-  }
-
   // watchFile polling state (per bridge / volume)
   type WatchFileEntry = {
     watcher: StatWatcher;
@@ -987,668 +986,6 @@ export function buildFileSystemBridge(
     }
     entry.prev = curr;
   }
-  class FileHandle {
-    static { withName("FileHandle", this); }
-    fd: number;
-    constructor(fd: number) {
-      this.fd = fd;
-    }
-
-    appendFile(data: string | Uint8Array): Promise<void> {
-      const entry = openFiles.get(this.fd);
-      if (!entry) return Promise.reject(makeBadfError("appendFile"));
-      const bytes = typeof data === "string" ? encoder.encode(data) : data;
-      const newData = new Uint8Array(entry.data.length + bytes.length);
-      newData.set(entry.data);
-      newData.set(bytes, entry.data.length);
-      entry.data = newData;
-      entry.cursor = newData.length;
-      return Promise.resolve();
-    }
-
-    chmod(mode: number): Promise<void> {
-      const entry = openFiles.get(this.fd);
-      if (!entry) return Promise.reject(makeBadfError("chmod"));
-      try {
-        volume.chmodSync(entry.filePath, mode);
-        return Promise.resolve();
-      } catch (e) {
-        return Promise.reject(e);
-      }
-    }
-
-    chown(uid: number, gid: number): Promise<void> {
-      const entry = openFiles.get(this.fd);
-      if (!entry) return Promise.reject(makeBadfError("chown"));
-      try {
-        volume.chownSync(entry.filePath, uid, gid);
-        return Promise.resolve();
-      } catch (e) {
-        return Promise.reject(e);
-      }
-    }
-
-    close(): Promise<void> {
-      try {
-        if (openFiles.has(this.fd)) {
-          persistWritableFd(this.fd);
-          openFiles.delete(this.fd);
-        }
-        return Promise.resolve();
-      } catch (e) {
-        return Promise.reject(e);
-      }
-    }
-
-    createReadStream(opts?: FsReadStreamOptions): Readable {
-      const entry = openFiles.get(this.fd);
-      if (!entry) throw makeBadfError("createReadStream");
-      if (entry.isDirectory) throw makeSystemError("EISDIR", "read", entry.filePath);
-      return this.#closedBy(bridge.createReadStream(entry.filePath, { ...opts, fd: this.fd }));
-    }
-
-    createWriteStream(opts?: FsWriteStreamOptions): Writable {
-      const entry = openFiles.get(this.fd);
-      if (!entry) throw makeBadfError("createWriteStream");
-      return this.#closedBy(bridge.createWriteStream(entry.filePath, { ...opts, fd: this.fd }));
-    }
-
-    /** A stream closes the file when it is done with it, unless asked not to. */
-    #closedBy<T extends Readable | Writable>(stream: T): T {
-      stream.once("close", () => {
-        this.fd = -1;
-      });
-      return stream;
-    }
-
-    datasync(): Promise<void> {
-      try {
-        persistWritableFd(this.fd);
-        return Promise.resolve();
-      } catch (e) {
-        return Promise.reject(e);
-      }
-    }
-
-    read(
-      bufOrOpts?: Buffer | Uint8Array | { buffer: Buffer | Uint8Array; offset?: number; length?: number; position?: number | null },
-      offset?: number,
-      length?: number,
-      position?: number | null,
-    ): Promise<{ bytesRead: number; buffer: Buffer | Uint8Array }> {
-      const entry = openFiles.get(this.fd);
-      if (!entry) return Promise.reject(makeBadfError("read"));
-      let buf: Buffer | Uint8Array;
-      let off: number;
-      let len: number;
-      let pos: number | null;
-      if (bufOrOpts && typeof bufOrOpts === "object" && "buffer" in bufOrOpts) {
-        const opts = bufOrOpts as { buffer: Buffer | Uint8Array; offset?: number; length?: number; position?: number | null };
-        buf = opts.buffer;
-        off = opts.offset ?? 0;
-        len = opts.length ?? buf.length;
-        pos = opts.position ?? null;
-      } else {
-        buf = bufOrOpts ? (bufOrOpts as Buffer | Uint8Array) : (Buffer.alloc(16384) as unknown as Buffer);
-        off = offset ?? 0;
-        len = length ?? buf.length;
-        pos = position ?? null;
-      }
-      const readAt = pos !== null ? pos : entry.cursor;
-      const count = Math.min(len, entry.data.length - readAt);
-      if (count <= 0) return Promise.resolve({ bytesRead: 0, buffer: buf });
-      copyBytes(buf, off, entry.data, readAt, count);
-      if (pos === null) entry.cursor += count;
-      return Promise.resolve({ bytesRead: count, buffer: buf });
-    }
-
-    readableWebStream(): ReadableStream<Uint8Array> {
-      const entry = openFiles.get(this.fd);
-      const data = entry ? new Uint8Array(entry.data) : new Uint8Array(0);
-      return new ReadableStream({
-        start(controller) {
-          controller.enqueue(data);
-          controller.close();
-        },
-      });
-    }
-
-    readFile(opts?: { encoding?: string | null } | string): Promise<Buffer | string> {
-      const entry = openFiles.get(this.fd);
-      if (!entry) return Promise.reject(makeBadfError("readFile"));
-      const enc = typeof opts === "string" ? opts : opts?.encoding;
-      if (enc === "utf8" || enc === "utf-8") {
-        return Promise.resolve(decoder.decode(entry.data));
-      }
-      return Promise.resolve(wrapAsBuffer(new Uint8Array(entry.data)));
-    }
-
-    readLines(): AsyncIterable<string> {
-      const entry = openFiles.get(this.fd);
-      const content = entry ? decoder.decode(entry.data) : "";
-      const lines = content.split("\n");
-      return {
-        [Symbol.asyncIterator]() {
-          let i = 0;
-          return {
-            next(): Promise<IteratorResult<string>> {
-              if (i < lines.length) return Promise.resolve({ value: lines[i++], done: false });
-              return Promise.resolve({ value: undefined as any, done: true });
-            },
-          };
-        },
-      };
-    }
-
-    readv(buffers: ArrayBufferView[], position?: number): Promise<{ bytesRead: number; buffers: ArrayBufferView[] }> {
-      const entry = openFiles.get(this.fd);
-      if (!entry) return Promise.reject(makeBadfError("readv"));
-      let totalRead = 0;
-      let readPos = position ?? entry.cursor;
-      for (const buf of buffers) {
-        const u8 = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-        const count = Math.min(u8.length, entry.data.length - readPos);
-        if (count <= 0) break;
-        copyBytes(u8, 0, entry.data, readPos, count);
-        readPos += count;
-        totalRead += count;
-        if (count < u8.length) break;
-      }
-      if (position === undefined) entry.cursor = readPos;
-      return Promise.resolve({ bytesRead: totalRead, buffers });
-    }
-
-    stat(opts?: StatOptions): Promise<FileStat | undefined> {
-      const entry = openFiles.get(this.fd);
-      if (!entry) return Promise.reject(makeBadfError("fstat"));
-      try {
-        return Promise.resolve(runStat(() => volume.statSync(entry.filePath), opts));
-      } catch (e) {
-        return Promise.reject(e);
-      }
-    }
-
-    sync(): Promise<void> {
-      try {
-        persistWritableFd(this.fd);
-        return Promise.resolve();
-      } catch (e) {
-        return Promise.reject(e);
-      }
-    }
-
-    truncate(len: number = 0): Promise<void> {
-      const entry = openFiles.get(this.fd);
-      if (!entry) return Promise.reject(makeBadfError("ftruncate"));
-      if (len < entry.data.length) {
-        entry.data = entry.data.slice(0, len);
-      } else if (len > entry.data.length) {
-        const bigger = new Uint8Array(len);
-        bigger.set(entry.data);
-        entry.data = bigger;
-      }
-      return Promise.resolve();
-    }
-
-    utimes(atime: unknown, mtime: unknown): Promise<void> {
-      try {
-        setFdTimes(this.fd, atime, mtime);
-        return Promise.resolve();
-      } catch (error) {
-        return Promise.reject(error);
-      }
-    }
-
-    write(
-      buf: Buffer | Uint8Array | string,
-      offsetOrOpts?: number | { offset?: number; length?: number; position?: number | null },
-      length?: number,
-      position?: number | null,
-    ): Promise<{ bytesWritten: number; buffer: Buffer | Uint8Array | string }> {
-      const entry = openFiles.get(this.fd);
-      if (!entry) return Promise.reject(makeBadfError("write"));
-      let bytes: Uint8Array;
-      let off: number;
-      let len: number;
-      let pos: number | null | undefined;
-      if (typeof buf === "string") {
-        bytes = encoder.encode(buf);
-        off = 0;
-        len = bytes.length;
-        pos = typeof offsetOrOpts === "number" ? offsetOrOpts : null;
-      } else if (typeof offsetOrOpts === "object" && offsetOrOpts !== null) {
-        bytes = buf;
-        off = offsetOrOpts.offset ?? 0;
-        len = offsetOrOpts.length ?? bytes.length - off;
-        pos = offsetOrOpts.position;
-      } else {
-        bytes = buf;
-        off = (offsetOrOpts as number) ?? 0;
-        len = length ?? bytes.length - off;
-        pos = position;
-      }
-      const append = entry.mode.includes("a");
-      const writeAt = append ? entry.data.length : pos !== null && pos !== undefined ? pos : entry.cursor;
-      const endAt = writeAt + len;
-      extendFdData(entry, endAt);
-      copyBytes(entry.data, writeAt, bytes, off, len);
-      if (append || pos === null || pos === undefined) entry.cursor = endAt;
-      return Promise.resolve({ bytesWritten: len, buffer: buf });
-    }
-
-    writeFile(data: string | Uint8Array): Promise<void> {
-      const entry = openFiles.get(this.fd);
-      if (!entry) return Promise.reject(makeBadfError("writeFile"));
-      const bytes = typeof data === "string" ? encoder.encode(data) : data;
-      entry.data = new Uint8Array(bytes);
-      entry.cursor = bytes.length;
-      return Promise.resolve();
-    }
-
-    writev(buffers: ArrayBufferView[], position?: number): Promise<{ bytesWritten: number; buffers: ArrayBufferView[] }> {
-      const entry = openFiles.get(this.fd);
-      if (!entry) return Promise.reject(makeBadfError("writev"));
-      let totalWritten = 0;
-      let writePos = position ?? entry.cursor;
-      for (const buf of buffers) {
-        const u8 = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-        const endAt = writePos + u8.length;
-        extendFdData(entry, endAt);
-        copyBytes(entry.data, writePos, u8, 0, u8.length);
-        writePos += u8.length;
-        totalWritten += u8.length;
-      }
-      if (position === undefined) entry.cursor = writePos;
-      return Promise.resolve({ bytesWritten: totalWritten, buffers });
-    }
-
-    [Symbol.asyncDispose](): Promise<void> {
-      return this.close();
-    }
-  }
-
-  function makeBadfError(syscall: string): Error & { code: string; errno: number } {
-    const err = new Error(`EBADF: bad file descriptor, ${syscall}`) as Error & { code: string; errno: number };
-    err.code = "EBADF";
-    err.errno = -9;
-    return err;
-  }
-  const promisesApi: FsPromisesShape = {
-    readFile(
-      target: unknown,
-      encOrOpts?: string | { encoding?: string | null },
-    ): Promise<Buffer | string> {
-      return settledPromise((ok, fail) => {
-        try {
-          const p = abs(target);
-          let enc: string | undefined;
-          if (typeof encOrOpts === "string") enc = encOrOpts;
-          else if (encOrOpts?.encoding) enc = encOrOpts.encoding ?? undefined;
-          const raw = volume.readFileSync(p);
-          if (p.endsWith(".wasm")) precompileWasm(raw);
-          ok(decodeBytes(raw, enc));
-        } catch (e) {
-          fail(e);
-        }
-      });
-    },
-    writeFile(
-      target: unknown,
-      data: string | Uint8Array,
-      opts?: WriteFileOptions,
-    ): Promise<void> {
-      return settledPromise((ok, fail) => {
-        try {
-          bridge.writeFileSync(target as PathArg, data, opts);
-          ok();
-        } catch (e) {
-          fail(e);
-        }
-      });
-    },
-    stat(target: unknown, opts?: StatOptions): Promise<FileStat | undefined> {
-      return settledPromise((ok, fail) => {
-        try {
-          ok(runStat(() => volume.statSync(abs(target)), opts));
-        } catch (e) {
-          fail(e);
-        }
-      });
-    },
-    mkdir(
-      target: unknown,
-      opts?: { recursive?: boolean; mode?: number },
-    ): Promise<string | undefined> {
-      return settledPromise((ok, fail) => {
-        try {
-          ok(volume.mkdirSync(abs(target), opts));
-        } catch (e) {
-          fail(e);
-        }
-      });
-    },
-    unlink(target: unknown): Promise<void> {
-      return settledPromise((ok, fail) => {
-        try {
-          volume.unlinkSync(abs(target));
-          ok();
-        } catch (e) {
-          fail(e);
-        }
-      });
-    },
-    rmdir(target: unknown): Promise<void> {
-      return settledPromise((ok, fail) => {
-        try {
-          volume.rmdirSync(abs(target) as string);
-          ok();
-        } catch (e) {
-          fail(e);
-        }
-      });
-    },
-    rename(src: unknown, dest: unknown): Promise<void> {
-      return settledPromise((ok, fail) => {
-        try {
-          volume.renameSync(abs(src), abs(dest));
-          ok();
-        } catch (e) {
-          fail(e);
-        }
-      });
-    },
-    access(target: unknown, mode?: number): Promise<void> {
-      return settledPromise((ok, fail) => {
-        try {
-          volume.accessSync(abs(target), mode);
-          ok();
-        } catch (e) {
-          fail(e);
-        }
-      });
-    },
-    realpath(target: unknown): Promise<string> {
-      return settledPromise((ok, fail) => {
-        try {
-          ok(volume.realpathSync(abs(target)));
-        } catch (e) {
-          fail(e);
-        }
-      });
-    },
-    copyFile(src: unknown, dest: unknown, mode: number = 0): Promise<void> {
-      return settledPromise((ok, fail) => {
-        try {
-          volume.copyFileSync(abs(src), abs(dest), mode);
-          ok();
-        } catch (e) {
-          fail(e);
-        }
-      });
-    },
-    appendFile(target: unknown, data: string | Uint8Array): Promise<void> {
-      return settledPromise((ok, fail) => {
-        try {
-          volume.appendFileSync(abs(target), data);
-          ok();
-        } catch (e) {
-          fail(e);
-        }
-      });
-    },
-    symlink(target: unknown, path: unknown, type?: string): Promise<void> {
-      return settledPromise((ok, fail) => {
-        try {
-          volume.symlinkSync(symlinkTargetArg(target), abs(path), type);
-          ok();
-        } catch (e) {
-          fail(e);
-        }
-      });
-    },
-    readlink(target: unknown): Promise<string> {
-      return settledPromise((ok, fail) => {
-        try {
-          ok(volume.readlinkSync(abs(target)));
-        } catch (e) {
-          fail(e);
-        }
-      });
-    },
-    link(existingPath: unknown, newPath: unknown): Promise<void> {
-      return settledPromise((ok, fail) => {
-        try {
-          volume.linkSync(abs(existingPath), abs(newPath));
-          ok();
-        } catch (e) {
-          fail(e);
-        }
-      });
-    },
-    chmod(target: unknown, mode: number): Promise<void> {
-      return settledPromise((ok, fail) => {
-        try {
-          volume.chmodSync(abs(target), mode);
-          ok();
-        } catch (e) {
-          fail(e);
-        }
-      });
-    },
-    chown(target: unknown, uid: number, gid: number): Promise<void> {
-      return settledPromise((ok, fail) => {
-        try {
-          volume.chownSync(abs(target), uid, gid);
-          ok();
-        } catch (e) {
-          fail(e);
-        }
-      });
-    },
-    truncate(target: unknown, len?: number): Promise<void> {
-      return settledPromise((ok, fail) => {
-        try {
-          volume.truncateSync(abs(target), len);
-          ok();
-        } catch (e) {
-          fail(e);
-        }
-      });
-    },
-    rm(
-      target: unknown,
-      opts?: RmOptions,
-    ): Promise<void> {
-      return new Promise(async (ok, fail) => {
-        try {
-          const maxRetries = opts?.maxRetries ?? 0;
-          const retryDelay = opts?.retryDelay ?? 100;
-          let lastErr: unknown;
-          for (let i = 0; i <= maxRetries; i++) {
-            try {
-              bridge.rmSync(abs(target), opts);
-              ok();
-              return;
-            } catch (err) {
-              lastErr = err;
-              const code = (err as { code?: string })?.code;
-              if (i >= maxRetries || (code !== "EBUSY" && code !== "EPERM" && code !== "EACCES")) {
-                fail(err);
-                return;
-              }
-              await new Promise((r) => setTimeout(r, retryDelay));
-            }
-          }
-          fail(lastErr);
-        } catch (e) {
-          fail(e);
-        }
-      });
-    },
-    lstat(target: unknown, opts?: StatOptions): Promise<FileStat | undefined> {
-      return settledPromise((ok, fail) => {
-        try {
-          ok(runStat(() => volume.lstatSync(abs(target)), opts));
-        } catch (e) {
-          fail(e);
-        }
-      });
-    },
-    utimes(target: unknown, atime: unknown, mtime: unknown): Promise<void> {
-      try {
-        volume.utimesSync(abs(target), atime as number | Date, mtime as number | Date);
-        return settledResolve();
-      } catch (error) {
-        return settledReject(error);
-      }
-    },
-    lchown(target: unknown, uid: number, gid: number): Promise<void> {
-      try {
-        volume.lchownSync(abs(target), uid, gid);
-        return settledResolve();
-      } catch (error) {
-        return settledReject(error);
-      }
-    },
-    lutimes(target: unknown, atime: unknown, mtime: unknown): Promise<void> {
-      try {
-        volume.lutimesSync(abs(target), atime as number | Date, mtime as number | Date);
-        return settledResolve();
-      } catch (error) {
-        return settledReject(error);
-      }
-    },
-    opendir(target: unknown, _opts?: unknown): Promise<Dir> {
-      try {
-        const p = abs(target);
-        const names = volume.readdirSync(p);
-        const entries = toDirents(p, names);
-        return settledResolve(new Dir(p, entries));
-      } catch (e) {
-        return settledReject(e);
-      }
-    },
-    readdir(
-      target: unknown,
-      opts?: { withFileTypes?: boolean; encoding?: string; recursive?: boolean } | string,
-    ): Promise<string[] | Buffer[] | Dirent[]> {
-      try {
-        const p = abs(target);
-        const o = typeof opts === "string" ? { encoding: opts } : opts;
-        return settledResolve(readdirResult(p, o));
-      } catch (e) {
-        return settledReject(e);
-      }
-    },
-    glob(
-      pattern: string | string[],
-      opts?: GlobOptions,
-    ): AsyncIterable<string | Dirent> {
-      const matched = matchGlob(pattern, opts) as Array<string | Dirent>;
-      return {
-        [Symbol.asyncIterator]() {
-          let i = 0;
-          return {
-            next() {
-              if (i < matched.length) {
-                return settledResolve({ value: matched[i++], done: false as const });
-              }
-              return settledResolve({ value: undefined as never, done: true as const });
-            },
-          };
-        },
-      };
-    },
-    open(target: unknown, flags?: string | number, _mode?: number): Promise<FileHandle> {
-      try {
-        const f = flags ?? "r";
-        const fd = bridge.openSync(abs(target), f, _mode);
-        return settledResolve(new FileHandle(fd));
-      } catch (e) {
-        return settledReject(e);
-      }
-    },
-    mkdtemp(prefix: string): Promise<string> {
-      try {
-        return settledResolve(bridge.mkdtempSync(prefix));
-      } catch (e) {
-        return settledReject(e);
-      }
-    },
-    watch(
-      filename: unknown,
-      opts?: { persistent?: boolean; recursive?: boolean; signal?: AbortSignal },
-    ): AsyncIterable<{ eventType: string; filename: string | null }> {
-      const p = abs(filename);
-      const events: { eventType: string; filename: string | null }[] = [];
-      let resolve: (() => void) | null = null;
-      let closed = false;
-
-      const handle = volume.watch(p, { persistent: opts?.persistent, recursive: opts?.recursive }, (event, name) => {
-        events.push({ eventType: event, filename: name });
-        if (resolve) { resolve(); resolve = null; }
-      });
-
-      // keeps the loop alive while the iterator is open. abort/return releases
-      const elHandle = getRegistry().register("FSWatcher");
-      const releaseAll = () => {
-        if (closed) return;
-        closed = true;
-        handle.close();
-        elHandle.close();
-      };
-
-      if (opts?.signal) {
-        opts.signal.addEventListener("abort", () => { releaseAll(); if (resolve) { resolve(); resolve = null; } }, { once: true });
-      }
-
-      return {
-        [Symbol.asyncIterator]() {
-          return {
-            next(): Promise<IteratorResult<{ eventType: string; filename: string | null }>> {
-              if (events.length > 0) {
-                return settledResolve({ value: events.shift()!, done: false });
-              }
-              if (closed) return settledResolve({ value: undefined as any, done: true });
-              return new Promise<IteratorResult<{ eventType: string; filename: string | null }>>((res) => {
-                resolve = () => {
-                  if (events.length > 0) res({ value: events.shift()!, done: false });
-                  else res({ value: undefined as any, done: true });
-                };
-              });
-            },
-            return(): Promise<IteratorResult<{ eventType: string; filename: string | null }>> {
-              releaseAll();
-              return settledResolve({ value: undefined as any, done: true });
-            },
-          };
-        },
-      };
-    },
-    statfs(_target: unknown): Promise<StatFs> {
-      return settledResolve(new StatFs());
-    },
-    cp(
-      src: unknown,
-      dest: unknown,
-      opts?: { recursive?: boolean; force?: boolean; errorOnExist?: boolean },
-    ): Promise<void> {
-      try {
-        bridge.cpSync(src, dest, opts);
-        return settledResolve();
-      } catch (e) {
-        return settledReject(e);
-      }
-    },
-    FileHandle: FileHandle as any,
-    constants: fsConst,
-  } as FsPromisesShape;
-  const realpathSyncFn = function realpathSync(target: unknown): string {
-    return volume.realpathSync(abs(target));
-  };
-  (realpathSyncFn as any).native = function native(target: unknown): string {
-    return volume.realpathSync(abs(target));
-  };
 
   // readFileSync's bytes as stored (not a copy: callers must not write to
   // them), with its .wasm asset handling
@@ -1683,129 +1020,37 @@ export function buildFileSystemBridge(
     }
   }
 
-  // File streams open their file before anything else, and close it when they
-  // are destroyed.
-
-  type FileStream = FsReadStreamInstance | FsWriteStreamInstance;
-
-  function openFile(this: FileStream): void {
-    try {
-      this.fd = bridge.openSync(this.path, this.flags, this.mode);
-    } catch (error) {
-      this.emit("error", error);
-      return;
-    }
-    this.emit("open", this.fd);
-    this.emit("ready");
-  }
-
-  // open() may have been replaced (graceful-fs does): its events tell how it went
-  function openWithStream(this: FileStream, callback: (error?: Error | null) => void): void {
-    if (this.fd !== null) {
-      callback();
-      return;
-    }
-    const { emit } = this;
-    this.emit = (name: string, ...args: any[]): boolean => {
-      if (name !== "open" && name !== "error") return emit.call(this, name, ...args);
-      this.emit = emit;
-      callback(name === "error" ? args[0] : null);
-      return name === "error" || emit.call(this, name, ...args);
-    };
-    this.open();
-  }
-
-  function closeWithStream(
-    this: FileStream,
-    fault: Error | null,
-    callback: (error?: Error | null) => void,
-  ): void {
-    const { fd } = this;
-    this.fd = null;
-    try {
-      if (fd !== null) bridge.closeSync(fd);
-    } catch (error) {
-      fault ??= error as Error;
-    }
-    callback(fault);
-  }
-
-  const waitsForFile = {
-    get(this: FileStream): boolean {
-      return this.fd === null;
-    },
-    configurable: true,
-  };
-
-  const bridge: FsBridge = {
+  const bridge = {
     __openFileHandleSync(target: PathArg): VolumeFileHandle {
       return volume.openFileHandleSync(abs(target));
     },
-    readFileSync(
-      target: unknown,
-      encOrOpts?: string | { encoding?: string | null },
-    ): Buffer | string {
-      let enc: string | undefined;
-      if (typeof encOrOpts === "string") enc = encOrOpts;
-      else if (encOrOpts?.encoding) enc = encOrOpts.encoding ?? undefined;
-      return decodeBytes(readStoredBytes(target), enc);
+
+    // ---- By path ----
+
+    readFileSync(target: unknown, options?: unknown): Buffer | string {
+      return readWhole(target, options, readStoredBytes);
     },
 
-    writeFileSync(
-      target: unknown,
-      data: string | Uint8Array | ArrayBuffer | ArrayBufferView | unknown,
-      opts?: WriteFileOptions | string,
-    ): void {
-      const options: WriteFileOptions =
-        typeof opts === "string" ? { encoding: opts } : opts ?? {};
-      const bytes = normalizeWriteData(data, options.encoding);
+    writeFileSync(target: unknown, data: unknown, options?: unknown): void {
+      writeWhole(target, data, options, "w");
+    },
 
-      if (typeof target === "number") {
-        const entry = openFiles.get(target);
-        if (!entry) {
-          const err = new Error(
-            "EBADF: bad file descriptor, write",
-          ) as Error & { code: string; errno: number };
-          err.code = "EBADF";
-          err.errno = -9;
-          throw err;
-        }
-        entry.data = new Uint8Array(bytes);
-        entry.cursor = bytes.length;
-        return;
-      }
-
-      const wp = abs(target);
-      const flag = options.flag ?? "w";
-      const mode = options.mode ?? 0o666;
-      const fd = bridge.openSync(wp, flag, mode);
-      try {
-        if (flag.includes("a")) {
-          bridge.writeSync(fd, bytes as unknown as Buffer, 0, bytes.length, null);
-        } else {
-          bridge.ftruncateSync(fd, 0);
-          bridge.writeSync(fd, bytes as unknown as Buffer, 0, bytes.length, 0);
-        }
-      } finally {
-        bridge.closeSync(fd);
-      }
+    appendFileSync(target: unknown, data: unknown, options?: unknown): void {
+      writeWhole(target, data, options, "a");
     },
 
     existsSync(target: unknown): boolean {
-      return volume.existsSync(abs(target));
+      try {
+        return volume.existsSync(abs(target));
+      } catch {
+        return false;
+      }
     },
 
-    mkdirSync(target: unknown, opts?: { recursive?: boolean; mode?: number }): string | undefined {
-      return volume.mkdirSync(abs(target), opts);
-    },
-
-    readdirSync(
-      target: unknown,
-      opts?: { withFileTypes?: boolean; encoding?: string; recursive?: boolean } | string,
-    ): string[] | Buffer[] | Dirent[] {
-      const p = abs(target);
-      const o = typeof opts === "string" ? { encoding: opts } : opts;
-      return readdirResult(p, o);
+    accessSync(target: unknown, mode?: number | null): void {
+      const path = abs(target);
+      if (mode != null) requireInteger(mode, "mode", 0, 7);
+      volume.accessSync(path, mode ?? 0);
     },
 
     statSync(target: unknown, opts?: StatOptions): FileStat | undefined {
@@ -1820,1335 +1065,99 @@ export function buildFileSystemBridge(
       return runStat(() => volume.lstatSync(abs(target)), opts);
     },
 
-    fstatSync(fd: number, opts?: StatOptions): FileStat | undefined {
-      const entry = openFiles.get(fd);
-      if (!entry && (fd === 0 || fd === 1 || fd === 2)) {
-        // stdin/stdout/stderr are always open in Node. Emscripten's NODERAWFS
-        // (sharp's wasm32 build, others) fstat's them while initializing.
-        return runStat(() => {
-          const { uid, gid, blksize, atimeMs, mtimeMs, ctimeMs, birthtimeMs } = volume.statSync("/");
-          return new Stats(0, 0o20620, 1, uid, gid, 0, blksize, fd + 1, 0, 0, atimeMs, mtimeMs, ctimeMs, birthtimeMs);
-        }, opts);
+    statfsSync(target: unknown, options?: { bigint?: boolean }): StatFs {
+      volume.statSync(abs(target));
+      const stats = new StatFs();
+      if (!options?.bigint) return stats;
+      return Object.assign(stats, Object.fromEntries(Object.entries(stats).map(([name, value]) => [name, BigInt(value)])));
+    },
+
+    readdirSync(
+      target: unknown,
+      opts?: { withFileTypes?: boolean; encoding?: string; recursive?: boolean } | string,
+    ): string[] | Buffer[] | Dirent[] {
+      return readdirResult(abs(target), toFileOptions(opts) as { withFileTypes?: boolean; encoding?: string; recursive?: boolean });
+    },
+
+    opendirSync(target: unknown, options?: unknown): Dir {
+      const p = abs(target);
+      toFileOptions(options);
+      return new Dir(p, toDirents(p, volume.readdirSync(p)));
+    },
+
+    globSync(pattern: string | string[], opts?: GlobOptions): string[] | Dirent[] {
+      return matchGlob(pattern, opts);
+    },
+
+    mkdirSync(target: unknown, options?: { recursive?: boolean; mode?: number | string } | number | string): string | undefined {
+      const { recursive, mode } = typeof options === "object" && options !== null ? options : { mode: options };
+      const path = abs(target);
+      if (recursive !== undefined) requireBoolean(recursive, "options.recursive");
+      return volume.mkdirSync(path, {
+        recursive,
+        mode: mode === undefined ? undefined : parseFileMode(mode, typeof options === "object" ? "options.mode" : "mode"),
+      });
+    },
+
+    mkdtempSync(prefix: unknown, options?: unknown): string | Buffer {
+      const { encoding } = toFileOptions(options);
+      const p = abs(prefix, "prefix");
+      const rand = Math.random().toString(36).slice(2, 8).padEnd(6, "0");
+      volume.mkdirSync(p + rand, { recursive: true });
+      return encodeReaddirNames([(typeof prefix === "string" ? prefix : p) + rand], encoding ?? undefined)[0];
+    },
+
+    rmdirSync(target: unknown, options?: RmOptions): void {
+      const p = abs(target);
+      if (options?.recursive && volume.kindSync(p) === "directory") bridge.rmSync(p, options);
+      else volume.rmdirSync(p);
+    },
+
+    rmSync(target: unknown, opts?: RmOptions): void {
+      // (nothing is ever in use: there's no need to try again, whatever maxRetries says)
+      const p = abs(target);
+      if (opts?.recursive !== undefined) requireBoolean(opts.recursive, "options.recursive");
+      if (opts?.force !== undefined) requireBoolean(opts.force, "options.force");
+      let stats: FileStat;
+      try {
+        // (a link is removed itself, not what it points to)
+        stats = volume.lstatSync(p);
+      } catch (error) {
+        if (opts?.force && (error as { code?: string }).code === "ENOENT") return;
+        throw error;
       }
-      if (!entry) {
-        const err = new Error("EBADF: bad file descriptor, fstat") as Error & {
-          code: string;
-          errno: number;
-        };
-        err.code = "EBADF";
-        err.errno = -9;
-        throw err;
+      if (!stats.isDirectory()) volume.unlinkSync(p);
+      else if (opts?.recursive) volume.removeTreeSync(p);
+      else {
+        const error = makeSystemError("EISDIR", "rm", p);
+        error.code = "ERR_FS_EISDIR";
+        error.message = `Path is a directory: rm returned EISDIR (is a directory) ${p}`;
+        throw error;
       }
-      return runStat(() => volume.statSync(entry.filePath), opts);
     },
 
     unlinkSync(target: unknown): void {
       volume.unlinkSync(abs(target));
     },
 
-    rmdirSync(target: unknown): void {
-      volume.rmdirSync(abs(target));
-    },
-
     renameSync(src: unknown, dest: unknown): void {
-      volume.renameSync(abs(src), abs(dest));
+      volume.renameSync(abs(src, "oldPath"), abs(dest, "newPath"));
     },
 
-    realpathSync: realpathSyncFn as FsBridge["realpathSync"],
-
-    accessSync(target: unknown, mode?: number): void {
-      volume.accessSync(abs(target), mode);
-    },
-
-    copyFileSync(src: unknown, dest: unknown, mode: number = 0): void {
-      volume.copyFileSync(abs(src), abs(dest), mode);
-    },
-
-    symlinkSync(target: unknown, path: unknown, _type?: string): void {
-      volume.symlinkSync(symlinkTargetArg(target), abs(path), _type);
-    },
-
-    readlinkSync(target: unknown): string {
-      return volume.readlinkSync(abs(target));
-    },
-
-    linkSync(existingPath: unknown, newPath: unknown): void {
-      volume.linkSync(abs(existingPath), abs(newPath));
-    },
-
-    chmodSync(target: unknown, mode: number): void {
-      volume.chmodSync(abs(target), mode);
-    },
-
-    chownSync(target: unknown, uid: number, gid: number): void {
-      volume.chownSync(abs(target), uid, gid);
-    },
-
-    lchownSync(target: unknown, uid: number, gid: number): void {
-      volume.lchownSync(abs(target), uid, gid);
-    },
-
-    utimesSync(target: unknown, atime: unknown, mtime: unknown): void {
-      volume.utimesSync(abs(target), atime as number | Date, mtime as number | Date);
-    },
-
-    lutimesSync(target: unknown, atime: unknown, mtime: unknown): void {
-      volume.lutimesSync(abs(target), atime as number | Date, mtime as number | Date);
-    },
-
-    futimesSync(fd: number, atime: unknown, mtime: unknown): void {
-      setFdTimes(fd, atime, mtime);
-    },
-
-    fchownSync(fd: number, uid: number, gid: number): void {
-      const entry = openFiles.get(fd);
-      if (!entry) throw makeBadfError("fchown");
-      volume.chownSync(entry.filePath, uid, gid);
-    },
-
-    fchmodSync(fd: number, mode: number): void {
-      const entry = openFiles.get(fd);
-      if (!entry) throw makeBadfError("fchmod");
-      volume.chmodSync(entry.filePath, mode);
-    },
-
-    appendFileSync(target: unknown, data: string | Uint8Array): void {
-      volume.appendFileSync(abs(target), data);
-    },
-
-    truncateSync(target: unknown, len?: number): void {
-      volume.truncateSync(abs(target), len);
-    },
-    openSync(target: unknown, flags: string | number, mode?: number): number {
-      const p = abs(target);
-      const numeric = typeof flags === "number" ? flags : null;
-      const flagStr = numeric !== null ? numericFlagsToString(numeric) : String(flags);
-      const O_CREAT = 64;
-      const O_EXCL = 128;
-      const O_DIRECTORY = 65536;
-      const O_NOFOLLOW = 131072;
-      const createMode = mode ?? 0o666;
-      const wantsExcl =
-        (numeric !== null && (numeric & O_EXCL) !== 0) || flagStr.includes("x");
-      const wantsCreat =
-        (numeric !== null && (numeric & O_CREAT) !== 0) ||
-        /[wax]/i.test(flagStr);
-      const wantsDirectory = numeric !== null && (numeric & O_DIRECTORY) !== 0;
-      const wantsNoFollow = numeric !== null && (numeric & O_NOFOLLOW) !== 0;
-      const isWrite = flagStr.includes("w") || flagStr.includes("a");
-      const isReadOnly = flagStr.includes("r") && !flagStr.includes("+");
-
-      if (wantsNoFollow) {
-        try {
-          const raw = volume.lstatSync(p);
-          if (raw.isSymbolicLink()) {
-            throw makeSystemError("ELOOP", "open", p);
-          }
-        } catch (err) {
-          if ((err as { code?: string }).code === "ELOOP") throw err;
-          // missing path handled below
-        }
-      }
-
-      const exists = volume.existsSync(p);
-
-      if (wantsExcl && exists) {
-        const err = new Error(
-          `EEXIST: file already exists, open '${p}'`,
-        ) as Error & { code: string; errno: number; path: string };
-        err.code = "EEXIST";
-        err.errno = -17;
-        err.path = p;
-        throw err;
-      }
-
-      if (!exists && (isReadOnly || (flagStr === "r+" && !wantsCreat))) {
-        const err = new Error(
-          `ENOENT: no such file or directory, open '${p}'`,
-        ) as Error & { code: string; errno: number; path: string };
-        err.code = "ENOENT";
-        err.errno = -2;
-        err.path = p;
-        throw err;
-      }
-
-      if (exists && wantsDirectory) {
-        const st = volume.statSync(p);
-        if (!st.isDirectory()) throw makeSystemError("ENOTDIR", "open", p);
-        const fd = fdCounter++;
-        openFiles.set(fd, {
-          filePath: p,
-          cursor: 0,
-          mode: flagStr,
-          data: new Uint8Array(0),
-          isDirectory: true,
-        });
-        return fd;
-      }
-
-      if (exists) {
-        try {
-          if (volume.statSync(p).isDirectory()) {
-            if (wantsDirectory || isReadOnly) {
-              const fd = fdCounter++;
-              openFiles.set(fd, {
-                filePath: p,
-                cursor: 0,
-                mode: flagStr,
-                data: new Uint8Array(0),
-                isDirectory: true,
-              });
-              return fd;
-            }
-            throw makeSystemError("EISDIR", "open", p);
-          }
-        } catch (err) {
-          if ((err as { code?: string }).code === "EISDIR") throw err;
-        }
-      }
-
-      let content: Uint8Array;
-      let created = false;
-      if (exists && !flagStr.includes("w")) {
-        content = volume.readFileSync(p);
-      } else {
-        content = new Uint8Array(0);
-        if (isWrite || wantsCreat) {
-          const parent = p.substring(0, p.lastIndexOf("/")) || "/";
-          if (!volume.existsSync(parent)) {
-            volume.mkdirSync(parent, { recursive: true });
-          }
-          if (!exists) created = true;
-        }
-      }
-
-      const fd = fdCounter++;
-      // a read-only open reads the stored bytes in place (writes to the file
-      // replace them, never change them); writing through it copies first
-      const borrow = isReadOnly && !isWrite && exists;
-      openFiles.set(fd, {
-        filePath: p,
-        cursor: flagStr.includes("a") ? content.length : 0,
-        mode: flagStr,
-        data: borrow ? content : new Uint8Array(content),
-        createMode: created ? createMode : undefined,
-        borrowed: borrow ? content : undefined,
-      });
-      if (exists && flagStr.includes("w") && !flagStr.includes("a")) {
-        // truncate on open for 'w' — deferred until first persist so fsync
-        // semantics stay Node-like, but remember mode if caller set one.
-        if (mode !== undefined) {
-          openFiles.get(fd)!.createMode = createMode;
-        }
-      }
-      return fd;
-    },
-
-    closeSync(fd: number): void {
-      const entry = openFiles.get(fd);
-      if (!entry) return;
-      persistWritableFd(fd);
-      openFiles.delete(fd);
-    },
-
-    readSync(
-      fd: number,
-      buf: Buffer | Uint8Array,
-      off: number,
-      len: number,
-      pos: number | null,
-    ): number {
-      const entry = openFiles.get(fd);
-      if (!entry) {
-        const err = new Error("EBADF: bad file descriptor, read") as Error & {
-          code: string;
-          errno: number;
-        };
-        err.code = "EBADF";
-        err.errno = -9;
-        throw err;
-      }
-      const readAt = pos !== null ? pos : entry.cursor;
-      const count = Math.min(len, entry.data.length - readAt);
-      if (count <= 0) return 0;
-      copyBytes(buf, off, entry.data, readAt, count);
-      if (pos === null) entry.cursor += count;
-      return count;
-    },
-
-    writeSync(
-      fd: number,
-      buf: Buffer | Uint8Array | string,
-      off?: number,
-      len?: number,
-      pos?: number | null,
-    ): number {
-      const entry = openFiles.get(fd);
-      if (!entry) {
-        const err = new Error("EBADF: bad file descriptor, write") as Error & {
-          code: string;
-          errno: number;
-        };
-        err.code = "EBADF";
-        err.errno = -9;
-        throw err;
-      }
-
-      let bytes: Uint8Array;
-      if (typeof buf === "string") {
-        bytes = encoder.encode(buf);
-        off = 0;
-        len = bytes.length;
-      } else {
-        bytes = buf;
-        off = off ?? 0;
-        len = len ?? bytes.length - off;
-      }
-
-      const append = entry.mode.includes("a");
-      const writeAt = append ? entry.data.length : pos !== null && pos !== undefined ? pos : entry.cursor;
-      const endAt = writeAt + len;
-
-      extendFdData(entry, endAt);
-      copyBytes(entry.data, writeAt, bytes, off, len);
-
-      if (append || pos === null || pos === undefined) entry.cursor = endAt;
-      return len;
-    },
-
-    writevSync(fd: number, buffers: ArrayBufferView[], pos?: number | null): number {
-      let totalWritten = 0;
-      for (const buf of buffers) {
-        const u8 = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-        const n = bridge.writeSync(fd, u8 as unknown as Buffer, 0, u8.length, pos != null ? pos + totalWritten : undefined);
-        totalWritten += n;
-      }
-      return totalWritten;
-    },
-
-    ftruncateSync(fd: number, len: number = 0): void {
-      const entry = openFiles.get(fd);
-      if (!entry) {
-        const err = new Error(
-          "EBADF: bad file descriptor, ftruncate",
-        ) as Error & { code: string; errno: number };
-        err.code = "EBADF";
-        err.errno = -9;
-        throw err;
-      }
-      if (len < entry.data.length) {
-        entry.data = entry.data.slice(0, len);
-      } else if (len > entry.data.length) {
-        const bigger = new Uint8Array(len);
-        bigger.set(entry.data);
-        entry.data = bigger;
-      }
-    },
-
-    fsyncSync(fd: number): void {
-      const entry = openFiles.get(fd);
-      if (!entry) {
-        const err = new Error("EBADF: bad file descriptor, fsync") as Error & {
-          code: string;
-          errno: number;
-        };
-        err.code = "EBADF";
-        err.errno = -9;
-        throw err;
-      }
-      persistWritableFd(fd);
-    },
-    fdatasyncSync(fd: number): void {
-      const entry = openFiles.get(fd);
-      if (!entry) {
-        const err = new Error("EBADF: bad file descriptor, fdatasync") as Error & {
-          code: string;
-          errno: number;
-        };
-        err.code = "EBADF";
-        err.errno = -9;
-        throw err;
-      }
-      persistWritableFd(fd);
-    },
-
-    mkdtempSync(prefix: string): string {
-      const rand = Math.random().toString(36).substring(2, 8);
-      const dirPath = abs(`${prefix}${rand}`);
-      volume.mkdirSync(dirPath, { recursive: true });
-      return dirPath;
-    },
-
-    rmSync(
-      target: unknown,
-      opts?: RmOptions,
-    ): void {
-      rmWithRetry(() => {
-        const p = abs(target);
-        if (!volume.existsSync(p)) {
-          if (opts?.force) return;
-          throw makeSystemError("ENOENT", "rm", p);
-        }
-        const st = volume.statSync(p);
-        if (st.isDirectory()) {
-          if (opts?.recursive) {
-            volume.removeTreeSync(p);
-          } else {
-            throw makeSystemError("EISDIR", "rm", p);
-          }
-        } else {
-          volume.unlinkSync(p);
-        }
-      }, opts);
-    },
-    watch(
-      filename: unknown,
-      optsOrCb?: { persistent?: boolean; recursive?: boolean } | WatchCallback,
-      cb?: WatchCallback,
-    ): FileWatchHandle {
-      const p = abs(filename);
-      const inner = volume.watch(
-        p,
-        optsOrCb as { persistent?: boolean; recursive?: boolean },
-        cb,
-      );
-      // hold a Handle for the loop and wrap close() to release it. ref/unref
-      // mirror node's FSWatcher API so watcher.unref() lets the process exit
-      // without having to close the watcher first.
-      const elHandle = getRegistry().register("FSWatcher");
-      const origClose = inner.close?.bind(inner);
-      if (origClose) {
-        inner.close = () => {
-          origClose();
-          elHandle.close();
-        };
-      }
-      (inner as any).ref = () => {
-        elHandle.ref();
-        return inner;
-      };
-      (inner as any).unref = () => {
-        elHandle.unref();
-        return inner;
-      };
-      return inner;
-    },
-
-    watchFile(
-      filename: unknown,
-      optsOrListener?:
-        | { interval?: number; persistent?: boolean }
-        | ((curr: FileStat, prev: FileStat) => void),
-      listener?: (curr: FileStat, prev: FileStat) => void,
-    ): StatWatcher {
-      const p = abs(filename);
-      const opts =
-        typeof optsOrListener === "function" ? undefined : optsOrListener;
-      const cb =
-        typeof optsOrListener === "function" ? optsOrListener : listener;
-      const interval = opts?.interval ?? 5007;
-      let entry = watchFileMap.get(p);
-      if (!entry) {
-        const watcher = new StatWatcher();
-        entry = {
-          watcher,
-          listeners: new Set(),
-          interval,
-          prev: (() => {
-            try { return volume.statSync(p); } catch { return undefined; }
-          })(),
-        };
-        watchFileMap.set(p, entry);
-        watcher.start(p, opts?.persistent !== false, interval, () => {
-          const e = watchFileMap.get(p);
-          if (e) pollWatchFile(p, e);
-        });
-      }
-      if (cb) {
-        entry.listeners.add(cb);
-        entry.watcher.on("change", cb as (...args: unknown[]) => void);
-      }
-      return entry.watcher;
-    },
-
-    unwatchFile(
-      filename: unknown,
-      listener?: (curr: FileStat, prev: FileStat) => void,
-    ): void {
-      const p = abs(filename);
-      const entry = watchFileMap.get(p);
-      if (!entry) return;
-      if (listener) {
-        entry.listeners.delete(listener);
-        entry.watcher.removeListener("change", listener as (...args: unknown[]) => void);
-      } else {
-        entry.listeners.clear();
-        entry.watcher.removeAllListeners("change");
-      }
-      if (entry.listeners.size === 0) {
-        entry.watcher.stop();
-        watchFileMap.delete(p);
-      }
-    },
-    readFile(
-      target: unknown,
-      optsOrCb?:
-        | string
-        | { encoding?: string | null }
-        | ((err: Error | null, data?: Buffer | string) => void),
-      cb?: (err: Error | null, data?: Buffer | string) => void,
-    ): void {
-      const p = abs(target);
-      let actualCb: ((err: Error | null, data?: Buffer | string) => void) | undefined;
-      let enc: string | undefined;
-      if (typeof optsOrCb === "function") {
-        actualCb = optsOrCb as (err: Error | null, data?: Buffer | string) => void;
-      } else {
-        actualCb = cb;
-        if (typeof optsOrCb === "string") {
-          enc = optsOrCb;
-        } else if (optsOrCb && typeof optsOrCb === "object") {
-          enc = (optsOrCb as { encoding?: string | null }).encoding ?? undefined;
-        }
-      }
-      try {
-        const raw = volume.readFileSync(p);
-        const data = decodeBytes(raw, enc);
-        if (actualCb) deferCallback(() => actualCb(null, data));
-      } catch (e) {
-        if (actualCb) deferCallback(() => actualCb(e as Error));
-      }
-    },
-
-    writeFile(
-      target: unknown,
-      data: unknown,
-      optsOrCb?: unknown,
-      maybeCb?: (err: Error | null) => void,
-    ): void {
-      const cb = typeof optsOrCb === "function"
-        ? optsOrCb as (err: Error | null) => void
-        : maybeCb;
-      const opts = typeof optsOrCb === "object" && optsOrCb !== null
-        ? optsOrCb as WriteFileOptions
-        : typeof optsOrCb === "string"
-          ? { encoding: optsOrCb }
-          : undefined;
-      try {
-        bridge.writeFileSync(target as PathArg, data as any, opts);
-        if (cb) deferCallback(() => cb(null));
-      } catch (e) {
-        if (cb) deferCallback(() => cb(e as Error));
-      }
-    },
-
-    stat(
-      target: unknown,
-      optsOrCb?: unknown,
-      maybeCb?: (err: Error | null, stats?: FileStat) => void,
-    ): void {
-      const cb = typeof optsOrCb === "function"
-        ? optsOrCb as (err: Error | null, stats?: FileStat) => void
-        : maybeCb as (err: Error | null, stats?: FileStat) => void;
-      const opts = typeof optsOrCb === "object" && optsOrCb !== null
-        ? optsOrCb as StatOptions
-        : undefined;
-      try {
-        const st = runStat(() => volume.statSync(abs(target)), opts);
-        if (cb) deferCallback(() => cb(null, st));
-      } catch (e) {
-        if (cb) deferCallback(() => cb(e as Error));
-      }
-    },
-
-    lstat(
-      target: unknown,
-      optsOrCb?: unknown,
-      maybeCb?: (err: Error | null, stats?: FileStat) => void,
-    ): void {
-      const cb = typeof optsOrCb === "function"
-        ? optsOrCb as (err: Error | null, stats?: FileStat) => void
-        : maybeCb as (err: Error | null, stats?: FileStat) => void;
-      const opts = typeof optsOrCb === "object" && optsOrCb !== null
-        ? optsOrCb as StatOptions
-        : undefined;
-      try {
-        const st = runStat(() => volume.lstatSync(abs(target)), opts);
-        if (cb) deferCallback(() => cb(null, st));
-      } catch (e) {
-        if (cb) deferCallback(() => cb(e as Error));
-      }
-    },
-
-    readdir(
-      target: unknown,
-      optsOrCb?:
-        | { withFileTypes?: boolean; encoding?: string; recursive?: boolean }
-        | string
-        | ((err: Error | null, files?: string[] | Buffer[] | Dirent[]) => void),
-      cb?: (err: Error | null, files?: string[] | Buffer[] | Dirent[]) => void,
-    ): void {
-      const actualCb = typeof optsOrCb === "function" ? optsOrCb : cb;
-      const opts = typeof optsOrCb === "function"
-        ? undefined
-        : typeof optsOrCb === "string"
-          ? { encoding: optsOrCb }
-          : optsOrCb;
-      const p = abs(target);
-      // Must defer the callback. Metro's node crawler (and similar) pairs
-      // sync-looking readdir with async lstat and uses an activeCalls counter;
-      // a synchronous readdir callback can resolve the crawl with an empty
-      // file map before any lstat callbacks run.
-      try {
-        const files = readdirResult(p, opts);
-        if (actualCb) deferCallback(() => actualCb(null, files));
-      } catch (e) {
-        if (actualCb) deferCallback(() => actualCb(e as Error));
-      }
-    },
-
-    mkdir(
-      target: unknown,
-      optsOrCb?:
-        | { recursive?: boolean; mode?: number }
-        | ((err: Error | null, path?: string) => void),
-      cb?: (err: Error | null, path?: string) => void,
-    ): void {
-      const actualCb = typeof optsOrCb === "function" ? optsOrCb : cb;
-      const opts = typeof optsOrCb === "object" ? optsOrCb : undefined;
-      try {
-        const created = volume.mkdirSync(abs(target), opts);
-        if (actualCb) deferCallback(() => actualCb(null, created));
-      } catch (e) {
-        if (actualCb) deferCallback(() => actualCb(e as Error));
-      }
-    },
-
-    unlink(target: unknown, cb?: (err: Error | null) => void): void {
-      try {
-        volume.unlinkSync(abs(target));
-        if (cb) deferCallback(() => cb(null));
-      } catch (e) {
-        if (cb) deferCallback(() => cb(e as Error));
-      }
-    },
-
-    rmdir(target: unknown, optsOrCb?: unknown, maybeCb?: (err: Error | null) => void): void {
-      const cb = typeof optsOrCb === "function"
-        ? optsOrCb as (err: Error | null) => void
-        : maybeCb;
-      try {
-        volume.rmdirSync(abs(target));
-        if (cb) deferCallback(() => cb(null));
-      } catch (e) {
-        if (cb) deferCallback(() => cb(e as Error));
-      }
-    },
-
-    rename(oldPath: unknown, newPath: unknown, cb?: (err: Error | null) => void): void {
-      try {
-        volume.renameSync(abs(oldPath), abs(newPath));
-        if (cb) deferCallback(() => cb(null));
-      } catch (e) {
-        if (cb) deferCallback(() => cb(e as Error));
-      }
-    },
-
-    copyFile(src: unknown, dest: unknown, modeOrCb: unknown, maybeCb?: unknown): void {
-      const cb = typeof modeOrCb === "function" ? modeOrCb : maybeCb;
-      requireFunction(cb, "cb");
-      try {
-        bridge.copyFileSync(src as PathArg, dest as PathArg, typeof modeOrCb === "number" ? modeOrCb : 0);
-      } catch (e) {
-        deferCallback(() => cb(e));
-        return;
-      }
-      deferCallback(() => cb(null));
-    },
-
-    rm(target: unknown, optsOrCb: unknown, maybeCb?: unknown): void {
-      const cb = typeof optsOrCb === "function" ? optsOrCb : maybeCb;
-      requireFunction(cb, "cb");
-      // (retries, which wait, are in the promise form)
-      promisesApi.rm(target as PathArg, typeof optsOrCb === "object" ? optsOrCb as RmOptions : undefined).then(
-        () => deferCallback(() => cb(null)),
-        (e: unknown) => deferCallback(() => cb(e)),
-      );
-    },
-
-    realpath(
-      target: unknown,
-      optsOrCb?: unknown,
-      maybeCb?: (err: Error | null, resolved?: string) => void,
-    ): void {
-      const cb = typeof optsOrCb === "function"
-        ? optsOrCb as (err: Error | null, resolved?: string) => void
-        : maybeCb;
-      volume.realpath(abs(target), cb);
-    },
-
-    access(
-      target: unknown,
-      modeOrCb?: number | ((err: Error | null) => void),
-      cb?: (err: Error | null) => void,
-    ): void {
-      volume.access(abs(target), modeOrCb, cb);
-    },
-
-    appendFile(
-      target: unknown,
-      data: string | Uint8Array,
-      optsOrCb?: unknown,
-      maybeCb?: (err: Error | null) => void,
-    ): void {
-      const cb = typeof optsOrCb === "function"
-        ? optsOrCb as (err: Error | null) => void
-        : maybeCb;
-      try {
-        volume.appendFileSync(abs(target), data);
-        if (cb) deferCallback(() => cb(null));
-      } catch (e) {
-        if (cb) deferCallback(() => cb(e as Error));
-      }
-    },
-
-    symlink(
-      target: unknown,
-      path: unknown,
-      typeOrCb?: string | ((err: Error | null) => void),
-      cb?: (err: Error | null) => void,
-    ): void {
-      const actualCb = typeof typeOrCb === "function" ? typeOrCb : cb;
-      const type = typeof typeOrCb === "string" ? typeOrCb : undefined;
-      try {
-        volume.symlinkSync(symlinkTargetArg(target), abs(path), type);
-        if (actualCb) deferCallback(() => actualCb(null));
-      } catch (e) {
-        if (actualCb) deferCallback(() => actualCb(e as Error));
-      }
-    },
-
-    readlink(
-      target: unknown,
-      optsOrCb?: unknown,
-      maybeCb?: (err: Error | null, linkTarget?: string) => void,
-    ): void {
-      const cb = typeof optsOrCb === "function"
-        ? optsOrCb as (err: Error | null, linkTarget?: string) => void
-        : maybeCb;
-      try {
-        const result = volume.readlinkSync(abs(target));
-        if (cb) deferCallback(() => cb(null, result));
-      } catch (e) {
-        if (cb) deferCallback(() => cb(e as Error));
-      }
-    },
-
-    link(
-      existingPath: unknown,
-      newPath: unknown,
-      cb?: (err: Error | null) => void,
-    ): void {
-      try {
-        volume.linkSync(abs(existingPath), abs(newPath));
-        if (cb) deferCallback(() => cb(null));
-      } catch (e) {
-        if (cb) deferCallback(() => cb(e as Error));
-      }
-    },
-
-    chmod(
-      target: unknown,
-      mode: unknown,
-      cb?: (err: Error | null) => void,
-    ): void {
-      try {
-        volume.chmodSync(abs(target), mode as number);
-        if (cb) deferCallback(() => cb(null));
-      } catch (e) {
-        if (cb) deferCallback(() => cb(e as Error));
-      }
-    },
-
-    chown(
-      target: unknown,
-      uid: number,
-      gid: number,
-      cb?: (err: Error | null) => void,
-    ): void {
-      try {
-        volume.chownSync(abs(target), uid, gid);
-        if (cb) deferCallback(() => cb(null));
-      } catch (e) {
-        if (cb) deferCallback(() => cb(e as Error));
-      }
-    },
-
-    lchown(
-      target: unknown,
-      uid: number,
-      gid: number,
-      cb: (err: Error | null) => void,
-    ): void {
-      try {
-        volume.lchownSync(abs(target), uid, gid);
-        if (cb) deferCallback(() => cb(null));
-      } catch (error) {
-        if (cb) deferCallback(() => cb(error as Error));
-      }
-    },
-
-    utimes(
-      target: unknown,
-      atime: number | string | Date,
-      mtime: number | string | Date,
-      cb: (err: Error | null) => void,
-    ): void {
-      try {
-        volume.utimesSync(abs(target), atime as number | Date, mtime as number | Date);
-        if (cb) deferCallback(() => cb(null));
-      } catch (error) {
-        if (cb) deferCallback(() => cb(error as Error));
-      }
-    },
-
-    lutimes(
-      target: unknown,
-      atime: number | string | Date,
-      mtime: number | string | Date,
-      cb: (err: Error | null) => void,
-    ): void {
-      try {
-        volume.lutimesSync(abs(target), atime as number | Date, mtime as number | Date);
-        if (cb) deferCallback(() => cb(null));
-      } catch (error) {
-        if (cb) deferCallback(() => cb(error as Error));
-      }
-    },
-    open(
-      target: unknown,
-      flagsOrCb: string | number | ((err: Error | null, fd?: number) => void),
-      modeOrCb?: number | ((err: Error | null, fd?: number) => void),
-      cb?: (err: Error | null, fd?: number) => void,
-    ): void {
-      let flags: string | number = "r";
-      let mode: number | undefined;
-      let callback: (err: Error | null, fd?: number) => void;
-      if (typeof flagsOrCb === "function") {
-        callback = flagsOrCb;
-      } else {
-        flags = flagsOrCb;
-        if (typeof modeOrCb === "function") {
-          callback = modeOrCb;
-        } else {
-          mode = modeOrCb;
-          callback = cb!;
-        }
-      }
-      try {
-        const fd = bridge.openSync(abs(target), flags, mode);
-        if (callback) deferCallback(() => callback(null, fd));
-      } catch (e) {
-        if (callback) deferCallback(() => callback(e as Error));
-      }
-    },
-
-    close(fd: number, cb?: (err: Error | null) => void): void {
-      try {
-        bridge.closeSync(fd);
-        if (cb) deferCallback(() => cb(null));
-      } catch (e) {
-        if (cb) deferCallback(() => cb(e as Error));
-      }
-    },
-
-    read(
-      fd: number,
-      bufOrOpts:
-        | Buffer
-        | Uint8Array
-        | {
-            buffer: Buffer | Uint8Array;
-            offset?: number;
-            length?: number;
-            position?: number | null;
-          },
-      offsetOrCb?:
-        | number
-        | ((
-            err: Error | null,
-            bytesRead?: number,
-            buffer?: Buffer | Uint8Array,
-          ) => void),
-      length?: number,
-      position?: number | null,
-      cb?: (
-        err: Error | null,
-        bytesRead?: number,
-        buffer?: Buffer | Uint8Array,
-      ) => void,
-    ): void {
-      let buf: Buffer | Uint8Array;
-      let off: number;
-      let len: number;
-      let pos: number | null;
-      let callback: (
-        err: Error | null,
-        bytesRead?: number,
-        buffer?: Buffer | Uint8Array,
-      ) => void;
-
-      if (typeof offsetOrCb === "function") {
-        // read(fd, opts, cb) form
-        const opts = bufOrOpts as {
-          buffer: Buffer | Uint8Array;
-          offset?: number;
-          length?: number;
-          position?: number | null;
-        };
-        buf = opts.buffer;
-        off = opts.offset ?? 0;
-        len = opts.length ?? buf.length;
-        pos = opts.position ?? null;
-        callback = offsetOrCb;
-      } else {
-        buf = bufOrOpts as Buffer | Uint8Array;
-        off = (offsetOrCb as number) ?? 0;
-        len = length ?? buf.length;
-        pos = position ?? null;
-        callback = cb!;
-      }
-
-      try {
-        const n = bridge.readSync(fd, buf, off, len, pos);
-        if (callback) deferCallback(() => callback(null, n, buf));
-      } catch (e) {
-        if (callback) deferCallback(() => callback(e as Error, 0, buf));
-      }
+    copyFileSync(src: unknown, dest: unknown, mode?: number | null): void {
+      const from = abs(src, "src");
+      const to = abs(dest, "dest");
+      if (mode != null) requireInteger(mode, "mode", 0, 7);
+      volume.copyFileSync(from, to, mode ?? 0);
     },
 
-    write(
-      fd: number,
-      buf: Buffer | Uint8Array | string,
-      offsetOrCb?:
-        | number
-        | ((
-            err: Error | null,
-            written?: number,
-            buffer?: Buffer | Uint8Array | string,
-          ) => void),
-      lengthOrEnc?: number | string,
-      positionOrCb?:
-        | number
-        | null
-        | ((
-            err: Error | null,
-            written?: number,
-            buffer?: Buffer | Uint8Array | string,
-          ) => void),
-      cb?: (
-        err: Error | null,
-        written?: number,
-        buffer?: Buffer | Uint8Array | string,
-      ) => void,
-    ): void {
-      let callback: (
-        err: Error | null,
-        written?: number,
-        buffer?: Buffer | Uint8Array | string,
-      ) => void;
-      if (typeof offsetOrCb === "function") {
-        callback = offsetOrCb;
-        try {
-          const n = bridge.writeSync(fd, buf);
-          deferCallback(() => callback(null, n, buf));
-        } catch (e) {
-          deferCallback(() => callback(e as Error, 0, buf));
-        }
-        return;
-      }
-      if (typeof positionOrCb === "function") {
-        callback = positionOrCb;
-      } else {
-        callback = cb!;
-      }
-      try {
-        const off = typeof offsetOrCb === "number" ? offsetOrCb : undefined;
-        const len = typeof lengthOrEnc === "number" ? lengthOrEnc : undefined;
-        const pos = typeof positionOrCb === "number" ? positionOrCb : undefined;
-        const n = bridge.writeSync(fd, buf, off, len, pos);
-        if (callback) deferCallback(() => callback(null, n, buf));
-      } catch (e) {
-        if (callback) deferCallback(() => callback(e as Error, 0, buf));
-      }
-    },
-
-    writev(
-      fd: number,
-      buffers: ArrayBufferView[],
-      positionOrCb?:
-        | number
-        | null
-        | ((err: Error | null, bytesWritten?: number, buffers?: ArrayBufferView[]) => void),
-      cb?: (err: Error | null, bytesWritten?: number, buffers?: ArrayBufferView[]) => void,
-    ): void {
-      const callback = typeof positionOrCb === "function" ? positionOrCb : cb;
-      const pos = typeof positionOrCb === "number" ? positionOrCb : null;
-      try {
-        let totalWritten = 0;
-        for (const buf of buffers) {
-          const u8 = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-          const n = bridge.writeSync(fd, u8 as unknown as Buffer, 0, u8.length, pos !== null ? pos + totalWritten : undefined);
-          totalWritten += n;
-        }
-        if (callback) deferCallback(() => callback(null, totalWritten, buffers));
-      } catch (e) {
-        if (callback) deferCallback(() => callback(e as Error, 0, buffers));
-      }
-    },
-
-    fstat(fd: number, optsOrCb?: unknown, maybeCb?: (err: Error | null, stats?: FileStat) => void): void {
-      const cb = typeof optsOrCb === "function"
-        ? optsOrCb as (err: Error | null, stats?: FileStat) => void
-        : maybeCb;
-      const opts = typeof optsOrCb === "object" && optsOrCb !== null
-        ? optsOrCb as StatOptions
-        : undefined;
-      try {
-        const st = bridge.fstatSync(fd, opts);
-        if (cb) deferCallback(() => cb(null, st));
-      } catch (e) {
-        if (cb) deferCallback(() => cb(e as Error));
-      }
-    },
-
-    futimes(
-      fd: number,
-      atime: number | string | Date,
-      mtime: number | string | Date,
-      cb: (err: Error | null) => void,
-    ): void {
-      try {
-        setFdTimes(fd, atime, mtime);
-        if (cb) deferCallback(() => cb(null));
-      } catch (error) {
-        if (cb) deferCallback(() => cb(error as Error));
-      }
-    },
-
-    fchown(
-      fd: number,
-      uid: number,
-      gid: number,
-      cb: (err: Error | null) => void,
-    ): void {
-      try {
-        bridge.fchownSync(fd, uid, gid);
-        if (cb) deferCallback(() => cb(null));
-      } catch (e) {
-        if (cb) deferCallback(() => cb(e as Error));
-      }
-    },
-
-    fchmod(
-      fd: number,
-      mode: number,
-      cb: (err: Error | null) => void,
-    ): void {
-      try {
-        bridge.fchmodSync(fd, mode);
-        if (cb) deferCallback(() => cb(null));
-      } catch (e) {
-        if (cb) deferCallback(() => cb(e as Error));
-      }
-    },
-    Stats,
-    Dirent,
-    Dir,
-    // function constructor, not class -- graceful-fs calls fs$ReadStream.apply(this, args)
-    ReadStream: (() => {
-      function FsReadStream(this: FsReadStreamInstance, pathArg: unknown, options?: FsReadStreamOptions | string) {
-        if (!(this instanceof FsReadStream)) return new (FsReadStream as unknown as new (p: unknown, o?: unknown) => FsReadStreamInstance)(pathArg, options);
-        const self: FsReadStreamInstance = this;
-        const opts = typeof options === "string" ? { encoding: options } : (options ?? {});
-        Readable.call(self, { ...opts, autoDestroy: opts.autoClose !== false });
-        self.path = abs(pathArg);
-        self.fd = opts.fd ?? null;
-        self.flags = opts.flags ?? "r";
-        self.mode = opts.mode ?? 0o666;
-        self.autoClose = opts.autoClose !== false;
-        self.bytesRead = 0;
-        self._end = typeof opts.end === "number" ? opts.end : Infinity;
-        self._pos = typeof opts.start === "number" ? opts.start : 0;
-      }
-      FsReadStream.prototype = Object.create(Readable.prototype);
-      FsReadStream.prototype.constructor = FsReadStream;
-      FsReadStream.prototype.open = openFile;
-      FsReadStream.prototype._construct = openWithStream;
-
-      // (never inside the call, as with a real file: graceful-fs calls read()
-      // when the file is open, which would take the first chunk away)
-      FsReadStream.prototype._read = function (this: FsReadStreamInstance, size: number) {
-        queueMicrotask(() => {
-          if (!this.destroyed) readPiece(this, size);
-        });
-      };
-
-      function readPiece(stream: FsReadStreamInstance, size: number): void {
-        const { _end: end, _pos: pos } = stream;
-        const length = Math.min(size, end - pos + 1);
-        if (length <= 0) {
-          stream.push(null);
-          return;
-        }
-        const buffer = Buffer.alloc(length);
-        let count: number;
-        try {
-          count = bridge.readSync(stream.fd!, buffer, 0, length, pos);
-        } catch (error) {
-          stream.destroy(error as Error);
-          return;
-        }
-        stream._pos += count;
-        stream.bytesRead += count;
-        stream.push(count > 0 ? buffer.subarray(0, count) : null);
-      }
-
-      FsReadStream.prototype._destroy = closeWithStream;
-      Object.defineProperty(FsReadStream.prototype, "pending", waitsForFile);
-
-      FsReadStream.prototype.close = function (cb?: (err?: Error | null) => void) {
-        this.destroy();
-        if (cb) cb(null);
-      };
-
-      return FsReadStream as any;
-    })(),
-
-    // Function constructor: graceful-fs calls WriteStream.apply(this, args).
-    WriteStream: (() => {
-      function FsWriteStream(this: FsWriteStreamInstance, pathArg: unknown, options?: FsWriteStreamOptions | string) {
-        if (!(this instanceof FsWriteStream)) return new (FsWriteStream as unknown as FsBridge["WriteStream"])(pathArg, options);
-        const self = this;
-        const opts = typeof options === "string" ? { encoding: options } : (options ?? {});
-        Writable.call(self, { ...opts, defaultEncoding: opts.encoding, autoDestroy: opts.autoClose !== false });
-        self.path = abs(pathArg);
-        self.fd = opts.fd ?? null;
-        self.flags = opts.flags ?? "w";
-        self.mode = opts.mode ?? 0o666;
-        self.autoClose = opts.autoClose !== false;
-        self.bytesWritten = 0;
-        self.pos = opts.start;
-      }
-      FsWriteStream.prototype = Object.create(Writable.prototype);
-      FsWriteStream.prototype.constructor = FsWriteStream;
-      FsWriteStream.prototype.open = openFile;
-      FsWriteStream.prototype._construct = openWithStream;
-      FsWriteStream.prototype._write = function (this: FsWriteStreamInstance, chunk: Uint8Array | string, encoding: string, cb: (err?: Error | null) => void) {
-        let error: Error | null = null;
-        try {
-          const bytes = typeof chunk === "string" ? normalizeWriteData(chunk, encoding) : chunk;
-          const count = bridge.writeSync(this.fd!, bytes as Buffer, 0, bytes.length, this.pos ?? null);
-          this.bytesWritten += count;
-          if (this.pos !== undefined) this.pos += count;
-        } catch (err) {
-          error = err as Error;
-        }
-        // User callbacks run after write() returns and outside the I/O catch.
-        // A callback exception must never trigger a second invocation.
-        deferCallback(() => cb(error));
-      };
-      FsWriteStream.prototype._final = function (this: FsWriteStreamInstance, cb: (err?: Error | null) => void) {
-        let error: Error | null = null;
-        try {
-          const { fd } = this;
-          if (this.autoClose) {
-            this.fd = null;
-            bridge.closeSync(fd!);
-          } else bridge.fsyncSync(fd!);
-        } catch (err) {
-          error = err as Error;
-        }
-        deferCallback(() => cb(error));
-      };
-      FsWriteStream.prototype._destroy = closeWithStream;
-      Object.defineProperty(FsWriteStream.prototype, "pending", waitsForFile);
-      FsWriteStream.prototype.close = function (this: FsWriteStreamInstance, cb?: () => void) {
-        if (cb) {
-          if (this.closed) queueMicrotask(cb);
-          else this.once("close", cb);
-        }
-        // Explicit close also owns the descriptor when autoClose was disabled.
-        this.autoClose = true;
-        this._writableState.autoDestroy = true;
-        if (!this.writableEnded) this.end();
-        else if (this.writableFinished && !this.closed) this.destroy();
-      };
-      return FsWriteStream as unknown as FsBridge["WriteStream"];
-    })(),
-    createReadStream(
-      target: unknown,
-      opts?: FsReadStreamOptions | string,
-    ): Readable {
-      return new (bridge.ReadStream as any)(target, opts);
-    },
-
-    createWriteStream(target: unknown, opts?: FsWriteStreamOptions | string): FsWriteStreamInstance {
-      return new bridge.WriteStream(target, opts);
-    },
-    opendirSync(target: unknown, _opts?: unknown): Dir {
-      const p = abs(target);
-      const names = volume.readdirSync(p);
-      const entries = toDirents(p, names);
-      return new Dir(p, entries);
-    },
-
-    opendir(
-      target: unknown,
-      optsOrCb?: unknown | ((err: Error | null, dir?: Dir) => void),
-      cb?: (err: Error | null, dir?: Dir) => void,
-    ): void | Promise<Dir> {
-      const callback = typeof optsOrCb === "function" ? optsOrCb as (err: Error | null, dir?: Dir) => void : cb;
-      try {
-        const dir = bridge.opendirSync(target);
-        if (callback) {
-          queueMicrotask(() => callback(null, dir));
-          return;
-        }
-        return Promise.resolve(dir);
-      } catch (e) {
-        if (callback) {
-          queueMicrotask(() => callback(e as Error));
-          return;
-        }
-        return Promise.reject(e);
-      }
-    },
-    exists(target: unknown, cb: (exists: boolean) => void): void {
-      const result = volume.existsSync(abs(target));
-      deferCallback(() => cb(result));
-    },
-    lchmodSync(target: unknown, mode: number): void {
-      volume.lchmodSync(abs(target), mode);
-    },
-
-    lchmod(
-      target: unknown,
-      mode: number,
-      cb: (err: Error | null) => void,
-    ): void {
-      try {
-        volume.lchmodSync(abs(target), mode);
-        if (cb) deferCallback(() => cb(null));
-      } catch (e) {
-        if (cb) deferCallback(() => cb(e as Error));
-      }
-    },
-    fdatasync(fd: number, cb: (err: Error | null) => void): void {
-      try {
-        bridge.fdatasyncSync(fd);
-        if (cb) deferCallback(() => cb(null));
-      } catch (e) {
-        if (cb) deferCallback(() => cb(e as Error));
-      }
-    },
-
-    fsync(fd: number, cb: (err: Error | null) => void): void {
-      try {
-        bridge.fsyncSync(fd);
-        if (cb) deferCallback(() => cb(null));
-      } catch (e) {
-        if (cb) deferCallback(() => cb(e as Error));
-      }
-    },
-
-    ftruncate(
-      fd: number,
-      lenOrCb?: number | ((err: Error | null) => void),
-      cb?: (err: Error | null) => void,
-    ): void {
-      const callback = typeof lenOrCb === "function" ? lenOrCb : cb;
-      const len = typeof lenOrCb === "number" ? lenOrCb : 0;
-      try {
-        bridge.ftruncateSync(fd, len);
-        if (callback) deferCallback(() => callback(null));
-      } catch (e) {
-        if (callback) deferCallback(() => callback(e as Error));
-      }
-    },
-
-    truncate(
-      target: unknown,
-      lenOrCb?: number | ((err: Error | null) => void),
-      cb?: (err: Error | null) => void,
-    ): void {
-      const callback = typeof lenOrCb === "function" ? lenOrCb : cb;
-      const len = typeof lenOrCb === "number" ? lenOrCb : 0;
-      try {
-        volume.truncateSync(abs(target), len);
-        if (callback) deferCallback(() => callback(null));
-      } catch (e) {
-        if (callback) deferCallback(() => callback(e as Error));
-      }
-    },
-
-    mkdtemp(
-      prefix: string,
-      optsOrCb?: unknown | ((err: Error | null, folder?: string) => void),
-      cb?: (err: Error | null, folder?: string) => void,
-    ): void {
-      const callback = typeof optsOrCb === "function"
-        ? optsOrCb as (err: Error | null, folder?: string) => void
-        : cb;
-      try {
-        const result = bridge.mkdtempSync(prefix);
-        if (callback) deferCallback(() => callback(null, result));
-      } catch (e) {
-        if (callback) deferCallback(() => callback(e as Error));
-      }
-    },
-    readvSync(fd: number, buffers: ArrayBufferView[], pos?: number | null): number {
-      let totalRead = 0;
-      for (const buf of buffers) {
-        const u8 = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-        const n = bridge.readSync(
-          fd,
-          u8 as unknown as Buffer,
-          0,
-          u8.length,
-          pos != null ? pos + totalRead : null,
-        );
-        totalRead += n;
-        if (n < u8.length) break; // short read — EOF
-      }
-      return totalRead;
-    },
-
-    readv(
-      fd: number,
-      buffers: ArrayBufferView[],
-      positionOrCb?:
-        | number
-        | null
-        | ((err: Error | null, bytesRead?: number, buffers?: ArrayBufferView[]) => void),
-      cb?: (err: Error | null, bytesRead?: number, buffers?: ArrayBufferView[]) => void,
-    ): void {
-      const callback = typeof positionOrCb === "function" ? positionOrCb : cb;
-      const pos = typeof positionOrCb === "number" ? positionOrCb : null;
-      try {
-        const n = bridge.readvSync(fd, buffers, pos);
-        if (callback) deferCallback(() => callback(null, n, buffers));
-      } catch (e) {
-        if (callback) deferCallback(() => callback(e as Error, 0, buffers));
-      }
-    },
     cpSync(
       src: unknown,
       dest: unknown,
       opts?: CpOptions,
     ): void {
-      const srcPath = abs(src);
-      const destPath = abs(dest);
+      const srcPath = abs(src, "src");
+      const destPath = abs(dest, "dest");
       if (opts?.filter && !opts.filter(srcPath, destPath)) return;
 
       const dereference = opts?.dereference === true;
@@ -3221,76 +1230,466 @@ export function buildFileSystemBridge(
       }
     },
 
-    cp(
-      src: unknown,
-      dest: unknown,
-      optsOrCb?: CpOptions | ((err: Error | null) => void),
-      cb?: (err: Error | null) => void,
-    ): void {
-      const callback = typeof optsOrCb === "function" ? optsOrCb : cb;
-      const opts = typeof optsOrCb === "object" ? optsOrCb : undefined;
-      try {
-        bridge.cpSync(src, dest, opts);
-        if (callback) deferCallback(() => callback(null));
-      } catch (e) {
-        if (callback) deferCallback(() => callback(e as Error));
-      }
-    },
-    statfsSync(_target: unknown, _opts?: unknown): StatFs {
-      return new StatFs();
+    linkSync(existingPath: unknown, newPath: unknown): void {
+      volume.linkSync(abs(existingPath, "existingPath"), abs(newPath, "newPath"));
     },
 
-    statfs(
-      target: unknown,
-      optsOrCb?: unknown | ((err: Error | null, stats?: StatFs) => void),
-      cb?: (err: Error | null, stats?: StatFs) => void,
-    ): void {
-      const callback = typeof optsOrCb === "function"
-        ? optsOrCb as (err: Error | null, stats?: StatFs) => void
-        : cb;
-      const result = new StatFs();
-      if (callback) deferCallback(() => callback(null, result));
+    symlinkSync(target: unknown, path: unknown, type?: string): void {
+      if (type != null && !SYMLINK_TYPES.includes(type)) {
+        const message = `Symlink type must be one of "dir", "file", or "junction". Received "${type}"`;
+        throw nodeError(Error, "ERR_FS_INVALID_SYMLINK_TYPE", message);
+      }
+      // (a relative target stays as it is)
+      volume.symlinkSync(resolvePath(target, undefined, "target"), abs(path), type ?? undefined);
     },
-    globSync(
-      pattern: string | string[],
-      opts?: GlobOptions,
-    ): string[] | Dirent[] {
-      return matchGlob(pattern, opts);
+
+    readlinkSync(target: unknown, options?: unknown): string | Buffer {
+      const { encoding } = toFileOptions(options);
+      return encodeReaddirNames([volume.readlinkSync(abs(target))], encoding ?? undefined)[0];
+    },
+
+    realpathSync(target: unknown, options?: unknown): string | Buffer {
+      const { encoding } = toFileOptions(options);
+      return encodeReaddirNames([volume.realpathSync(abs(target))], encoding ?? undefined)[0];
+    },
+
+    chmodSync(target: unknown, mode: number | string): void {
+      volume.chmodSync(abs(target), parseFileMode(mode));
+    },
+
+    lchmodSync(target: unknown, mode: number | string): void {
+      volume.lchmodSync(abs(target), parseFileMode(mode));
+    },
+
+    chownSync(target: unknown, uid: unknown, gid: unknown): void {
+      const path = abs(target);
+      volume.chownSync(path, ...toOwner(uid, gid, () => volume.statSync(path)));
+    },
+
+    lchownSync(target: unknown, uid: unknown, gid: unknown): void {
+      const path = abs(target);
+      volume.lchownSync(path, ...toOwner(uid, gid, () => volume.lstatSync(path)));
+    },
+
+    utimesSync(target: unknown, atime: unknown, mtime: unknown): void {
+      volume.utimesSync(abs(target), parseFileTime(atime, "atime"), parseFileTime(mtime, "mtime"));
+    },
+
+    lutimesSync(target: unknown, atime: unknown, mtime: unknown): void {
+      volume.lutimesSync(abs(target), parseFileTime(atime, "atime"), parseFileTime(mtime, "mtime"));
+    },
+
+    truncateSync(target: unknown, length: unknown = 0): void {
+      if (isDescriptor(target)) files.truncate(target, requireLength(length));
+      else volume.truncateSync(abs(target), requireLength(length));
+    },
+
+    // ---- Open files ----
+
+    openSync(target: unknown, flags?: string | number | null, mode?: number | string): number {
+      return files.open(abs(target), parseOpenFlags(flags), parseFileMode(mode, "mode", DEFAULT_MODE));
+    },
+
+    closeSync(fd: unknown): void {
+      requireDescriptor(fd);
+      files.close(fd);
+    },
+
+    readSync(fd: unknown, buffer: unknown, ...rest: unknown[]): number {
+      requireDescriptor(fd);
+      const [offset, length, position] = rest;
+      const { bytes, position: at } = rest.length <= 1 || typeof offset === "object"
+        ? toReadWith(offset, buffer ?? null)
+        : toRead(buffer, offset, length, position);
+      return bytes.length && files.read(fd, bytes, at);
+    },
+
+    readvSync(fd: unknown, buffers: unknown, position?: unknown): number {
+      requireDescriptor(fd);
+      requireBuffers(buffers);
+      return files.readMany(fd, toBytes(buffers), somewhere(position));
+    },
+
+    writeSync(fd: unknown, data: unknown, offset?: unknown, length?: unknown, position?: unknown): number {
+      requireDescriptor(fd);
+      const { bytes, position: at } = toWrite(data, offset, length, position);
+      return files.write(fd, bytes, at);
+    },
+
+    writevSync(fd: unknown, buffers: unknown, position?: unknown): number {
+      requireDescriptor(fd);
+      requireBuffers(buffers);
+      return files.writeMany(fd, toBytes(buffers), somewhere(position));
+    },
+
+    fstatSync(fd: unknown, opts?: StatOptions): FileStat | undefined {
+      requireDescriptor(fd);
+      return runStat(() => files.stat(fd), opts);
+    },
+
+    ftruncateSync(fd: unknown, length: unknown = 0): void {
+      requireDescriptor(fd);
+      files.truncate(fd, requireLength(length));
+    },
+
+    fsyncSync(fd: unknown): void {
+      requireDescriptor(fd);
+      files.sync(fd);
+    },
+
+    fdatasyncSync(fd: unknown): void {
+      requireDescriptor(fd);
+      files.sync(fd, "fdatasync");
+    },
+
+    fchmodSync(fd: unknown, mode: number | string): void {
+      requireDescriptor(fd);
+      files.change(fd, { mode: parseFileMode(mode) }, "fchmod");
+    },
+
+    fchownSync(fd: unknown, uid: unknown, gid: unknown): void {
+      requireDescriptor(fd);
+      files.change(fd, { uid: parseOwner(uid, "uid"), gid: parseOwner(gid, "gid") }, "fchown");
+    },
+
+    futimesSync(fd: unknown, atime: unknown, mtime: unknown): void {
+      requireDescriptor(fd);
+      const change = { atimeMs: parseFileTime(atime, "atime") * 1000, mtimeMs: parseFileTime(mtime, "mtime") * 1000 };
+      files.change(fd, change, "futimes");
+    },
+
+    // ---- With a callback that gets more than one result ----
+
+    // (fd, buffer, offset, length, position, callback), (fd, buffer, options, callback),
+    // (fd, options, callback) or (fd, buffer, callback) or (fd, callback)
+    read(fd: unknown, ...args: unknown[]): void {
+      requireDescriptor(fd);
+      const callback = args.length <= 3 ? args.pop() : args[4];
+      requireFunction(callback, "cb");
+      const [first, offset, length, position] = args;
+      let transfer: Transfer & { buffer: unknown };
+      if (args.length > 3) transfer = { ...toRead(first, offset, length, position), buffer: first };
+      else if (args.length === 2 || isView(first)) transfer = toReadWith(offset, first ?? null);
+      else transfer = toReadWith(first);
+      const { bytes, buffer, position: at } = transfer;
+      answer(callback, () => [bytes.length && files.read(fd, bytes, at), buffer], [0, buffer]);
+    },
+
+    readv(fd: unknown, buffers: unknown, ...args: unknown[]): void {
+      requireDescriptor(fd);
+      requireBuffers(buffers);
+      const callback = args.find((arg) => typeof arg === "function") ?? args[0];
+      answer(callback, () => [files.readMany(fd, toBytes(buffers), somewhere(args[0])), buffers], [0, buffers]);
+    },
+
+    // (fd, buffer, offset?, length?, position?, callback), (fd, buffer, options, callback)
+    // or (fd, text, position?, encoding?, callback)
+    write(fd: unknown, data: unknown, ...args: unknown[]): void {
+      requireDescriptor(fd);
+      const at = args.findIndex((arg) => typeof arg === "function");
+      const callback = at < 0 ? [...args].reverse().find(Boolean) : args[at];
+      if (isView(data)) requireFunction(callback, "cb");
+      const [offset, length, position] = at < 0 ? args : args.slice(0, at);
+      const transfer = toWrite(data, offset, length, position);
+      answer(callback, () => [files.write(fd, transfer.bytes, transfer.position), data], [0, data]);
+    },
+
+    writev(fd: unknown, buffers: unknown, ...args: unknown[]): void {
+      requireDescriptor(fd);
+      requireBuffers(buffers);
+      const callback = args.find((arg) => typeof arg === "function") ?? args[0];
+      answer(callback, () => [files.writeMany(fd, toBytes(buffers), somewhere(args[0])), buffers], [0, buffers]);
+    },
+
+    // ---- Other callbacks ----
+
+    exists(target: unknown, callback: unknown): void {
+      requireFunction(callback, "cb");
+      const result = bridge.existsSync(target as PathArg);
+      deferCallback(() => callback(result));
+    },
+
+    watch(
+      filename: unknown,
+      optsOrCb?: { persistent?: boolean; recursive?: boolean } | WatchCallback,
+      cb?: WatchCallback,
+    ): FileWatchHandle {
+      const p = abs(filename, "filename");
+      const inner = volume.watch(
+        p,
+        optsOrCb as { persistent?: boolean; recursive?: boolean },
+        cb,
+      );
+      // hold a Handle for the loop and wrap close() to release it. ref/unref
+      // mirror node's FSWatcher API so watcher.unref() lets the process exit
+      // without having to close the watcher first.
+      const elHandle = getRegistry().register("FSWatcher");
+      const origClose = inner.close?.bind(inner);
+      if (origClose) {
+        inner.close = () => {
+          origClose();
+          elHandle.close();
+        };
+      }
+      (inner as any).ref = () => {
+        elHandle.ref();
+        return inner;
+      };
+      (inner as any).unref = () => {
+        elHandle.unref();
+        return inner;
+      };
+      return inner;
+    },
+
+    watchFile(
+      filename: unknown,
+      optsOrListener?:
+        | { interval?: number; persistent?: boolean }
+        | ((curr: FileStat, prev: FileStat) => void),
+      listener?: (curr: FileStat, prev: FileStat) => void,
+    ): StatWatcher {
+      const p = abs(filename, "filename");
+      const opts =
+        typeof optsOrListener === "function" ? undefined : optsOrListener;
+      const cb =
+        typeof optsOrListener === "function" ? optsOrListener : listener;
+      const interval = opts?.interval ?? 5007;
+      let entry = watchFileMap.get(p);
+      if (!entry) {
+        const watcher = new StatWatcher();
+        entry = {
+          watcher,
+          listeners: new Set(),
+          interval,
+          prev: (() => {
+            try { return volume.statSync(p); } catch { return undefined; }
+          })(),
+        };
+        watchFileMap.set(p, entry);
+        watcher.start(p, opts?.persistent !== false, interval, () => {
+          const e = watchFileMap.get(p);
+          if (e) pollWatchFile(p, e);
+        });
+      }
+      if (cb) {
+        entry.listeners.add(cb);
+        entry.watcher.on("change", cb as (...args: unknown[]) => void);
+      }
+      return entry.watcher;
+    },
+
+    unwatchFile(
+      filename: unknown,
+      listener?: (curr: FileStat, prev: FileStat) => void,
+    ): void {
+      const p = abs(filename, "filename");
+      const entry = watchFileMap.get(p);
+      if (!entry) return;
+      if (listener) {
+        entry.listeners.delete(listener);
+        entry.watcher.removeListener("change", listener as (...args: unknown[]) => void);
+      } else {
+        entry.listeners.clear();
+        entry.watcher.removeAllListeners("change");
+      }
+      if (entry.listeners.size === 0) {
+        entry.watcher.stop();
+        watchFileMap.delete(p);
+      }
+    },
+
+    // ---- Classes ----
+
+    Stats,
+    Dirent,
+    Dir,
+    StatFs: StatFs as any,
+    StatWatcher: StatWatcher as any,
+
+    // (functions and not methods: there are programs that use `new`)
+    createReadStream: function (target: unknown, options?: ReadStreamOptions | string): ReadStream {
+      return new bridge.ReadStream(target, options);
+    },
+
+    createWriteStream: function (target: unknown, options?: WriteStreamOptions | string): WriteStream {
+      return new bridge.WriteStream(target, options);
+    },
+
+    openAsBlob(target: unknown, options?: { type?: string }): Promise<Blob> {
+      return promised(() => new Blob([new Uint8Array(volume.readFileSync(abs(target)))], { type: options?.type || "" }));
+    },
+
+    _toUnixTimestamp: (time: unknown, name?: string): number => parseFileTime(time, name),
+
+    constants: fsConst,
+    F_OK: fsConst.F_OK,
+    R_OK: fsConst.R_OK,
+    W_OK: fsConst.W_OK,
+    X_OK: fsConst.X_OK,
+  } as unknown as FsBridge;
+
+  const streams = createFileStreams(bridge as unknown as FileOperations, (path) => {
+    const resolved = abs(path);
+    return typeof path === "string" || path instanceof Uint8Array ? path : resolved;
+  });
+  Object.assign(bridge, streams, { FileReadStream: streams.ReadStream, FileWriteStream: streams.WriteStream });
+  const handleAccess: FileAccess = {
+    files,
+    get ReadStream() {
+      return bridge.ReadStream as any;
+    },
+    get WriteStream() {
+      return bridge.WriteStream as any;
+    },
+  };
+
+  // ---- Promises ----
+
+  function writePromise(target: unknown, data: unknown, options: unknown, flag: "w" | "a"): Promise<void> {
+    if (target instanceof FileHandle) return target.writeFile(data, options as FileOptions);
+    if (!isIterable(data)) return promised(() => writeWhole(target, data, options, flag), options);
+    return (async () => {
+      const { mode, flag: given } = toFileOptions(options);
+      const handle = new FileHandle(handleAccess, bridge.openSync(target as PathArg, given || flag, mode));
+      try {
+        await handle.writeFile(data, options as FileOptions);
+      } finally {
+        await handle.close();
+      }
+    })();
+  }
+
+  const promisesApi = {
+    readFile(target: unknown, options?: unknown): Promise<Buffer | string> {
+      if (target instanceof FileHandle) return target.readFile(options as FileOptions);
+      const readStored = (path: string) => {
+        const raw = volume.readFileSync(path);
+        if (path.endsWith(".wasm")) precompileWasm(raw);
+        return raw;
+      };
+      return promised(() => readWhole(target, options, readStored), options);
+    },
+
+    writeFile(target: unknown, data: unknown, options?: unknown): Promise<void> {
+      return writePromise(target, data, options, "w");
+    },
+
+    appendFile(target: unknown, data: unknown, options?: unknown): Promise<void> {
+      return writePromise(target, data, options, "a");
+    },
+
+    open(target: unknown, flags?: string | number, mode?: number | string): Promise<FileHandle> {
+      return promised(() => new FileHandle(handleAccess, bridge.openSync(target as PathArg, flags, mode)));
     },
 
     glob(
       pattern: string | string[],
-      optsOrCb?:
-        | GlobOptions
-        | ((err: Error | null, matches?: string[] | Dirent[]) => void),
-      cb?: (err: Error | null, matches?: string[] | Dirent[]) => void,
-    ): void {
-      const callback = typeof optsOrCb === "function" ? optsOrCb : cb;
-      const opts = typeof optsOrCb === "object" ? optsOrCb : undefined;
-      try {
-        const result = bridge.globSync(pattern, opts);
-        if (callback) deferCallback(() => callback(null, result));
-      } catch (e) {
-        if (callback) deferCallback(() => callback(e as Error));
-      }
+      opts?: GlobOptions,
+    ): AsyncIterable<string | Dirent> {
+      const matched = matchGlob(pattern, opts) as Array<string | Dirent>;
+      return {
+        [Symbol.asyncIterator]() {
+          let i = 0;
+          return {
+            next() {
+              if (i < matched.length) {
+                return settledResolve({ value: matched[i++], done: false as const });
+              }
+              return settledResolve({ value: undefined as never, done: true as const });
+            },
+          };
+        },
+      };
     },
-    openAsBlob(target: unknown, _opts?: { type?: string }): Promise<Blob> {
-      try {
-        const p = abs(target);
-        const data = volume.readFileSync(p);
-        const type = _opts?.type || "";
-        const copy = new Uint8Array(data).buffer;
-        return Promise.resolve(new Blob([copy], { type }));
-      } catch (e) {
-        return Promise.reject(e);
-      }
-    },
-    StatFs: StatFs as any,
-    StatWatcher: StatWatcher as any,
 
-    promises: promisesApi,
+    watch(
+      filename: unknown,
+      opts?: { persistent?: boolean; recursive?: boolean; signal?: AbortSignal },
+    ): AsyncIterable<{ eventType: string; filename: string | null }> {
+      const p = abs(filename, "filename");
+      const events: { eventType: string; filename: string | null }[] = [];
+      let resolve: (() => void) | null = null;
+      let closed = false;
+
+      const handle = volume.watch(p, { persistent: opts?.persistent, recursive: opts?.recursive }, (event, name) => {
+        events.push({ eventType: event, filename: name });
+        if (resolve) { resolve(); resolve = null; }
+      });
+
+      // keeps the loop alive while the iterator is open. abort/return releases
+      const elHandle = getRegistry().register("FSWatcher");
+      const releaseAll = () => {
+        if (closed) return;
+        closed = true;
+        handle.close();
+        elHandle.close();
+      };
+
+      if (opts?.signal) {
+        opts.signal.addEventListener("abort", () => { releaseAll(); if (resolve) { resolve(); resolve = null; } }, { once: true });
+      }
+
+      return {
+        [Symbol.asyncIterator]() {
+          return {
+            next(): Promise<IteratorResult<{ eventType: string; filename: string | null }>> {
+              if (events.length > 0) {
+                return settledResolve({ value: events.shift()!, done: false });
+              }
+              if (closed) return settledResolve({ value: undefined as any, done: true });
+              return new Promise<IteratorResult<{ eventType: string; filename: string | null }>>((res) => {
+                resolve = () => {
+                  if (events.length > 0) res({ value: events.shift()!, done: false });
+                  else res({ value: undefined as any, done: true });
+                };
+              });
+            },
+            return(): Promise<IteratorResult<{ eventType: string; filename: string | null }>> {
+              releaseAll();
+              return settledResolve({ value: undefined as any, done: true });
+            },
+          };
+        },
+      };
+    },
+
     constants: fsConst,
-  } as FsBridge;
+  } as unknown as FsPromisesShape;
+  bridge.promises = promisesApi;
+
+  // fs.stat() and fs.promises.stat() do what fs.statSync() does
+  const sync = { ...bridge } as unknown as Record<string, AnyFunction>;
+  for (const name of [
+    "access", "chmod", "chown", "copyFile", "cp", "lchmod", "lchown", "link", "lstat", "lutimes", "mkdir", "mkdtemp",
+    "opendir", "readdir", "readlink", "realpath", "rename", "rm", "rmdir", "stat", "statfs", "symlink", "truncate",
+    "unlink", "utimes",
+  ]) {
+    const run = sync[`${name}Sync`];
+    // (only the synchronous forms can do without the file)
+    const work: AnyFunction = name.endsWith("stat") ? (target, options) => run(target, { bigint: options?.bigint }) : run;
+    addFunction(bridge, name, callbackForm(work));
+    addFunction(promisesApi, name, (...args) => promised(() => work(...args)));
+  }
+  for (const name of [
+    "appendFile", "fchmod", "fchown", "fdatasync", "fstat", "fsync", "ftruncate", "futimes", "glob", "open",
+    "readFile", "writeFile",
+  ]) {
+    addFunction(bridge, name, callbackForm(sync[`${name}Sync`]));
+  }
+  const close = callbackForm(sync.closeSync);
+  addFunction(bridge, "close", (fd, callback = rethrow) => close(fd, callback));
+  addFunction(bridge.realpathSync, "native", (...args) => sync.realpathSync(...args));
+  addFunction(bridge.realpath, "native", callbackForm(sync.realpathSync));
+
+  // what util.promisify() makes of those with more than one result
+  nameResults(bridge.read, ["bytesRead", "buffer"]);
+  nameResults(bridge.readv, ["bytesRead", "buffers"]);
+  nameResults(bridge.write, ["bytesWritten", "buffer"]);
+  nameResults(bridge.writev, ["bytesWritten", "buffer"]);
+  Object.defineProperty(bridge.exists, Symbol.for("nodejs.util.promisify.custom"), {
+    value: (target: unknown) => new Promise((resolve) => bridge.exists(target, resolve)),
+  });
 
   // for the main thread's fs proxy (helpers/napi-wasm-worker handleFsProxy):
   // answers it copies straight into the shared reply buffer
@@ -3298,18 +1697,8 @@ export function buildFileSystemBridge(
     value: { readStoredBytes },
     enumerable: false,
   });
-
-  Object.assign(bridge, {
-    FileReadStream: bridge.ReadStream,
-    FileWriteStream: bridge.WriteStream,
-    F_OK: fsConst.F_OK,
-    R_OK: fsConst.R_OK,
-    W_OK: fsConst.W_OK,
-    X_OK: fsConst.X_OK,
-  });
   nameClasses(bridge);
   return bridge;
 }
-
 
 export default buildFileSystemBridge;
