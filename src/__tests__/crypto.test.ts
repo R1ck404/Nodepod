@@ -9,7 +9,9 @@ import {
   getCiphers,
   getDiffieHellman,
   pbkdf2Sync,
+  randomBytes,
   randomFill,
+  randomFillSync,
   scryptSync,
   timingSafeEqual,
 } from "../polyfills/crypto";
@@ -134,6 +136,25 @@ describe("crypto API fidelity", () => {
     expect([...buf.subarray(0, 4)]).toEqual([0, 0, 0, 0]);
     // Filled region should almost certainly be non-zero for 4 random bytes
     expect(buf.subarray(4).some((b) => b !== 0)).toBe(true);
+  });
+
+  it("randomBytes returns more than getRandomValues' 64 KB per call", () => {
+    const buf = randomBytes(1 << 20);
+    expect(buf.length).toBe(1 << 20);
+    // The last 64 KB piece is filled too.
+    expect(buf.subarray(buf.length - 1024).some((b) => b !== 0)).toBe(true);
+  });
+
+  it("randomFillSync fills a 1 MB buffer, and a range past 64 KB", () => {
+    const buf = Buffer.alloc(1 << 20, 0);
+    expect(randomFillSync(buf)).toBe(buf);
+    expect(buf.subarray(buf.length - 1024).some((b) => b !== 0)).toBe(true);
+
+    const part = Buffer.alloc(200_000, 0);
+    randomFillSync(part, 10, 150_000);
+    expect([...part.subarray(0, 10)]).toEqual(new Array(10).fill(0));
+    expect(part.subarray(150_010).every((b) => b === 0)).toBe(true);
+    expect(part.subarray(149_000, 150_010).some((b) => b !== 0)).toBe(true);
   });
 
   it("scryptSync matches Node vector (password/NaCl, N=1024,r=8,p=16)", () => {

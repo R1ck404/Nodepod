@@ -93,10 +93,29 @@ function toUpdateChunk(input: string | Buffer | Uint8Array, enc?: string): Buffe
   return Buffer.from(input);
 }
 
+// Browsers give at most 65,536 bytes per getRandomValues call, and refuse a
+// view on a SharedArrayBuffer; Node's randomBytes and randomFillSync take any size.
+const MAX_RANDOM_BYTES = 65_536;
+
+function fillRandom(view: Uint8Array): void {
+  const shared =
+    typeof SharedArrayBuffer !== "undefined" && view.buffer instanceof SharedArrayBuffer;
+  for (let offset = 0; offset < view.length; offset += MAX_RANDOM_BYTES) {
+    const piece = view.subarray(offset, offset + MAX_RANDOM_BYTES);
+    if (shared) {
+      const tmp = new Uint8Array(piece.length);
+      crypto.getRandomValues(tmp);
+      piece.set(tmp);
+    } else {
+      crypto.getRandomValues(piece);
+    }
+  }
+}
+
 export function randomBytes(count: number): Buffer {
   const arr = new Uint8Array(count);
-  crypto.getRandomValues(arr);
-  return Buffer.from(arr);
+  fillRandom(arr);
+  return Buffer.from(arr.buffer, 0, count);
 }
 
 export function randomFillSync(
@@ -112,7 +131,7 @@ export function randomFillSync(
     );
   }
   const view = new Uint8Array(target.buffer, target.byteOffset + off, len);
-  crypto.getRandomValues(view);
+  fillRandom(view);
   return target;
 }
 
