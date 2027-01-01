@@ -12,6 +12,8 @@ import { installWasmWorkLifetime } from "../helpers/event-loop.js";
 import { decodeTransfer, encodeTransfer } from "../polyfills/worker_threads.js";
 import { ScriptEngine, setChildProcessPolyfill } from "../script-engine.js";
 import {
+  canFetchWasmBytesSync,
+  fetchWasmBytesSync,
   setSqliteHostBridge,
   warmSqliteEngine,
   WASM_CACHE_PATH,
@@ -84,10 +86,37 @@ const SQLITE_SAB_OK = 1;
 const SQLITE_SAB_FAIL = 2;
 const SQLITE_LOAD_TIMEOUT_MS = 30_000;
 
-function installSqliteHostBridge(): boolean {
-  if (typeof SharedArrayBuffer === "undefined" || !_volume) {
+function cacheSqliteWasm(bytes: Uint8Array): void {
+  const parent = WASM_CACHE_PATH.substring(0, WASM_CACHE_PATH.lastIndexOf("/"));
+  if (parent && parent !== "/" && !_volume!.existsSync(parent)) {
+    _volume!.mkdirSync(parent, { recursive: true });
+  }
+  _volume!.writeCacheSync(WASM_CACHE_PATH, bytes);
+}
+
+/**
+ * Lets a cold DatabaseSync get the wasm while it waits: from the main thread
+ * ("host"), or with a blocking request of its own ("request"). Null when
+ * neither can work.
+ */
+function installSqliteHostBridge(): "host" | "request" | null {
+  if (!_volume) {
     setSqliteHostBridge(null);
-    return false;
+    return null;
+  }
+  if (typeof SharedArrayBuffer === "undefined") {
+    // no way to wait for the main thread (the page isn't cross-origin
+    // isolated), but a worker may make a blocking request of its own
+    if (!canFetchWasmBytesSync()) {
+      setSqliteHostBridge(null);
+      return null;
+    }
+    setSqliteHostBridge({
+      ensureWasmCached() {
+        cacheSqliteWasm(fetchWasmBytesSync());
+      },
+    });
+    return "request";
   }
   setSqliteHostBridge({
     ensureWasmCached() {
@@ -113,19 +142,11 @@ function installSqliteHostBridge(): boolean {
       }
       const byteLength = Atomics.load(ctrl, 1);
       if (byteLength > 0) {
-        const bytes = new Uint8Array(sab, WASM_SAB_HEADER_BYTES, byteLength);
-        const parent = WASM_CACHE_PATH.substring(
-          0,
-          WASM_CACHE_PATH.lastIndexOf("/"),
-        );
-        if (parent && parent !== "/" && !_volume!.existsSync(parent)) {
-          _volume!.mkdirSync(parent, { recursive: true });
-        }
-        _volume!.writeCacheSync(WASM_CACHE_PATH, bytes.slice());
+        cacheSqliteWasm(new Uint8Array(sab, WASM_SAB_HEADER_BYTES, byteLength).slice());
       }
     },
   });
-  return true;
+  return "host";
 }
 
 const _httpClientCallbacks = new Map<
@@ -442,10 +463,11 @@ async function handleInit(msg: MainToWorker_Init): Promise<void> {
   if (msg.sqliteStartup === "bytes") {
     // have the main thread cache the bytes for the processes an install
     // runs, without holding this one up while they download
-    if (sqliteBridge) post({ type: "sqlite-preload", sab: null });
+    if (sqliteBridge === "host") post({ type: "sqlite-preload", sab: null });
   } else if (msg.sqliteStartup === "engine" || !sqliteBridge) {
-    // without the host bridge a cold DatabaseSync has no synchronous way to
-    // get the wasm, so the engine must be ready before user code runs
+    // without a bridge (no SharedArrayBuffer and no blocking requests) a cold
+    // DatabaseSync has no synchronous way to get the wasm, so the engine must
+    // be ready before user code runs
     try {
       await warmSqliteEngine();
     } catch (err) {

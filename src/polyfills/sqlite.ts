@@ -678,12 +678,34 @@ let engineLoading: Promise<SqliteEngine | null> | null = null;
 let engineLoadFailed = false;
 let nodepodVfs: NodepodVFS | null = null;
 
-// Injected in process workers — blocks until wa-sqlite.wasm bytes are in the pod VFS.
+// Injected in process workers: blocks until the wa-sqlite.wasm bytes are in the pod VFS,
+// waiting for the main thread or, without SharedArrayBuffer, on a request of its own.
 export interface SqliteHostBridge {
   ensureWasmCached(): void;
 }
 
 let hostBridge: SqliteHostBridge | null = null;
+
+// taken at load: user code may put its own XMLHttpRequest (jsdom's) on the global
+const NativeXMLHttpRequest =
+  typeof XMLHttpRequest === "undefined" ? undefined : XMLHttpRequest;
+
+/** Whether fetchWasmBytesSync can work here: only workers may block on a request. */
+export function canFetchWasmBytesSync(): boolean {
+  return NativeXMLHttpRequest !== undefined && typeof document === "undefined";
+}
+
+/** The wa-sqlite.wasm bytes, from a request that blocks the calling worker. */
+export function fetchWasmBytesSync(): Uint8Array {
+  const request = new NativeXMLHttpRequest!();
+  request.open("GET", CDN_WA_SQLITE_WASM, false);
+  request.responseType = "arraybuffer";
+  request.send();
+  if (request.status !== 200) {
+    throw new Error(`[node:sqlite] fetch wa-sqlite.wasm failed: ${request.status}`);
+  }
+  return new Uint8Array(request.response as ArrayBuffer);
+}
 
 export function setSqliteHostBridge(bridge: SqliteHostBridge | null): void {
   hostBridge = bridge;
