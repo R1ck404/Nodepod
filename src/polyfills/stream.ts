@@ -339,6 +339,13 @@ export const Readable = function Readable(this: any, opts?: any) {
   construct(this);
 } as unknown as ReadableConstructor;
 
+/** What a program can give as options, instead of methods. (zlib's own "flush" is a number) */
+function takeMethods(self: any, opts: any, names: string[]): void {
+  for (const name of names) {
+    if (typeof opts?.[name] === "function") self[`_${name}`] = opts[name];
+  }
+}
+
 function startReading(self: any, opts: any): void {
   const objectMode = !!opts.objectMode;
   const highWaterMark = opts.highWaterMark ?? getDefaultHighWaterMark(objectMode);
@@ -411,9 +418,7 @@ function startReading(self: any, opts: any): void {
   };
 
   if (opts.encoding) self.setEncoding(opts.encoding);
-  if (opts.read) self._read = opts.read;
-  if (opts.destroy) self._destroy = opts.destroy;
-  if (opts.construct) self._construct = opts.construct;
+  takeMethods(self, opts, ["read", "destroy", "construct"]);
   if (opts.signal) addAbortSignal(opts.signal, self);
 }
 
@@ -540,6 +545,12 @@ Readable.prototype.push = function push(chunk: any, encoding?: string): boolean 
     if (this._active) this._drain();
     return false;
   }
+  if (this._terminated && (this._objectMode || chunk?.length)) {
+    const error = nodeError(Error, "ERR_STREAM_PUSH_AFTER_EOF", "stream.push() after EOF");
+    if (this._autoDestroy) this.destroy(error);
+    else emitError(this, error);
+    return false;
+  }
   const first = this._queue.length === 0;
   if (store(this, chunk, encoding, false)) {
     if (first && this._started) this._resuming = false;
@@ -550,7 +561,7 @@ Readable.prototype.push = function push(chunk: any, encoding?: string): boolean 
     queueMicrotask(() => askForMore(this));
   }
   const { readableLength } = this;
-  return !this._terminated && (readableLength < this._highWaterMark || readableLength === 0);
+  return readableLength < this._highWaterMark || readableLength === 0;
 };
 
 Readable.prototype.unshift = function unshift(chunk: any, encoding?: string): void {
@@ -1011,9 +1022,7 @@ function startWriting(self: any, opts: any, objectMode: boolean, highWaterMark: 
   self.writableHighWaterMark = highWaterMark;
   self._writableState = new WritableState(self, opts, objectMode, highWaterMark);
 
-  if (opts.write) self._write = opts.write;
-  if (opts.writev) self._writev = opts.writev;
-  if (opts.final) self._final = opts.final;
+  takeMethods(self, opts, ["write", "writev", "final"]);
 }
 
 const destroyedError = (action: string) =>
@@ -1456,10 +1465,17 @@ interface TransformConstructor {
 
 export const Transform = function Transform(this: any, opts?: any) {
   if (!(this instanceof (Transform as any))) return new (Transform as any)(opts);
-  if (opts?.transform) this._transform = opts.transform;
-  if (opts?.flush) this._flush = opts.flush;
+  takeMethods(this, opts, ["transform", "flush"]);
   Duplex.call(this, opts);
   this._started = true;
+  // with a _final of its own, it flushes after that
+  if (this._final !== Transform.prototype._final) {
+    this.on("prefinish", () => {
+      Transform.prototype._final.call(this, (error: Error | null | undefined) => {
+        if (error) this.destroy(error);
+      });
+    });
+  }
 } as unknown as TransformConstructor;
 
 Object.setPrototypeOf(Transform.prototype, Duplex.prototype);

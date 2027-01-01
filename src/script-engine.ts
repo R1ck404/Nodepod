@@ -48,7 +48,7 @@ import * as helpersPolyfill from "./polyfills/util.js";
 import * as ttyPolyfill from "./polyfills/tty.js";
 import * as osPolyfill from "./polyfills/os.js";
 import * as hashingPolyfill from "./polyfills/crypto.js";
-import * as compressionPolyfill from "./polyfills/zlib.js";
+import zlibPolyfill, { preloadBrotli } from "./polyfills/zlib.js";
 import * as dnsPolyfill from "./polyfills/dns.js";
 import bufferPolyfill, { Buffer as NodeBuffer } from "./polyfills/buffer.js";
 // Descriptor for a Proxy that forwards to `source` over an empty target. The
@@ -1953,7 +1953,7 @@ const CORE_MODULES: Record<string, unknown> = {
   tty: ttyPolyfill,
   os: osPolyfill,
   crypto: shallowCopy(hashingPolyfill as unknown as Record<string, unknown>),
-  zlib: compressionPolyfill,
+  zlib: zlibPolyfill,
   dns: dnsPolyfill,
   child_process: shellExecProxy,
   "child_process/promises": new Proxy({} as any, {
@@ -2032,7 +2032,7 @@ const CORE_MODULES: Record<string, unknown> = {
   "path/win32": pathPolyfill.win32,
   "timers/promises": timersPromises,
   "stream/promises": streamPromises,
-  "zlib/promises": compressionPolyfill.promises,
+  "zlib/promises": zlibPolyfill.promises,
   "stream/web": {
     ReadableStream: globalThis.ReadableStream,
     WritableStream: globalThis.WritableStream,
@@ -3057,7 +3057,7 @@ function buildResolver(
     if (id === "zlib") {
       // brotli WASM is lazy now — kick the load on first require so sync
       // brotli APIs are usually ready by the time code calls them
-      compressionPolyfill.preloadBrotli().catch(() => {});
+      preloadBrotli().catch(() => {});
       return CORE_MODULES["zlib"];
     }
     if (id === "sqlite") {

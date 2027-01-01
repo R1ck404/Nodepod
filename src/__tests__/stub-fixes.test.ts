@@ -7,8 +7,8 @@ import { compose, PassThrough, Transform } from "../polyfills/stream";
 import { MemoryVolume } from "../memory-volume";
 import { Buffer } from "../polyfills/buffer";
 import {
-  BrotliCompressStream,
-  BrotliDecompressStream,
+  BrotliCompress,
+  BrotliDecompress,
   preloadBrotli,
 } from "../polyfills/zlib";
 import osDefault, { availableParallelism, cpus } from "../polyfills/os";
@@ -169,8 +169,8 @@ describe("brotli stream framing", () => {
   it("roundtrips multi-chunk compress/decompress", async () => {
     const ok = await preloadBrotli();
     expect(ok).toBe(true);
-    const compress = new BrotliCompressStream();
-    const decompress = new BrotliDecompressStream();
+    const compress = new BrotliCompress();
+    const decompress = new BrotliDecompress();
     const chunks: Buffer[] = [];
     decompress.on("data", (c) => chunks.push(Buffer.from(c)));
     const done = new Promise<void>((resolve, reject) => {
