@@ -10,8 +10,11 @@ export function format(template?: unknown, ...values: unknown[]): string {
     return [template, ...values].map((v) => typeof v === "string" ? v : inspect(v)).join(" ");
   }
 
+  // nothing to fill in: `100%%` stays as it is
+  if (values.length === 0) return template;
+
   let idx = 0;
-  let result = template.replace(/%[sdjifoO%]/g, (token) => {
+  let result = template.replace(/%[sdjifoOc%]/g, (token) => {
     if (token === "%%") return "%";
     if (idx >= values.length) return token;
 
@@ -23,10 +26,16 @@ export function format(template?: unknown, ...values: unknown[]): string {
           ? inspect(val, { depth: 0 })
           : String(val);
       case "%d":
+        if (typeof val === "bigint") return `${val}n`;
+        return String(typeof val === "symbol" ? NaN : Number(val));
       case "%i":
+        if (typeof val === "bigint") return `${val}n`;
         return String(parseInt(String(val), 10));
       case "%f":
         return String(parseFloat(String(val)));
+      case "%c":
+        // CSS, for a browser's console
+        return "";
       case "%j":
         try {
           return JSON.stringify(val);
@@ -79,7 +88,7 @@ function classNameOf(val: object): string {
 }
 
 // The name, message and frames of an error, the way V8 puts them in .stack.
-function errorStack(err: Error): string {
+export function errorStack(err: Error): string {
   const stack = err.stack ? String(err.stack) : "";
   if (stack === "") return Error.prototype.toString.call(err);
   // Firefox and Safari have only the frames there, as name@file:line:column
@@ -134,11 +143,11 @@ function inspectBuffer(buf: Uint8Array): string {
 
 export function inspect(
   target: unknown,
-  opts?: { depth?: number; colors?: boolean; maxArrayLength?: number | null },
+  opts?: { depth?: number | null; colors?: boolean; maxArrayLength?: number | null; customInspect?: boolean },
 ): string {
   // the objects around the value being rendered
   const ancestors = new Set<object>();
-  const maxDepth = opts?.depth ?? 2;
+  const maxDepth = opts?.depth === null ? Infinity : (opts?.depth ?? 2);
   const maxItems = opts?.maxArrayLength === null ? Infinity : (opts?.maxArrayLength ?? 100);
   let indent = 0;
   let multilineErrors = 0;
@@ -214,7 +223,7 @@ export function inspect(
     }
     if (kind !== "object") return String(val);
 
-    const customInspect = (val as any)[kInspectCustom];
+    const customInspect = opts?.customInspect !== false && (val as any)[kInspectCustom];
     if (typeof customInspect === "function" && customInspect !== inspect) {
       const out = customInspect.call(val, maxDepth - level, { ...opts, depth: maxDepth - level }, inspect);
       if (out !== val) return typeof out === "string" ? out : render(out, level);

@@ -2116,68 +2116,20 @@ class AsyncModuleInitializationRequired extends Error {
 // Captured at module load time to avoid infinite recursion when globalThis.console is overridden
 const _nativeConsole = console;
 
-function wrapConsole(
-  onConsole?: (method: string, args: unknown[]) => void,
-): Console {
-  // Route through onConsole callback exclusively when provided, else fall back to browser console
-  const nc = _nativeConsole;
-  const wrapped = {
-    // require("node:console") returns the same callable Console constructor as
-    // the core-module namespace, in addition to the process console methods.
-    Console: consolePolyfill.Console,
-    log: (...args: unknown[]) => {
-      if (onConsole) onConsole("log", args);
-      else nc.log(...args);
-    },
-    error: (...args: unknown[]) => {
-      if (onConsole) onConsole("error", args);
-      else nc.error(...args);
-    },
-    warn: (...args: unknown[]) => {
-      if (onConsole) onConsole("warn", args);
-      else nc.warn(...args);
-    },
-    info: (...args: unknown[]) => {
-      if (onConsole) onConsole("info", args);
-      else nc.info(...args);
-    },
-    debug: (...args: unknown[]) => {
-      if (onConsole) onConsole("debug", args);
-      else nc.debug(...args);
-    },
-    trace: (...args: unknown[]) => {
-      if (onConsole) onConsole("trace", args);
-      else nc.trace(...args);
-    },
-    dir: (obj: unknown) => {
-      if (onConsole) onConsole("dir", [obj]);
-      else nc.dir(obj);
-    },
-    time: nc.time.bind(nc),
-    timeEnd: nc.timeEnd.bind(nc),
-    timeLog: nc.timeLog.bind(nc),
-    assert: (...args: unknown[]) => {
-      const [v, ...rest] = args;
-      if (!v) {
-        if (onConsole) onConsole("error", ["Assertion failed:", ...rest]);
-        else nc.assert(v as boolean, ...rest);
-      }
-    },
-    clear: nc.clear.bind(nc),
-    count: nc.count.bind(nc),
-    countReset: nc.countReset.bind(nc),
-    group: nc.group.bind(nc),
-    groupCollapsed: nc.groupCollapsed.bind(nc),
-    groupEnd: nc.groupEnd.bind(nc),
-    table: (...args: unknown[]) => {
-      if (onConsole) onConsole("log", args);
-      else nc.table(...args);
-    },
-    timeStamp: nc.timeStamp ? nc.timeStamp.bind(nc) : () => {},
-    profile: nc.profile ? nc.profile.bind(nc) : () => {},
-    profileEnd: nc.profileEnd ? nc.profileEnd.bind(nc) : () => {},
-  };
-  return wrapped as unknown as Console;
+const _consoles = new WeakMap<ProcessObject, Console>();
+
+/** The console of a process, one for all its modules as in Node. */
+function consoleOf(proc: ProcessObject, onConsole: EngineOptions["onConsole"]): Console {
+  let shared = _consoles.get(proc);
+  if (!shared) {
+    shared = (
+      onConsole
+        ? consolePolyfill.createConsole(onConsole, proc)
+        : { ..._nativeConsole, Console: consolePolyfill.Console }
+    ) as Console;
+    _consoles.set(proc, shared);
+  }
+  return shared;
 }
 
 // ── Module resolver & loader ──
@@ -2918,7 +2870,7 @@ function buildResolver(
     };
     finishTransform();
 
-    const wrappedConsole = wrapConsole(opts.onConsole);
+    const wrappedConsole = consoleOf(proc, opts.onConsole);
 
     try {
       let wrapper = buildModuleWrapper(processedCode!, resolved, { moduleExportName, async: asyncEval });
@@ -3084,7 +3036,7 @@ function buildResolver(
     if (id === "fs") return fsBridge;
     if (id === "fs/promises") return fsBridge.promises;
     if (id === "process") return proc;
-    if (id === "console") return wrapConsole(opts.onConsole);
+    if (id === "console") return consoleOf(proc, opts.onConsole);
     if (id === "zlib") {
       // brotli WASM is lazy now — kick the load on first require so sync
       // brotli APIs are usually ready by the time code calls them
@@ -4135,7 +4087,7 @@ export class ScriptEngine {
     };
     this.moduleRegistry[filename] = mod;
 
-    const consoleProxy = wrapConsole(this.opts.onConsole);
+    const consoleProxy = consoleOf(this.proc, this.opts.onConsole);
 
     let processed = blankShebang(code);
     if (isTypeScriptFile(filename)) {
@@ -4310,7 +4262,7 @@ export class ScriptEngine {
     };
     this.moduleRegistry[filename] = mod;
 
-    const consoleProxy = wrapConsole(this.opts.onConsole);
+    const consoleProxy = consoleOf(this.proc, this.opts.onConsole);
 
     let processed = blankShebang(source as string);
     if (isTypeScriptFile(filename)) {
@@ -4443,7 +4395,7 @@ export class ScriptEngine {
       this.opts,
       this.transformCache,
     );
-    const consoleProxy = wrapConsole(this.opts.onConsole);
+    const consoleProxy = consoleOf(this.proc, this.opts.onConsole);
     const proc = this.proc;
     const buf = bufferPolyfill.Buffer;
 
