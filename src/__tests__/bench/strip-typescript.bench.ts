@@ -10,7 +10,7 @@ export async function PATCH(ctx: ApiContext) {
 `.repeat(20);
 
 // Timed here rather than in the unit suite, where a busy machine made a fixed
-// threshold flaky. Sucrase takes about 0.8 ms on a source of this size.
+// threshold flaky. Sucrase takes about three times as long.
 describe("stripTypeScript", () => {
   bench("typical API route (~3 KB)", () => {
     stripTypeScript(API_ROUTE, "cells.ts");
