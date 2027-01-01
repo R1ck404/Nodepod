@@ -172,6 +172,7 @@ import {
   hasStaticModuleSyntax,
   patchDynamicImports,
 } from "./helpers/module-lexer.js";
+import { blankShebang, keepLines } from "./helpers/keep-lines.js";
 
 // CSS files must never go through stripTypeScript
 function isCSSFile(filename: string): boolean {
@@ -560,6 +561,7 @@ function transformSalt(): string {
         fastCommonJsTransform,
         patchDynamicImports,
         stripTypeScript,
+        keepLines,
       ]
         .map(String)
         .join("|"),
@@ -597,7 +599,7 @@ function fastCommonJsTransform(
 // Demote `const/let require =` to plain assignment to avoid TDZ with esmToCjs-generated require() calls
 function demoteLexicalRequire(code: string): string {
   if (!/\b(?:const|let)\s+require\s*=/.test(code)) return code;
-  return code.replace(/\b(const|let)\s+(require)\s*=/g, "require =");
+  return code.replace(/\b(const|let)\s+(require)\s*=/g, (match) => keepLines(match, "require ="));
 }
 
 // A host DOM must stay hidden from Node guest modules. Workers and headless
@@ -606,9 +608,42 @@ function demoteLexicalRequire(code: string): string {
 const HOST_HAS_BROWSER_GLOBALS =
   typeof globalThis.window !== "undefined" || typeof globalThis.document !== "undefined";
 
-// Builds the IIFE wrapper that sandboxes user code with shimmed globals
+// What a compiled module is called with, in order.
+const WRAPPER_ARGS = [
+  "$exports",
+  "$require",
+  "$module",
+  "$filename",
+  "$dirname",
+  "$process",
+  "$console",
+  "$importMeta",
+  "$asyncLoad",
+  "$syncAwait",
+  "$syncAwaitFn",
+  "$SyncPromise",
+];
+const WRAPPER_ARGS_DECLARATION = `var ${WRAPPER_ARGS.map((name, i) => `${name} = arguments[${i}]`).join(", ")};`;
+
+// Names the compiled code in stack traces and devtools. V8 ignores a
+// sourceURL with whitespace in it.
+function sourceUrlComment(filename: string): string {
+  return `//# sourceURL=${filename.replace(/\s/g, encodeURIComponent)}`;
+}
+
+/**
+ * Builds the function that sandboxes user code with shimmed globals. Called
+ * with WRAPPER_ARGS, it returns the module's body, bound to its `this`: the
+ * engine calls that itself, so no frame of the wrapper shows in a stack.
+ *
+ * The code comes first, on line 1, and what it needs in scope after it: line
+ * numbers in stack traces are then those of the file. Columns are too, except
+ * on the first line, which starts after the wrapper's opening (as it did in
+ * Node before compileFunction).
+ */
 function buildModuleWrapper(
   code: string,
+  sourceName: string,
   opts: {
     async?: boolean;
     useNativePromise?: boolean;
@@ -629,12 +664,14 @@ function buildModuleWrapper(
 
   const promiseVar = useNativePromise ? "globalThis.Promise" : "$SyncPromise";
   const fnKeyword = isAsync ? "async function" : "function";
+  const body = `${moduleExportName ?? "__nodepodModule"}_body`;
 
   // strip sentinel, emit __esModule in outer scope below
   const isEsmModule = code.startsWith(ESM_SENTINEL);
   if (isEsmModule) code = code.slice(ESM_SENTINEL.length);
 
-  let vars = `var exports = $exports;
+  let vars = `${WRAPPER_ARGS_DECLARATION}
+var exports = $exports;
 var require = $require;
 var module = $module;
 ${moduleExportName ? `var ${moduleExportName} = $module;\nvar ${importCallName(moduleExportName)} = $require.esm || $require;\n` : ""}var __filename = $filename;
@@ -684,16 +721,21 @@ async function __wasmInstantiate(moduleOrBytes, imports) {
 `;
   }
   if (isEsmModule) {
-    // runs in outer scope, above the inner IIFE that holds user code
+    // runs in outer scope, before the function that holds user code
     vars += `Object.defineProperty($exports, "__esModule", { value: true });
 `;
   }
 
-  return `(function($exports, $require, $module, $filename, $dirname, $process, $console, $importMeta, $asyncLoad, $syncAwait, $syncAwaitFn, $SyncPromise) {
-${vars}return (${fnKeyword}() {
-${code}
-}).call(${isEsmModule ? "this" : "$exports"});
-})`;
+  // - the array pattern: V8 names the functions in the code after what they are
+  //   assigned to, which includes the variable of a plain `var body = ...`
+  // - the parentheses: V8 compiles the function right away, in one parse
+  // - its name: frames read `Object.<anonymous>`, as Node's do
+  return `(function() {var [${body}] = [(${fnKeyword}() {${code}
+})];
+${vars}Object.defineProperty(${body}, "name", { value: "<anonymous>" });
+return ${body}.bind(${isEsmModule ? "this" : "$exports"});
+})
+${sourceUrlComment(sourceName)}`;
 }
 
 /**
@@ -1779,6 +1821,8 @@ function makeScopedFunction(asyncLoad: (specifier: string) => unknown): Function
 export interface RunFileOptions {
   /** Directory relative specifiers resolve from (default: dirname(filename)). */
   resolveDir?: string;
+  /** What stack traces call the file (default: filename). */
+  sourceName?: string;
 }
 
 export interface ModuleRecord {
@@ -2723,9 +2767,7 @@ function buildResolver(
     const transformSource = (allowFast: boolean): void => {
       processedCode = rawSource;
       usedFastPath = false;
-      if (processedCode.startsWith("#!")) {
-        processedCode = processedCode.slice(processedCode.indexOf("\n") + 1);
-      }
+      processedCode = blankShebang(processedCode);
       if (isTypeScriptFile(resolved)) {
         processedCode = stripTypeScript(processedCode, resolved);
       }
@@ -2874,7 +2916,7 @@ function buildResolver(
     const wrappedConsole = wrapConsole(opts.onConsole);
 
     try {
-      let wrapper = buildModuleWrapper(processedCode!, { moduleExportName, async: asyncEval });
+      let wrapper = buildModuleWrapper(processedCode!, resolved, { moduleExportName, async: asyncEval });
 
       let fn;
       try {
@@ -2887,7 +2929,7 @@ function buildResolver(
           transformSource(false);
           publishTransform();
           finishTransform();
-          wrapper = buildModuleWrapper(processedCode!, { moduleExportName, async: asyncEval });
+          wrapper = buildModuleWrapper(processedCode!, resolved, { moduleExportName, async: asyncEval });
           try {
             fn = (0, eval)(wrapper);
           } catch (retryErr) {
@@ -2917,7 +2959,7 @@ function buildResolver(
           syncAwait,
           syncAwaitFn,
           SyncPromiseClass,
-        );
+        )();
 
       // Imported where the importer can wait: an import of a module still
       // evaluating asynchronously makes this one wait for it too (and so its
@@ -2970,7 +3012,7 @@ function buildResolver(
           "await __wasmInstantiate",
         );
 
-        const asyncWrapper = buildModuleWrapper(asyncCode, {
+        const asyncWrapper = buildModuleWrapper(asyncCode, resolved, {
           async: true,
           useNativePromise: true,
           includeViteVars: false,
@@ -2994,7 +3036,7 @@ function buildResolver(
             syncAwait,
             syncAwaitFn,
             SyncPromiseClass,
-          );
+          )();
           record.loaded = true;
           patchFetchNodeAdapterExports(
             record.exports as Record<string, unknown>,
@@ -4070,9 +4112,7 @@ export class ScriptEngine {
 
     const consoleProxy = wrapConsole(this.opts.onConsole);
 
-    let processed = code;
-    if (processed.startsWith("#!"))
-      processed = processed.slice(processed.indexOf("\n") + 1);
+    let processed = blankShebang(code);
     if (isTypeScriptFile(filename)) {
       processed = stripTypeScript(processed, filename);
     }
@@ -4147,7 +4187,7 @@ export class ScriptEngine {
     markResolverMain(resolver, mod);
 
     try {
-      const wrapper = buildModuleWrapper(processed, { moduleExportName });
+      const wrapper = buildModuleWrapper(processed, filename, { moduleExportName });
 
       const asyncLoader = makeDynamicLoader(resolver);
       let fn;
@@ -4170,7 +4210,7 @@ export class ScriptEngine {
         syncAwait,
         syncAwaitFn,
         SyncPromiseClass,
-      );
+      )();
 
       mod.loaded = true;
       settleLiveImports(mod);
@@ -4201,7 +4241,8 @@ export class ScriptEngine {
   // Wraps in async IIFE when TLA is detected, falls back to sync otherwise
   //
   // `resolveDir` overrides the directory used for relative require/import
-  // resolution, __dirname and import.meta (default: the file's directory).
+  // resolution, __dirname and import.meta (default: the file's directory),
+  // `sourceName` the name the file has in stack traces.
   async runFileTLA(
     filename: string,
     opts?: RunFileOptions,
@@ -4246,9 +4287,7 @@ export class ScriptEngine {
 
     const consoleProxy = wrapConsole(this.opts.onConsole);
 
-    let processed = source as string;
-    if (processed.startsWith("#!"))
-      processed = processed.slice(processed.indexOf("\n") + 1);
+    let processed = blankShebang(source as string);
     if (isTypeScriptFile(filename)) {
       processed = stripTypeScript(processed, filename);
     }
@@ -4298,7 +4337,7 @@ export class ScriptEngine {
     // its graph) is waited for, see runModuleBody
     try {
       if (!tla) processed = tlaStripped;
-      const wrapper = buildModuleWrapper(processed, {
+      const wrapper = buildModuleWrapper(processed, opts?.sourceName ?? filename, {
         async: tla,
         moduleExportName,
       });
@@ -4319,7 +4358,7 @@ export class ScriptEngine {
             syncAwait,
             syncAwaitFn,
             SyncPromiseClass,
-          ),
+          )(),
         tla,
         () => resolver.preloadImports(staticImportsOf(processed, moduleExportName)),
       );
