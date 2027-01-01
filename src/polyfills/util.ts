@@ -2,7 +2,7 @@
 
 import { Buffer } from "./buffer.js";
 import { format, formatWithOptions, inspect, stripVTControlCharacters } from "./inspect.js";
-import { invalidArgType, invalidArgValue, nodeError, requireString } from "../helpers/argument-errors.js";
+import { invalidArgType, invalidArgValue, outOfRange, requireString } from "../helpers/argument-errors.js";
 import { callSitesAbove, type CallSite } from "../helpers/call-sites.js";
 import { diff } from "../helpers/array-diff.js";
 import { isDeepStrictEqual } from "../helpers/deep-equal.js";
@@ -188,11 +188,7 @@ export function getSystemErrorMap(): Map<number, [string, string]> {
 function requireErrorNumber(value: unknown): asserts value is number {
   if (typeof value !== "number") throw invalidArgType("err", "of type number", value);
   if (value >= 0 || !Number.isSafeInteger(value)) {
-    throw nodeError(
-      RangeError,
-      "ERR_OUT_OF_RANGE",
-      `The value of "err" is out of range. It must be a negative integer. Received ${inspect(value)}`,
-    );
+    throw outOfRange("err", "a negative integer", value);
   }
 }
 
@@ -219,11 +215,7 @@ export function getCallSites(frameCount: number | { sourceMap?: boolean } = 10, 
   }
   if (typeof frameCount !== "number") throw invalidArgType("frameCount", "of type number", frameCount);
   if (!(frameCount >= 1 && frameCount <= 200)) {
-    throw nodeError(
-      RangeError,
-      "ERR_OUT_OF_RANGE",
-      `The value of "frameCount" is out of range. It must be >= 1 && <= 200. Received ${inspect(frameCount)}`,
-    );
+    throw outOfRange("frameCount", ">= 1 && <= 200", frameCount);
   }
   return callSitesAbove(getCallSites, Math.floor(frameCount));
 }

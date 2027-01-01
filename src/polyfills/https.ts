@@ -1,26 +1,21 @@
-// Thin facade over http that forces https protocol on client requests
+// Thin facade over http: requests go to https, with an agent of their own
 
-
+import { SecureAgent as Agent, secureGlobalAgent as globalAgent, type AgentConfig } from "./http-agent.js";
+import { secureRequest, type ConnectionOptions } from "./http-client.js";
 import {
-  Server,
-  IncomingMessage,
-  ServerResponse,
   ClientRequest,
   createServer,
-  STATUS_CODES,
-  METHODS,
-  getServer,
   getAllServers,
-  setServerListenCallback,
+  getServer,
+  IncomingMessage,
+  METHODS,
+  Server,
+  ServerResponse,
   setServerCloseCallback,
-  _buildClientRequest,
-  Agent,
-  globalAgent,
-} from './http.js';
+  setServerListenCallback,
+  STATUS_CODES,
+} from "./http.js";
 
-import type { ConnectionOptions, AgentConfig } from './http.js';
-
-// Re-export all shared types and classes under HTTPS naming
 export {
   Server,
   IncomingMessage,
@@ -39,22 +34,24 @@ export {
 
 export type { ConnectionOptions, AgentConfig };
 
+type OnResponse = (response: IncomingMessage) => void;
+
 export function request(
-  target: string | URL | ConnectionOptions,
-  optsOrCb?: ConnectionOptions | ((res: IncomingMessage) => void),
-  cb?: (res: IncomingMessage) => void
+  first: string | URL | ConnectionOptions,
+  second?: ConnectionOptions | OnResponse,
+  third?: OnResponse,
 ): ClientRequest {
-  return _buildClientRequest(target, optsOrCb, cb, 'https');
+  return secureRequest(first, second, third);
 }
 
 export function get(
-  target: string | URL | ConnectionOptions,
-  optsOrCb?: ConnectionOptions | ((res: IncomingMessage) => void),
-  cb?: (res: IncomingMessage) => void
+  first: string | URL | ConnectionOptions,
+  second?: ConnectionOptions | OnResponse,
+  third?: OnResponse,
 ): ClientRequest {
-  const cr = _buildClientRequest(target, optsOrCb, cb, 'https');
-  cr.end();
-  return cr;
+  const made = request(first, second, third);
+  made.end();
+  return made;
 }
 
 export default {

@@ -6,8 +6,14 @@ These files follow code of Node.js 22:
 
 | File | What it is | Follows |
 | --- | --- | --- |
+| `src/polyfills/events.ts` | the methods of `EventEmitter` | `lib/events.js` |
+| `src/polyfills/http-client.ts` | `http.ClientRequest` | `lib/_http_client.js` |
+| `src/polyfills/http-incoming.ts` | `http.IncomingMessage` | `lib/_http_incoming.js` |
+| `src/polyfills/http-response.ts` | `http.ServerResponse` | `lib/_http_server.js` |
+| `src/polyfills/http.ts` | the options of `http.Server` | `lib/_http_server.js` |
 | `src/polyfills/inspect.ts` | `util.inspect` and `util.format` | `lib/internal/util/inspect.js` |
 | `src/polyfills/legacy-url.ts` | `url.parse`, `url.resolve` and `url.format` | `lib/url.js` |
+| `src/polyfills/outgoing-message.ts` | `http.OutgoingMessage` | `lib/_http_outgoing.js` |
 | `src/polyfills/readline.ts` | the classes of `readline` and `readline/promises` | `lib/readline.js` and `lib/readline/promises.js` |
 | `src/helpers/array-diff.ts` | `util.diff` | `lib/internal/assert/myers_diff.js` |
 | `src/helpers/call-tracker.ts` | `assert.CallTracker` | `lib/internal/assert/calltracker.js` |

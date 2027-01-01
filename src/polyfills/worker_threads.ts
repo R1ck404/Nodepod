@@ -352,18 +352,6 @@ MessagePort.prototype.addListener = function addListener(
   return this;
 };
 MessagePort.prototype.on = MessagePort.prototype.addListener;
-MessagePort.prototype.once = function once(
-  this: any,
-  name: string,
-  handler: (...args: any[]) => void,
-): any {
-  EventEmitter.prototype.once.call(this, name, handler);
-  if (name === "message") {
-    this.ref();
-    startHost(this);
-  }
-  return this;
-};
 MessagePort.prototype.removeListener = function removeListener(
   this: any,
   name: string,
@@ -378,7 +366,7 @@ MessagePort.prototype.removeAllListeners = function removeAllListeners(
   this: any,
   name?: string,
 ): any {
-  EventEmitter.prototype.removeAllListeners.call(this, name);
+  EventEmitter.prototype.removeAllListeners.apply(this, arguments as unknown as [string?]);
   if (name === undefined || name === "message") this.unref();
   return this;
 };
@@ -388,18 +376,6 @@ MessagePort.prototype.prependListener = function prependListener(
   handler: (...args: any[]) => void,
 ): any {
   EventEmitter.prototype.prependListener.call(this, name, handler);
-  if (name === "message") {
-    this.ref();
-    startHost(this);
-  }
-  return this;
-};
-MessagePort.prototype.prependOnceListener = function prependOnceListener(
-  this: any,
-  name: string,
-  handler: (...args: any[]) => void,
-): any {
-  EventEmitter.prototype.prependOnceListener.call(this, name, handler);
   if (name === "message") {
     this.ref();
     startHost(this);

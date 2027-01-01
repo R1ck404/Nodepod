@@ -674,12 +674,6 @@ async function handleFileExec(msg: MainToWorker_Exec): Promise<void> {
         return pp;
       }) as typeof pp.addListener;
       pp.on = pp.addListener;
-      const once = pp.once.bind(pp);
-      pp.once = ((name: string, handler: (...args: any[]) => void) => {
-        once(name, handler);
-        if (name === "message") flushParentMessages();
-        return pp;
-      }) as typeof pp.once;
       const prependListener = pp.prependListener.bind(pp);
       pp.prependListener = ((
         name: string,
@@ -689,15 +683,6 @@ async function handleFileExec(msg: MainToWorker_Exec): Promise<void> {
         if (name === "message") flushParentMessages();
         return pp;
       }) as typeof pp.prependListener;
-      const prependOnceListener = pp.prependOnceListener.bind(pp);
-      pp.prependOnceListener = ((
-        name: string,
-        handler: (...args: any[]) => void,
-      ) => {
-        prependOnceListener(name, handler);
-        if (name === "message") flushParentMessages();
-        return pp;
-      }) as typeof pp.prependOnceListener;
       pp.postMessage = (value: unknown, transferList?: readonly unknown[]) => {
         const { data, ports } = encodeTransfer(prepareWorkerMessage(value), transferList);
         post({ type: "ipc-message", data, ports: ports as unknown as MessagePort[] }, ports as unknown as Transferable[]);

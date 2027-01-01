@@ -1,7 +1,7 @@
 // readable.map(), .filter(), .toArray() and the other helpers of a Readable.
 // Follows Node's lib/internal/streams/operators.js.
 
-import { nodeError, requireFunction, requireInteger, requireObject, requireSignal } from "./argument-errors.js";
+import { nodeError, outOfRange, requireFunction, requireInteger, requireObject, requireSignal } from "./argument-errors.js";
 import { abortError, onAbort } from "./stream-checks.js";
 
 type Source = AsyncIterable<any>;
@@ -218,7 +218,7 @@ function requireCount(number: unknown): number {
   const count = Number(number);
   if (Number.isNaN(count)) return 0;
   if (count < 0) {
-    throw nodeError(RangeError, "ERR_OUT_OF_RANGE", `The value of "number" is out of range. It must be >= 0. Received ${count}`);
+    throw outOfRange("number", ">= 0", count);
   }
   return count;
 }

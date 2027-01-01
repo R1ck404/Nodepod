@@ -4,7 +4,7 @@
 // the timer is cleared. script-engine's globalThis patch routes through
 // here too, so `node:timers` and bare setTimeout share the same path.
 
-import { invalidArgType, nodeError } from "../helpers/argument-errors.js";
+import { invalidArgType, outOfRange } from "../helpers/argument-errors.js";
 import { withName } from "../helpers/class-names.js";
 import {
   getRegistry,
@@ -520,11 +520,7 @@ const _enrolled = new WeakMap<EnrolledItem, TimeoutLike>();
 export function enroll(item: EnrolledItem, msecs: number): void {
   if (typeof msecs !== "number") throw invalidArgType("msecs", "of type number", msecs);
   if (!(msecs >= 0 && Number.isFinite(msecs))) {
-    throw nodeError(
-      RangeError,
-      "ERR_OUT_OF_RANGE",
-      `The value of "msecs" is out of range. It must be a non-negative finite number. Received ${msecs}`,
-    );
+    throw outOfRange("msecs", "a non-negative finite number", msecs);
   }
   clearTimeout(_enrolled.get(item));
   _enrolled.delete(item);
