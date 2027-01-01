@@ -5,6 +5,7 @@ import { Transform } from "./stream.js";
 import { CDN_BROTLI_WASM, cdnImport } from "../constants/cdn-urls.js";
 import pako from "pako";
 import { getRegistry } from "../helpers/event-loop.js";
+import { withName } from "../helpers/class-names.js";
 
 
 export type BrotliEngine = {
@@ -974,8 +975,8 @@ BrotliDecompressStream.prototype._flush = function _flush(
   }
 };
 
-export const BrotliCompress = BrotliCompressStream;
-export const BrotliDecompress = BrotliDecompressStream;
+export const BrotliCompress = withName("BrotliCompress", BrotliCompressStream);
+export const BrotliDecompress = withName("BrotliDecompress", BrotliDecompressStream);
 
 
 export function createGzip(opts?: any): Gzip {

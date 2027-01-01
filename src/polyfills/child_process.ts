@@ -11,6 +11,7 @@ import type { MemoryVolume } from "../memory-volume.js";
 import { ScriptEngine } from "../script-engine.js";
 import { getWorkerTransformCache } from "../threading/worker-transform-cache.js";
 import { prewarmEsbuild } from "../helpers/esbuild-engine.js";
+import { withName } from "../helpers/class-names.js";
 import type { PackageManifest } from "../types/manifest.js";
 import { resetActiveInterfaceCount } from "./readline.js";
 import {
@@ -3232,6 +3233,7 @@ export const ShellProcess = function ShellProcess(this: any) {
   this.stderr = new Readable();
 } as unknown as ShellProcessConstructor;
 
+withName("ChildProcess", ShellProcess);
 Object.setPrototypeOf(ShellProcess.prototype, EventEmitter.prototype);
 
 ShellProcess.prototype.kill = function kill(this: any, sig?: string): boolean {

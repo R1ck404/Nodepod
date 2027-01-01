@@ -11,6 +11,7 @@ import type {
 import type { PackageManifest } from "./types/manifest.js";
 import { quickDigest, contentDigest } from "./helpers/digest.js";
 import { createImportMeta } from "./helpers/import-meta.js";
+import { nameClasses, withName } from "./helpers/class-names.js";
 import { LRUCache as _LRUCache } from "./memory-handler.js";
 import { bytesToBase64, bytesToHex, decodeShortAscii } from "./helpers/byte-encoding.js";
 import { inSyncScope, syncScopeDepth, setSyncPromiseClass } from "./helpers/sync-scope.js";
@@ -1264,6 +1265,8 @@ function createSyncPromise(): typeof Promise {
   const isSyncPromise = (v: unknown): v is SyncPromise<any> => isSyncPromiseInstance(v);
 
   class SyncPromise<T> extends NativePromise<T> {
+    static { withName("Promise", this); }
+
     private _syncValue: T | undefined;
     private _syncResolved = false;
     private _syncRejected = false;
@@ -2105,6 +2108,8 @@ const CORE_MODULES: Record<string, unknown> = {
     parseAstAsync: rollupPolyfill.parseAstAsync,
   },
 };
+
+for (const exports of Object.values(CORE_MODULES)) nameClasses(exports as object);
 
 // last-resort CDN polyfills used only when a native package fails to load and no WASM npm alt works
 // installed WASM packages always win, loaded on-demand
@@ -3079,6 +3084,7 @@ function buildResolver(
       function PerEngineModule(this: any, mid?: string, parent?: any) {
         OrigModule.call(this, mid, parent);
       }
+      withName("Module", PerEngineModule);
       PerEngineModule.prototype = OrigModule.prototype;
 
       const liveCreateRequire = (from: string) => {
@@ -3909,7 +3915,7 @@ export class ScriptEngine {
       }
     }
 
-    globalThis.TextDecoder = ExtendedDecoder as unknown as typeof TextDecoder;
+    globalThis.TextDecoder = withName("TextDecoder", ExtendedDecoder) as unknown as typeof TextDecoder;
   }
 
   // Override even in Chrome — eval produces stack frames the native V8 API can't map to VFS paths

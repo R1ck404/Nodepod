@@ -4,6 +4,7 @@
 // the timer is cleared. script-engine's globalThis patch routes through
 // here too, so `node:timers` and bare setTimeout share the same path.
 
+import { withName } from "../helpers/class-names.js";
 import {
   getRegistry,
   isExitSentinel,
@@ -305,6 +306,8 @@ function makeImmediate(
   }
   return self;
 }
+
+withName("Timeout", Timeout);
 
 export function setTimeout(
   callback: (...args: unknown[]) => void,

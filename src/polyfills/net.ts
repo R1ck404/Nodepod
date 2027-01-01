@@ -5,6 +5,7 @@ import { Duplex } from "./stream.js";
 import { Buffer } from "./buffer.js";
 import { PORT_RANGE } from "../constants/config.js";
 import { getRegistry, type Handle } from "../helpers/event-loop.js";
+import { withName } from "../helpers/class-names.js";
 
 
 export interface NetAddress {
@@ -555,8 +556,13 @@ export class BlockList {
   }
 }
 
+withName("Socket", TcpSocket);
+withName("Server", TcpServer);
+export { TcpSocket as Socket, TcpSocket as Stream, TcpServer as Server };
+
 export default {
   Socket: TcpSocket,
+  Stream: TcpSocket,
   Server: TcpServer,
   BlockList,
   createServer,

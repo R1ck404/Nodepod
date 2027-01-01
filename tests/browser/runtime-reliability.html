@@ -130,6 +130,15 @@
       await run("console-methods", "node", ["-e", "console.group('g'); console.count(); console.groupEnd(); console.table([{ a: 1 }]); console.trace('t')"]);
       await run("handled-rejection", "node", ["-e", "process.on('unhandledRejection', (e) => console.log('handled', e.message)); Promise.reject(new Error('soft'))"]);
 
+      // the build shortens names; programs see those of Node's classes
+      await run("class-names", "node", [
+        "-e",
+        "const { EventEmitter } = require('events'); const fs = require('fs');" +
+          "console.log([new EventEmitter(), new (require('net').Socket)(), require('http').createServer(), fs.createReadStream('lib.mjs')," +
+          " fs.readdirSync('.', { withFileTypes: true })[0], Promise.resolve(), (async () => {})(), new Response(), new Request('http://a.b')," +
+          " Buffer.from('a'), new TextDecoder(), setTimeout(() => {}, 1)].map((value) => value.constructor.name).join(' '))",
+      ]);
+
       // node:sqlite is lazy: the worker did not boot the engine at init, so
       // a cold `new DatabaseSync()` has to pull the wasm from the host and
       // instantiate synchronously. Run it twice — the first process fetches

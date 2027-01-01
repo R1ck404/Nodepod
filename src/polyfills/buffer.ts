@@ -2,6 +2,7 @@
 
 
 import { bytesToBase64, base64ToBytes, bytesToHex, bytesToLatin1, decodeShortAscii } from '../helpers/byte-encoding.js';
+import { withName } from '../helpers/class-names.js';
 
 const textEnc = new TextEncoder();
 const textDec = new TextDecoder('utf-8');
@@ -844,6 +845,8 @@ export { Buffer };
 
 // Secondary exports matching Node.js `buffer` module surface
 export const SlowBuffer = Buffer;
+// (so not SlowBuffer)
+withName('Buffer', Buffer);
 export const kMaxLength = 2147483647;
 export const INSPECT_MAX_BYTES = 50;
 

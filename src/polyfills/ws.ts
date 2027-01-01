@@ -6,6 +6,7 @@ import { Buffer } from "./buffer.js";
 import { createHash } from "./crypto.js";
 import type { TcpSocket } from "./net.js";
 import { getRegistry, type Handle } from "../helpers/event-loop.js";
+import { withName } from "../helpers/class-names.js";
 
 // polyfill for environments missing CloseEvent / MessageEvent
 const SafeCloseEvent: typeof CloseEvent =
@@ -518,6 +519,9 @@ export const WebSocketServer = function WebSocketServer(this: any, opts: ServerC
   if (!opts.noServer) this._listen();
   activeServers.set(this._route, this);
 } as unknown as WebSocketServerConstructor;
+
+// (also exported as Server)
+withName("WebSocketServer", WebSocketServer);
 
 Object.setPrototypeOf(WebSocketServer.prototype, TinyEmitter.prototype);
 
