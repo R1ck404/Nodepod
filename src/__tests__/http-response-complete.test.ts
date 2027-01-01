@@ -36,7 +36,9 @@ describe("Client IncomingMessage.complete ordering", () => {
     const server = createServer((_req, res) => {
       res.writeHead(201, { "X-Test": "1" });
       expect(res.headersSent).toBe(true);
-      expect(() => res.setHeader("X-Late", "no")).toThrow(/already dispatched/i);
+      expect(() => res.setHeader("X-Late", "no")).toThrow(
+        expect.objectContaining({ code: "ERR_HTTP_HEADERS_SENT" }),
+      );
       res.end();
     });
     server.listen(0);

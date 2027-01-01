@@ -28,6 +28,7 @@ import {
 const FILE_EXTENSIONS_WITH_NODE: readonly string[] = [...MAIN_FIELD_EXTENSIONS, ".node"];
 import { buildProcessEnv, ProcessObject } from "./polyfills/process.js";
 import * as httpPolyfill from "./polyfills/http.js";
+import * as outgoingPolyfill from "./polyfills/outgoing-message.js";
 import { proxyUrlForFetch } from "./cross-origin.js";
 import {
   installFetchHeadersSetCookieParity,
@@ -1979,9 +1980,24 @@ const CORE_MODULES: Record<string, unknown> = {
   timers: timersPolyfill,
   constants: constantsPolyfill,
   punycode: punycodePolyfill,
-  _http_common: {},
-  _http_incoming: {},
-  _http_outgoing: {},
+  _http_agent: { Agent: httpPolyfill.Agent, globalAgent: httpPolyfill.globalAgent },
+  _http_client: { ClientRequest: httpPolyfill.ClientRequest },
+  _http_common: {
+    _checkIsHttpToken: outgoingPolyfill._checkIsHttpToken,
+    _checkInvalidHeaderChar: outgoingPolyfill._checkInvalidHeaderChar,
+    methods: httpPolyfill.METHODS,
+  },
+  _http_incoming: { IncomingMessage: httpPolyfill.IncomingMessage },
+  _http_outgoing: {
+    OutgoingMessage: outgoingPolyfill.OutgoingMessage,
+    validateHeaderName: outgoingPolyfill.validateHeaderName,
+    validateHeaderValue: outgoingPolyfill.validateHeaderValue,
+  },
+  _http_server: {
+    STATUS_CODES: httpPolyfill.STATUS_CODES,
+    Server: httpPolyfill.Server,
+    ServerResponse: httpPolyfill.ServerResponse,
+  },
   chokidar: watcherPolyfill,
   ws: wsPolyfill,
   fsevents: macEventsPolyfill,

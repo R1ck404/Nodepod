@@ -5,7 +5,9 @@ import { Duplex } from "./stream.js";
 import { Buffer } from "./buffer.js";
 import { PORT_RANGE } from "../constants/config.js";
 import { getRegistry, type Handle } from "../helpers/event-loop.js";
+import { invalidArgType, nodeError, received, requireInteger, requireString } from "../helpers/argument-errors.js";
 import { withName } from "../helpers/class-names.js";
+import { inspect } from "./inspect.js";
 
 
 export interface NetAddress {
@@ -556,6 +558,131 @@ export class BlockList {
   }
 }
 
+const IPV4_NUMBER = (value: bigint): string =>
+  [24n, 16n, 8n, 0n].map((shift) => String((value >> shift) & 255n)).join(".");
+
+/** An address with its port, in one object that doesn't change. */
+export class SocketAddress {
+  #address: string;
+  #port: number;
+  #family: "ipv4" | "ipv6";
+  #flowlabel: number;
+
+  static isSocketAddress(value: unknown): value is SocketAddress {
+    return typeof value === "object" && value !== null && #address in value;
+  }
+
+  /** From "1.2.3.4:80" or "[::1]:80"; undefined when it isn't that. */
+  static parse(input: string): SocketAddress | undefined {
+    requireString(input, "input");
+    try {
+      const { hostname, port } = new URL(`http://${input}`);
+      return hostname.startsWith("[")
+        ? new SocketAddress({ address: hostname.slice(1, -1), port: Number(port), family: "ipv6" })
+        : new SocketAddress({ address: hostname, port: Number(port) });
+    } catch {
+      return undefined;
+    }
+  }
+
+  constructor(options: { address?: string; port?: number; family?: string; flowlabel?: number } = {}) {
+    if (options === null || typeof options !== "object" || Array.isArray(options)) {
+      throw invalidArgType("options", "of type object", options);
+    }
+    const { family: given = "ipv4" } = options;
+    const family = typeof given?.toLowerCase === "function" ? given.toLowerCase() : given;
+    if (family !== "ipv4" && family !== "ipv6") {
+      throw nodeError(
+        TypeError,
+        "ERR_INVALID_ARG_VALUE",
+        `The property 'options.family' is invalid. Received ${inspect(options.family)}`,
+      );
+    }
+    const { address = family === "ipv4" ? "127.0.0.1" : "::", port = 0, flowlabel = 0 } = options;
+    requireString(address, "options.address");
+    requirePort(port, "options.port");
+    requireInteger(flowlabel, "options.flowlabel", 0, 2 ** 32 - 1);
+    const ip = parseIP(address, family === "ipv4" ? 4 : 6);
+    if (!ip) throw nodeError(Error, "ERR_INVALID_ADDRESS", "Invalid socket address");
+    this.#address = writeIP(ip);
+    this.#port = Number(port);
+    this.#family = family;
+    this.#flowlabel = flowlabel;
+  }
+
+  get address(): string {
+    return this.#address;
+  }
+
+  get port(): number {
+    return this.#port;
+  }
+
+  get family(): "ipv4" | "ipv6" {
+    return this.#family;
+  }
+
+  get flowlabel(): number {
+    return this.#flowlabel;
+  }
+
+  toJSON(): { address: string; port: number; family: string; flowlabel: number } {
+    return { address: this.#address, port: this.#port, family: this.#family, flowlabel: this.#flowlabel };
+  }
+
+  [Symbol.for("nodejs.util.inspect.custom")](depth: number, options: { depth?: number | null }): unknown {
+    if (depth < 0) return this;
+    return `SocketAddress ${inspect(this.toJSON(), { ...options, depth: options.depth == null ? null : options.depth - 1 })}`;
+  }
+}
+
+// the shortest way to write it, as inet_ntop does
+function shortIPv6(ip: ParsedIP): string {
+  const mapped = mappedV4(ip);
+  if (mapped) return `::ffff:${IPV4_NUMBER(mapped.value)}`;
+  if (ip.value > 0xffffn && ip.value <= 0xffffffffn) return `::${IPV4_NUMBER(ip.value)}`;
+  const hex = ip.value.toString(16).padStart(32, "0");
+  return new URL(`http://[${hex.match(/..../g)!.join(":")}]`).hostname.slice(1, -1);
+}
+
+const writeIP = (ip: ParsedIP): string => (ip.family === 4 ? IPV4_NUMBER(ip.value) : shortIPv6(ip));
+
+/** An IP address as Node writes it, undefined when it isn't one. */
+export function canonicalIP(text: string): string | undefined {
+  const ip = parseIP(text, 4) ?? parseIP(text, 6);
+  return ip ? writeIP(ip) : undefined;
+}
+
+function requirePort(port: unknown, name: string): void {
+  const number = typeof port === "number" || (typeof port === "string" && port.trim() !== "") ? Number(port) : NaN;
+  if (!Number.isInteger(number) || number < 0 || number > 65535) {
+    throw nodeError(RangeError, "ERR_SOCKET_BAD_PORT", `${name} should be >= 0 and < 65536. Received ${received(port)}.`);
+  }
+}
+
+// Whether a connection tries all addresses of a host. The browser always does
+// and has its own timing: these are only kept.
+let autoSelectFamily = true;
+let autoSelectFamilyTimeout = 250;
+
+export function getDefaultAutoSelectFamily(): boolean {
+  return autoSelectFamily;
+}
+
+export function setDefaultAutoSelectFamily(value: boolean): void {
+  if (typeof value !== "boolean") throw invalidArgType("value", "of type boolean", value);
+  autoSelectFamily = value;
+}
+
+export function getDefaultAutoSelectFamilyAttemptTimeout(): number {
+  return autoSelectFamilyTimeout;
+}
+
+export function setDefaultAutoSelectFamilyAttemptTimeout(value: number): void {
+  requireInteger(value, "value", 1, 2 ** 31 - 1);
+  autoSelectFamilyTimeout = Math.max(value, 10);
+}
+
 withName("Socket", TcpSocket);
 withName("Server", TcpServer);
 export { TcpSocket as Socket, TcpSocket as Stream, TcpServer as Server };
@@ -565,6 +692,11 @@ export default {
   Stream: TcpSocket,
   Server: TcpServer,
   BlockList,
+  SocketAddress,
+  getDefaultAutoSelectFamily,
+  setDefaultAutoSelectFamily,
+  getDefaultAutoSelectFamilyAttemptTimeout,
+  setDefaultAutoSelectFamilyAttemptTimeout,
   createServer,
   createConnection,
   connect,

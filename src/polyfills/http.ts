@@ -3,7 +3,13 @@
 // Uses function constructors (not classes) for pre-ES6 inheritance compat.
 
 import { EventEmitter, type EventHandler } from "./events.js";
-import { Readable, Writable } from "./stream.js";
+import { Readable } from "./stream.js";
+import {
+  OutgoingMessage,
+  sentHeaders,
+  validateHeaderName,
+  validateHeaderValue,
+} from "./outgoing-message.js";
 import { Buffer } from "./buffer.js";
 import { TcpSocket, TcpServer, type NetAddress } from "./net.js";
 import { createHash } from "./crypto.js";
@@ -11,6 +17,7 @@ import { resolveProxyUrl } from "../cross-origin.js";
 import { fetchHeadersToNodeRecord } from "./fetch-response.js";
 // no event-loop import, the net.Server under us already registers TCPServerWrap
 import { TIMEOUTS } from "../constants/config.js";
+import { requireInteger } from "../helpers/argument-errors.js";
 
 // capture real browser WebSocket before any bundled lib can overwrite it
 const _runningInBrowser =
@@ -34,6 +41,8 @@ export interface ConnectionOptions {
   hostname?: string;
   host?: string;
   port?: number;
+  /** "user:password" */
+  auth?: string;
 }
 
 export interface CompletedResponse {
@@ -175,27 +184,15 @@ function applyHeadersToIncomingMessage(
 
 // ServerResponse
 
-export interface ServerResponse extends Writable {
+export interface ServerResponse extends OutgoingMessage {
   statusCode: number;
   statusMessage: string;
-  headersSent: boolean;
-  finished: boolean;
-  sendDate: boolean;
   socket: TcpSocket | null;
   req: IncomingMessage;
   connection: TcpSocket | null;
   _onComplete(fn: (r: CompletedResponse) => void): void;
   assignSocket(socket: TcpSocket): void;
   detachSocket(socket: TcpSocket): void;
-  setHeader(key: string, val: string | string[] | number): this;
-  getHeader(key: string): string | string[] | undefined;
-  getHeaders(): Record<string, string | string[]>;
-  getHeaderNames(): string[];
-  hasHeader(key: string): boolean;
-  appendHeader(key: string, val: string | string[]): this;
-  removeHeader(key: string): void;
-  flushHeaders(): void;
-  _implicitHeader(): void;
   writeContinue(): void;
   writeProcessing(): void;
   writeEarlyHints(hints: Record<string, string | string[]>, cb?: () => void): void;
@@ -207,7 +204,6 @@ export interface ServerResponse extends Writable {
   json(obj: unknown): this;
   status(c: number): this;
   redirect(target: string | number, loc?: string): void;
-  addTrailers(headers: Record<string, string>): void;
   _collectedBody(): Buffer;
   _collectedBodyText(): string;
 }
@@ -220,23 +216,20 @@ export interface ServerResponseConstructor {
 
 export const ServerResponse = function ServerResponse(this: any, incoming: any) {
   if (!this) return;
-  Writable.call(this);
+  OutgoingMessage.call(this);
 
   this.statusCode = 200;
   // as in Node, unset until the headers go out (see settleStatusMessage)
   this.statusMessage = undefined;
-  this.headersSent = false;
-  this.finished = false;
   this.sendDate = true;
   this.socket = incoming.socket;
   this.connection = incoming.socket;
   this.req = incoming;
-  this._hdrs = new Map();
   this._chunks = [];
   this._completionCallback = undefined;
 } as unknown as ServerResponseConstructor;
 
-Object.setPrototypeOf(ServerResponse.prototype, Writable.prototype);
+Object.setPrototypeOf(ServerResponse.prototype, OutgoingMessage.prototype);
 
 // A status set without a message gets its standard reason phrase when the
 // headers go out; a message the app set (res.statusMessage, writeHead) stays.
@@ -256,64 +249,6 @@ ServerResponse.prototype.assignSocket = function assignSocket(socket: TcpSocket)
 ServerResponse.prototype.detachSocket = function detachSocket(_socket: TcpSocket): void {
   this.socket = null;
   this.connection = null;
-};
-
-ServerResponse.prototype.setHeader = function setHeader(key: string, val: string | string[] | number): any {
-  if (this.headersSent) throw new Error("Headers already dispatched");
-  const lk = key.toLowerCase();
-  if (Array.isArray(val)) {
-    this._hdrs.set(lk, val.map(String));
-  } else {
-    this._hdrs.set(lk, String(val));
-  }
-  return this;
-};
-
-ServerResponse.prototype.getHeader = function getHeader(key: string): string | string[] | undefined {
-  return this._hdrs.get(key.toLowerCase());
-};
-
-ServerResponse.prototype.getHeaders = function getHeaders(): Record<string, string | string[]> {
-  const out: Record<string, string | string[]> = {};
-  this._hdrs.forEach((v: string | string[], k: string) => {
-    out[k] = v;
-  });
-  return out;
-};
-
-ServerResponse.prototype.getHeaderNames = function getHeaderNames(): string[] {
-  return [...this._hdrs.keys()];
-};
-
-ServerResponse.prototype.hasHeader = function hasHeader(key: string): boolean {
-  return this._hdrs.has(key.toLowerCase());
-};
-
-ServerResponse.prototype.appendHeader = function appendHeader(key: string, val: string | string[]): any {
-  const lk = key.toLowerCase();
-  const incoming = Array.isArray(val) ? val.map(String) : [String(val)];
-  const existing = this._hdrs.get(lk);
-  if (existing === undefined) {
-    this._hdrs.set(lk, lk === "set-cookie" ? incoming : incoming.join(", "));
-  } else if (lk === "set-cookie") {
-    const cur = Array.isArray(existing) ? existing : [existing];
-    this._hdrs.set(lk, cur.concat(incoming));
-  } else {
-    const cur = Array.isArray(existing) ? existing.join(", ") : existing;
-    this._hdrs.set(lk, cur + ", " + incoming.join(", "));
-  }
-  return this;
-};
-
-ServerResponse.prototype.removeHeader = function removeHeader(key: string): void {
-  if (this.headersSent) throw new Error("Headers already dispatched");
-  this._hdrs.delete(key.toLowerCase());
-};
-
-ServerResponse.prototype.flushHeaders = function flushHeaders(): void {
-  if (!this.headersSent) {
-    this.writeHead(this.statusCode);
-  }
 };
 
 // Node internal API: flush implicit headers if none were sent explicitly.
@@ -401,14 +336,6 @@ ServerResponse.prototype.end = function end(
   this.writableFinished = true;
 
   if (this._completionCallback) {
-    const flatHdrs: Record<string, string | string[]> = {};
-    this._hdrs.forEach((v: string | string[], k: string) => {
-      if (k === "set-cookie" && Array.isArray(v)) {
-        flatHdrs[k] = v;
-      } else {
-        flatHdrs[k] = Array.isArray(v) ? v.join(", ") : v;
-      }
-    });
     // HEAD responses must not carry a body (RFC 9110)
     const isHead = this.req?.method === "HEAD";
     const finalBody = isHead ? Buffer.alloc(0) : Buffer.concat(this._chunks);
@@ -418,7 +345,7 @@ ServerResponse.prototype.end = function end(
     this._completionCallback({
       statusCode: this.statusCode,
       statusMessage: this.statusMessage,
-      headers: flatHdrs,
+      headers: sentHeaders(this),
       body: finalBody,
     });
   }
@@ -467,10 +394,6 @@ ServerResponse.prototype.redirect = function redirect(target: string | number, l
     this.setHeader("Location", target);
   }
   this.end();
-};
-
-ServerResponse.prototype.addTrailers = function addTrailers(_headers: Record<string, string>): void {
-  // No-op
 };
 
 // response bodies built for a completed response and referenced nowhere else
@@ -908,24 +831,19 @@ export const METHODS = [
 
 // ClientRequest  (fetch-backed)
 
-export interface ClientRequest extends Writable {
+export interface ClientRequest extends OutgoingMessage {
   method: string;
   path: string;
-  headers: Record<string, string>;
-  finished: boolean;
+  readonly headers: Record<string, string | string[]>;
   aborted: boolean;
   reusedSocket: boolean;
   maxHeadersCount: number | null;
   readonly socket: TcpSocket;
   readonly connection: TcpSocket;
-  setHeader(k: string, v: string): void;
-  getHeader(k: string): string | undefined;
-  removeHeader(k: string): void;
   write(chunk: any, encOrCb?: any, cb?: any): boolean;
   end(dataOrCb?: any, encOrCb?: any, cb?: any): this;
   abort(): void;
   setTimeout(ms: number, handler?: () => void): this;
-  flushHeaders(): void;
   setNoDelay(noDelay?: boolean): void;
   setSocketKeepAlive(enable?: boolean, initialDelay?: number): void;
 }
@@ -942,13 +860,12 @@ export const ClientRequest = function ClientRequest(
   proto?: "http" | "https",
 ) {
   if (!this) return;
-  Writable.call(this);
+  OutgoingMessage.call(this);
 
   this._opts = opts;
   this._proto = proto || "http";
   this.method = opts.method ?? "GET";
   this.path = opts.path ?? "/";
-  this.headers = {};
   this._pending = [];
   this._cancelled = false;
   this._timedOut = false;
@@ -956,22 +873,27 @@ export const ClientRequest = function ClientRequest(
   this._waitTimer = null;
   this._sealed = false;
   this._socket = new TcpSocket();
-  this.finished = false;
   this.aborted = false;
   this.reusedSocket = false;
   this.maxHeadersCount = null;
 
-  if (opts.headers) {
-    for (const [k, v] of Object.entries(opts.headers)) {
-      this.headers[k.toLowerCase()] = Array.isArray(v) ? v.join(", ") : v;
-    }
+  const given = opts.headers as Record<string, string | string[]> | string[] | [string, string][] | undefined;
+  if (Array.isArray(given)) {
+    // either pairs, or names and values in turn
+    const flat = given.flat() as string[];
+    for (let i = 0; i + 1 < flat.length; i += 2) this.appendHeader(flat[i], flat[i + 1]);
+  } else if (given) {
+    for (const [k, v] of Object.entries(given)) this.setHeader(k, v);
+  }
+  if (opts.auth && !this.hasHeader("authorization")) {
+    this.setHeader("Authorization", `Basic ${Buffer.from(opts.auth).toString("base64")}`);
   }
   // Emit socket event async
   const self = this;
   queueMicrotask(() => self.emit("socket", self._socket));
 } as unknown as ClientRequestConstructor;
 
-Object.setPrototypeOf(ClientRequest.prototype, Writable.prototype);
+Object.setPrototypeOf(ClientRequest.prototype, OutgoingMessage.prototype);
 
 // Getters for socket/connection
 Object.defineProperty(ClientRequest.prototype, "socket", {
@@ -984,16 +906,13 @@ Object.defineProperty(ClientRequest.prototype, "connection", {
   configurable: true,
 });
 
-ClientRequest.prototype.setHeader = function setHeader(k: string, v: string): void {
-  this.headers[k.toLowerCase()] = v;
-};
+Object.defineProperty(ClientRequest.prototype, "headers", {
+  get: function (this: any) { return sentHeaders(this); },
+  configurable: true,
+});
 
-ClientRequest.prototype.getHeader = function getHeader(k: string): string | undefined {
-  return this.headers[k.toLowerCase()];
-};
-
-ClientRequest.prototype.removeHeader = function removeHeader(k: string): void {
-  delete this.headers[k.toLowerCase()];
+ClientRequest.prototype._implicitHeader = function _implicitHeader(): void {
+  this.headersSent = true;
 };
 
 ClientRequest.prototype.write = function write(
@@ -1001,6 +920,7 @@ ClientRequest.prototype.write = function write(
   encOrCb?: BufferEncoding | ((err?: Error | null) => void),
   cb?: (err?: Error | null) => void,
 ): boolean {
+  this.headersSent = true;
   const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
   this._pending.push(buf);
   const fn = typeof encOrCb === "function" ? encOrCb : cb;
@@ -1016,6 +936,7 @@ ClientRequest.prototype.end = function end(
   if (this._sealed) return this;
   this._sealed = true;
   this.finished = true;
+  this.headersSent = true;
 
   let finalCb = cb;
   if (typeof dataOrCb === "function") {
@@ -1048,10 +969,6 @@ ClientRequest.prototype.setTimeout = function setTimeout(ms: number, handler?: (
   return this;
 };
 
-ClientRequest.prototype.flushHeaders = function flushHeaders(): void {
-  // No-op
-};
-
 ClientRequest.prototype.setNoDelay = function setNoDelay(_noDelay?: boolean): void {
   // No-op
 };
@@ -1080,8 +997,10 @@ ClientRequest.prototype._dispatch = async function _dispatch(): Promise<void> {
     if (!hostname) hostname = "localhost";
     const endpoint = `${scheme}//${hostname}${portSuffix}${this._opts.path ?? "/"}`;
 
+    const headers = sentHeaders(this) as Record<string, string>;
+
     // WebSocket upgrade -- delegate to native browser WS
-    if (this.headers["upgrade"]?.toLowerCase() === "websocket") {
+    if (String(headers["upgrade"]).toLowerCase() === "websocket") {
       this._bridgeWebSocket(endpoint);
       return;
     }
@@ -1091,7 +1010,7 @@ ClientRequest.prototype._dispatch = async function _dispatch(): Promise<void> {
     const port = Number(this._opts.port) || (this._proto === "https" ? 443 : 80);
     if (isLocal) {
       const body = this._pending.length > 0 ? Buffer.concat(this._pending) : undefined;
-      if (body) ensureContentLength(this.headers, body);
+      if (body) ensureContentLength(headers, body);
       this._armWaitTimer();
       const vServer = _registry.get(port);
       if (vServer) {
@@ -1099,7 +1018,7 @@ ClientRequest.prototype._dispatch = async function _dispatch(): Promise<void> {
           const result = await vServer.dispatchRequest(
             this.method,
             this._opts.path ?? "/",
-            this.headers,
+            headers,
             body,
           );
           if (this._cancelled || this._timedOut) return;
@@ -1117,7 +1036,7 @@ ClientRequest.prototype._dispatch = async function _dispatch(): Promise<void> {
             port,
             this.method,
             this._opts.path ?? "/",
-            this.headers,
+            headers,
             body,
           );
           if (this._cancelled || this._timedOut) return;
@@ -1150,7 +1069,7 @@ ClientRequest.prototype._dispatch = async function _dispatch(): Promise<void> {
       return;
     }
 
-    const init: RequestInit = { method: this.method, headers: this.headers };
+    const init: RequestInit = { method: this.method, headers };
     if (
       this._pending.length > 0 &&
       this.method !== "GET" &&
@@ -1244,7 +1163,7 @@ ClientRequest.prototype._mapResponse = async function _mapResponse(resp: Respons
 
 ClientRequest.prototype._bridgeWebSocket = function _bridgeWebSocket(url: string): void {
   const wsUrl = url.replace(/^https:/, "wss:").replace(/^http:/, "ws:");
-  const wsKey = this.headers["sec-websocket-key"] ?? "";
+  const wsKey = String(this.getHeader("sec-websocket-key") ?? "");
   const WS = _NativeWebSocket;
 
   if (!WS) {
@@ -1401,6 +1320,9 @@ function dissectArgs(
       path: parsed.pathname + parsed.search,
       method: "GET",
     };
+    if (parsed.username || parsed.password) {
+      opts.auth = `${decodeURIComponent(parsed.username)}:${decodeURIComponent(parsed.password)}`;
+    }
     if (typeof second === "function") cb = second;
     else if (second) opts = { ...opts, ...second };
   } else {
@@ -1729,10 +1651,31 @@ export function encodeFrame(
   return frame;
 }
 
+export { OutgoingMessage, validateHeaderName, validateHeaderValue };
+
+// the browser's own
+export const { WebSocket, CloseEvent, MessageEvent } = globalThis;
+
+/** How many bytes the headers of a message may take. */
+export const maxHeaderSize = 16384;
+
+/** How many idle parsers Node keeps to use again. The browser parses here. */
+export function setMaxIdleHTTPParsers(max: number): void {
+  requireInteger(max, "max", 1);
+}
+
 // Default export
 
 export default {
   Server,
+  OutgoingMessage,
+  validateHeaderName,
+  validateHeaderValue,
+  maxHeaderSize,
+  setMaxIdleHTTPParsers,
+  WebSocket,
+  CloseEvent,
+  MessageEvent,
   IncomingMessage,
   ServerResponse,
   ClientRequest,
