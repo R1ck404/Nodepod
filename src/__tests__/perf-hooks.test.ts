@@ -20,6 +20,10 @@ describe("perf_hooks", () => {
     if (before) expect((globalThis.performance as any).markResourceTiming).toBe(before);
     expect(typeof (globalThis.performance as any).markResourceTiming).toBe("function");
   });
+  it("has eventLoopUtilization, of which a browser knows nothing", () => {
+    // (hapi asks for it)
+    expect(performance.eventLoopUtilization()).toEqual({ idle: 0, active: 0, utilization: 0 });
+  });
   it("exposes markResourceTiming for undici", () => {
     expect(typeof performance.markResourceTiming).toBe("function");
     expect(() =>

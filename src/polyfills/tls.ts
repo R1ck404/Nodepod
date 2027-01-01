@@ -2,7 +2,7 @@
 
 import { Buffer } from "./buffer.js";
 import { EventEmitter } from "./events.js";
-import { canonicalIP } from "./net.js";
+import { canonicalIP, TcpSocket } from "./net.js";
 import { nodeError, requireInteger } from "../helpers/argument-errors.js";
 import { withName } from "../helpers/class-names.js";
 import { serverIdentityError, type PeerCertificate } from "../helpers/server-identity.js";
@@ -17,9 +17,29 @@ export interface TLSSocket extends EventEmitter {
   renegotiate(_opts: unknown, _cb: (err: Error | null) => void): boolean;
 }
 
-export const TLSSocket = function TLSSocket(this: any, _sock?: unknown, _opts?: unknown) {
+/** A socket over any other stream. (Packages get at this class through the handle of a TLSSocket.) */
+const JSStreamSocket = withName("JSStreamSocket", class extends TcpSocket {
+  constructor(readonly stream: any) {
+    super();
+    stream.on("data", (chunk: Buffer) => this._feedData(chunk));
+    stream.on("end", () => this._feedEnd());
+    stream.on("close", () => this.destroy());
+    stream.on("error", (error: Error) => this.destroy(error));
+  }
+  _write(chunk: Buffer, encoding: string, callback: (error?: Error | null) => void): void {
+    this.stream.write(chunk, encoding, callback);
+  }
+  _final(callback: () => void): void {
+    this.stream.end(callback);
+  }
+});
+
+export const TLSSocket = function TLSSocket(this: any, _sock?: any, _opts?: unknown) {
   if (!this) return;
   EventEmitter.call(this);
+  if (typeof _sock?.pipe === "function" && !(_sock instanceof TcpSocket)) {
+    this._handle = { _parentWrap: new JSStreamSocket(_sock) };
+  }
   this.authorized = false;
   this.encrypted = true;
 } as unknown as { new(_sock?: unknown, _opts?: unknown): TLSSocket; prototype: any };

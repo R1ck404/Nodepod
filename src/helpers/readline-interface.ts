@@ -3,7 +3,7 @@
 import { EventEmitter } from "../polyfills/events.js";
 import { getStringWidth, inspect, stripVTControlCharacters } from "../polyfills/inspect.js";
 import { StringDecoder } from "../polyfills/string_decoder.js";
-import { invalidArgType, invalidArgValue, nodeError, requireInteger, requireSignal, requireString } from "./argument-errors.js";
+import { invalidArgType, invalidArgValue, nodeError, outOfRange, requireInteger, requireSignal, requireString } from "./argument-errors.js";
 import { on } from "./event-waiting.js";
 import { charLengthAt, charLengthLeft, commonPrefix, emitKeypressEvents, type Key } from "./readline-keys.js";
 import { abortError, onAbort } from "./stream-checks.js";
@@ -685,7 +685,7 @@ export function startInterface(
   if (!Array.isArray(history)) throw invalidArgType("history", "an instance of Array", history);
   if (typeof historySize !== "number") throw invalidArgType("historySize", "of type number", historySize);
   if (!(historySize >= 0)) {
-    throw nodeError(RangeError, "ERR_OUT_OF_RANGE", `The value of "historySize" is out of range. It must be >= 0. Received ${inspect(historySize)}`);
+    throw outOfRange("historySize", ">= 0", historySize);
   }
 
   self.input = input;

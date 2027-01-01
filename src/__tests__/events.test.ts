@@ -172,7 +172,7 @@ describe("EventEmitter", () => {
 
     it("throws generic error when payload is not an Error", () => {
       const ee = new EventEmitter();
-      expect(() => ee.emit("error", "string")).toThrow("Unhandled error event");
+      expect(() => ee.emit("error", "string")).toThrow("Unhandled error. ('string')");
     });
 
     it("does not throw when error listener is registered", () => {

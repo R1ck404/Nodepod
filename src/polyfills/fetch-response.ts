@@ -248,6 +248,8 @@ export function patchFetchNodeAdapterExports(
   if (exports == null || (typeof exports !== "object" && typeof exports !== "function")) {
     return;
   }
+  // (asked like this, exports that object to names they don't have don't notice)
+  if (!("getRequest" in exports)) return;
   if (
     typeof exports.getRequest === "function" &&
     typeof exports.setResponse === "function"

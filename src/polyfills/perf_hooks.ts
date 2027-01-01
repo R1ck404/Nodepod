@@ -26,7 +26,20 @@ export function installHostPerformanceExtensions(): void {
   }
 }
 
-type PerfHooksPerformance = Performance & { markResourceTiming: MarkResourceTimingFn };
+export interface EventLoopUtilization {
+  idle: number;
+  active: number;
+  utilization: number;
+}
+
+type PerfHooksPerformance = Performance & {
+  markResourceTiming: MarkResourceTimingFn;
+  eventLoopUtilization(): EventLoopUtilization;
+};
+
+// A browser doesn't tell how busy its event loop is. This is what Node answers
+// as long as it has measured nothing.
+const eventLoopUtilization = (): EventLoopUtilization => ({ idle: 0, active: 0, utilization: 0 });
 
 function createPerformance(): PerfHooksPerformance {
   const base = globalThis.performance;
@@ -42,6 +55,7 @@ function createPerformance(): PerfHooksPerformance {
     clearMeasures: () => {},
     clearResourceTimings: () => {},
     markResourceTiming: noopMarkResourceTiming,
+    eventLoopUtilization,
   } as unknown as PerfHooksPerformance;
   if (base) {
     // Performance methods live on the prototype and require their native

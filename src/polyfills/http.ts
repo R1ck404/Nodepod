@@ -1,50 +1,82 @@
-// HTTP polyfill -- IncomingMessage, ServerResponse, Server, ClientRequest (fetch-backed),
-// createServer, request, get, Agent, STATUS_CODES, WebSocket upgrade bridging.
-// Uses function constructors (not classes) for pre-ES6 inheritance compat.
+// HTTP polyfill: the server, and what the module exports. The messages and the
+// client have files of their own, as in Node: http-incoming, outgoing-message,
+// http-response, http-client, http-agent.
 
-import { EventEmitter, type EventHandler } from "./events.js";
-import { Readable } from "./stream.js";
+import { TIMEOUTS } from "../constants/config.js";
+import { METHODS, STATUS_CODES } from "../constants/http.js";
+import { nodeError, outOfRange, requireBoolean, requireFunction, requireInteger, requireObject } from "../helpers/argument-errors.js";
+import { getRegistry } from "../helpers/event-loop.js";
 import {
+  addServer,
+  closeAllServers,
+  closeServersByPid,
+  dispatchLocalRequest,
+  getAllServers,
+  getServer,
+  getServerOwner,
+  isLoopbackHostname,
+  kServe,
+  removeServer,
+  setHttpClientBridge,
+  setServerCloseCallback,
+  setServerListenCallback,
+  type Exchange,
+  type HttpClientBridge,
+  type Receiver,
+} from "../helpers/http-servers.js";
+import { decodeFrame, encodeFrame, WS_GUID } from "../helpers/websocket-frames.js";
+import { Buffer } from "./buffer.js";
+import { kOnFailure } from "./events.js";
+import { Agent, globalAgent, type AgentConfig } from "./http-agent.js";
+import { ClientRequest, type ConnectionOptions } from "./http-client.js";
+import { IncomingMessage } from "./http-incoming.js";
+import { responseClosed, ServerResponse, type ResponseDelivery } from "./http-response.js";
+import { TcpServer, TcpSocket } from "./net.js";
+import {
+  drained,
+  kDelivery,
   OutgoingMessage,
   sentHeaders,
+  sentLines,
+  sentTrailers,
+  setUniqueHeaders,
   validateHeaderName,
   validateHeaderValue,
 } from "./outgoing-message.js";
-import { Buffer } from "./buffer.js";
-import { TcpSocket, TcpServer, type NetAddress } from "./net.js";
-import { createHash } from "./crypto.js";
-import { resolveProxyUrl } from "../cross-origin.js";
-import { fetchHeadersToNodeRecord } from "./fetch-response.js";
-// no event-loop import, the net.Server under us already registers TCPServerWrap
-import { TIMEOUTS } from "../constants/config.js";
-import { requireInteger } from "../helpers/argument-errors.js";
 
-// capture real browser WebSocket before any bundled lib can overwrite it
-const _runningInBrowser =
-  typeof window !== "undefined" && typeof window.document !== "undefined";
-const _NativeWebSocket: typeof globalThis.WebSocket | null =
-  _runningInBrowser && typeof globalThis.WebSocket === "function"
-    ? globalThis.WebSocket
-    : null;
-
-// Types
+export {
+  Agent,
+  ClientRequest,
+  closeAllServers,
+  closeServersByPid,
+  decodeFrame,
+  dispatchLocalRequest,
+  encodeFrame,
+  getAllServers,
+  getServer,
+  getServerOwner,
+  globalAgent,
+  IncomingMessage,
+  isLoopbackHostname,
+  METHODS,
+  OutgoingMessage,
+  ServerResponse,
+  setHttpClientBridge,
+  setServerCloseCallback,
+  setServerListenCallback,
+  STATUS_CODES,
+  validateHeaderName,
+  validateHeaderValue,
+  WS_GUID,
+};
+export type { AgentConfig, ConnectionOptions, HttpClientBridge };
 
 export type HttpHandler = (
   incoming: IncomingMessage,
   outgoing: ServerResponse,
 ) => void | Promise<void>;
 
-export interface ConnectionOptions {
-  method?: string;
-  path?: string;
-  headers?: Record<string, string | string[]>;
-  hostname?: string;
-  host?: string;
-  port?: number;
-  /** "user:password" */
-  auth?: string;
-}
-
+/** A response with the whole body. */
 export interface CompletedResponse {
   statusCode: number;
   statusMessage: string;
@@ -52,1597 +84,411 @@ export interface CompletedResponse {
   body: Buffer;
 }
 
-// IncomingMessage
-
-export interface IncomingMessage extends Readable {
-  httpVersion: string;
-  httpVersionMajor: number;
-  httpVersionMinor: number;
-  complete: boolean;
-  headers: Record<string, string | string[] | undefined>;
-  rawHeaders: string[];
-  trailers: Record<string, string | undefined>;
-  rawTrailers: string[];
-  method?: string;
-  url?: string;
-  statusCode?: number;
-  statusMessage?: string;
-  aborted: boolean;
-  socket: TcpSocket;
-  connection: TcpSocket;
-  setTimeout(ms: number, handler?: () => void): this;
-  destroy(err?: Error): this;
-  _injectBody(raw: Buffer | string | null): void;
-}
-
-export interface IncomingMessageConstructor {
-  new (sock?: TcpSocket): IncomingMessage;
-  (this: any, sock?: TcpSocket): void;
-  prototype: any;
-  build(
-    verb: string,
-    target: string,
-    hdrs: Record<string, string>,
-  ): IncomingMessage;
-}
-
-export const IncomingMessage = function IncomingMessage(this: any, sock?: TcpSocket) {
-  if (!this) return;
-  Readable.call(this);
-
-  this.httpVersion = "1.1";
-  this.httpVersionMajor = 1;
-  this.httpVersionMinor = 1;
-  this.complete = false;
-  this.headers = {};
-  this.rawHeaders = [];
-  this.trailers = {};
-  this.rawTrailers = [];
-  this.method = undefined;
-  this.url = undefined;
-  this.statusCode = undefined;
-  this.statusMessage = undefined;
-  this.aborted = false;
-  this._payload = null;
-  this.socket = sock ?? new TcpSocket();
-  this.connection = this.socket;
-} as unknown as IncomingMessageConstructor;
-
-Object.setPrototypeOf(IncomingMessage.prototype, Readable.prototype);
-
-IncomingMessage.prototype.setTimeout = function setTimeout(ms: number, handler?: () => void): any {
-  if (handler) this.once("timeout", handler);
-  return this;
-};
-
-IncomingMessage.prototype.destroy = function destroy(err?: Error): any {
-  Readable.prototype.destroy.call(this, err);
-  return this;
-};
-
-IncomingMessage.prototype._injectBody = function _injectBody(raw: Buffer | string | null): void {
-  if (raw !== null && raw !== undefined) {
-    this.push(typeof raw === "string" ? Buffer.from(raw) : raw);
-  }
-  this.push(null);
-  this.complete = true;
-};
-
-function ensureContentLength(
-  hdrs: Record<string, string | string[] | undefined>,
-  payload?: Buffer | string | null,
-): void {
-  if (payload === undefined || payload === null) return;
-  const hasLength = Object.keys(hdrs).some((k) => k.toLowerCase() === "content-length");
-  const hasTe = Object.keys(hdrs).some((k) => k.toLowerCase() === "transfer-encoding");
-  if (hasLength || hasTe) return;
-  const bytes = typeof payload === "string" ? Buffer.byteLength(payload) : payload.byteLength;
-  hdrs["content-length"] = String(bytes);
-}
-
-IncomingMessage.build = function build(
-  verb: string,
-  target: string,
-  hdrs: Record<string, string>,
-): IncomingMessage {
-  const sock = new TcpSocket();
-  sock.remoteAddress = "127.0.0.1";
-  sock.remotePort = 0;
-  sock.remoteFamily = "IPv4";
-  const msg = new IncomingMessage(sock);
-  msg.method = verb;
-  msg.url = target;
-  // Node.js always lowercases header keys in req.headers
-  const lowerHdrs: Record<string, string> = {};
-  for (const [k, v] of Object.entries(hdrs)) {
-    lowerHdrs[k.toLowerCase()] = v;
-    msg.rawHeaders.push(k, v);
-  }
-  msg.headers = lowerHdrs;
-  return msg;
-};
-
-/** Populate IncomingMessage headers + rawHeaders with Node-correct set-cookie pairs. */
-function applyHeadersToIncomingMessage(
-  msg: IncomingMessage,
-  headers: Record<string, string | string[] | undefined>,
-): void {
-  for (const [k, v] of Object.entries(headers)) {
-    if (v === undefined) continue;
-    const lk = k.toLowerCase();
-    msg.headers[lk] = v;
-    if (lk === "set-cookie") {
-      const cookies = Array.isArray(v) ? v : [v];
-      for (const cookie of cookies) {
-        msg.rawHeaders.push("set-cookie", cookie);
-      }
-    } else {
-      msg.rawHeaders.push(k, Array.isArray(v) ? v.join(", ") : v);
-    }
-  }
-}
-
-// ServerResponse
-
-export interface ServerResponse extends OutgoingMessage {
-  statusCode: number;
-  statusMessage: string;
-  socket: TcpSocket | null;
-  req: IncomingMessage;
-  connection: TcpSocket | null;
-  _onComplete(fn: (r: CompletedResponse) => void): void;
-  assignSocket(socket: TcpSocket): void;
-  detachSocket(socket: TcpSocket): void;
-  writeContinue(): void;
-  writeProcessing(): void;
-  writeEarlyHints(hints: Record<string, string | string[]>, cb?: () => void): void;
-  writeHead(code: number, msgOrHdrs?: any, extraHdrs?: any): this;
-  write(data: any, encOrCb?: any, cb?: any): boolean;
-  end(dataOrCb?: any, encOrCb?: any, cb?: any): this;
-  send(payload: string | Buffer | object): this;
-  setTimeout(ms: number, handler?: () => void): this;
-  json(obj: unknown): this;
-  status(c: number): this;
-  redirect(target: string | number, loc?: string): void;
-  _collectedBody(): Buffer;
-  _collectedBodyText(): string;
-}
-
-export interface ServerResponseConstructor {
-  new (incoming: IncomingMessage): ServerResponse;
-  (this: any, incoming: IncomingMessage): void;
-  prototype: any;
-}
-
-export const ServerResponse = function ServerResponse(this: any, incoming: any) {
-  if (!this) return;
-  OutgoingMessage.call(this);
-
-  this.statusCode = 200;
-  // as in Node, unset until the headers go out (see settleStatusMessage)
-  this.statusMessage = undefined;
-  this.sendDate = true;
-  this.socket = incoming.socket;
-  this.connection = incoming.socket;
-  this.req = incoming;
-  this._chunks = [];
-  this._completionCallback = undefined;
-} as unknown as ServerResponseConstructor;
-
-Object.setPrototypeOf(ServerResponse.prototype, OutgoingMessage.prototype);
-
-// A status set without a message gets its standard reason phrase when the
-// headers go out; a message the app set (res.statusMessage, writeHead) stays.
-function settleStatusMessage(res: any): void {
-  if (!res.statusMessage) res.statusMessage = STATUS_CODES[res.statusCode] || "unknown";
-}
-
-ServerResponse.prototype._onComplete = function _onComplete(fn: (r: CompletedResponse) => void): void {
-  this._completionCallback = fn;
-};
-
-ServerResponse.prototype.assignSocket = function assignSocket(socket: TcpSocket): void {
-  this.socket = socket;
-  this.connection = socket;
-};
-
-ServerResponse.prototype.detachSocket = function detachSocket(_socket: TcpSocket): void {
-  this.socket = null;
-  this.connection = null;
-};
-
-// Node internal API: flush implicit headers if none were sent explicitly.
-// Next.js's response proxy calls res._implicitHeader() from end().
-ServerResponse.prototype._implicitHeader = function _implicitHeader(): void {
-  if (!this.headersSent) {
-    this.writeHead(this.statusCode);
-  }
-};
-
-ServerResponse.prototype.writeContinue = function writeContinue(): void {
-  // No-op in polyfill
-};
-
-ServerResponse.prototype.writeProcessing = function writeProcessing(): void {
-  // No-op in polyfill
-};
-
-ServerResponse.prototype.writeEarlyHints = function writeEarlyHints(
-  _hints: Record<string, string | string[]>,
-  _cb?: () => void,
-): void {
-  if (_cb) queueMicrotask(_cb);
-};
-
-ServerResponse.prototype.writeHead = function writeHead(
-  code: number,
-  msgOrHdrs?: string | Record<string, string | string[] | number> | string[],
-  extraHdrs?: Record<string, string | string[] | number> | string[],
-): any {
-  this.statusCode = code;
-  if (typeof msgOrHdrs === "string") {
-    this.statusMessage = msgOrHdrs;
-    if (extraHdrs) {
-      if (Array.isArray(extraHdrs)) {
-        for (let i = 0; i < extraHdrs.length; i += 2) {
-          this.setHeader(extraHdrs[i] as string, extraHdrs[i + 1] as string);
-        }
-      } else {
-        for (const [k, v] of Object.entries(extraHdrs)) this.setHeader(k, v);
-      }
-    }
-  } else if (Array.isArray(msgOrHdrs)) {
-    for (let i = 0; i < msgOrHdrs.length; i += 2) {
-      this.setHeader(msgOrHdrs[i] as string, msgOrHdrs[i + 1] as string);
-    }
-  } else if (msgOrHdrs) {
-    for (const [k, v] of Object.entries(msgOrHdrs)) this.setHeader(k, v);
-  }
-  settleStatusMessage(this);
-  this.headersSent = true;
-  return this;
-};
-
-ServerResponse.prototype.write = function write(
-  data: Uint8Array | string,
-  encOrCb?: BufferEncoding | ((err?: Error | null) => void),
-  cb?: (err?: Error | null) => void,
-): boolean {
-  settleStatusMessage(this);
-  this.headersSent = true;
-  const buf = typeof data === "string" ? Buffer.from(data) : data;
-  this._chunks.push(buf);
-  const fn = typeof encOrCb === "function" ? encOrCb : cb;
-  if (fn) queueMicrotask(() => fn(null));
-  return true;
-};
-
-ServerResponse.prototype.end = function end(
-  dataOrCb?: Uint8Array | string | (() => void),
-  encOrCb?: BufferEncoding | (() => void),
-  cb?: () => void,
-): any {
-  if (typeof dataOrCb === "function") {
-    cb = dataOrCb;
-  } else if (dataOrCb !== undefined) {
-    this.write(dataOrCb as Uint8Array | string);
-  }
-  if (typeof encOrCb === "function") cb = encOrCb;
-
-  settleStatusMessage(this);
-  this.headersSent = true;
-  this.finished = true;
-  this.writableEnded = true;
-  this.writableFinished = true;
-
-  if (this._completionCallback) {
-    // HEAD responses must not carry a body (RFC 9110)
-    const isHead = this.req?.method === "HEAD";
-    const finalBody = isHead ? Buffer.alloc(0) : Buffer.concat(this._chunks);
-    // a fresh buffer only the completed response holds: whoever ships the
-    // response on may hand its memory over instead of copying it
-    ownedResponseBodies.add(finalBody);
-    this._completionCallback({
-      statusCode: this.statusCode,
-      statusMessage: this.statusMessage,
-      headers: sentHeaders(this),
-      body: finalBody,
-    });
-  }
-
-  const self = this;
-  queueMicrotask(() => {
-    self.emit("finish");
-    if (cb) cb();
-    queueMicrotask(() => self.destroy());
-  });
-  return this;
-};
-
-ServerResponse.prototype.send = function send(payload: string | Buffer | object): any {
-  if (typeof payload === "object" && !Buffer.isBuffer(payload)) {
-    this.setHeader("Content-Type", "application/json");
-    payload = JSON.stringify(payload);
-  }
-  if (!this.hasHeader("Content-Type")) {
-    this.setHeader("Content-Type", "text/html");
-  }
-  this.write(typeof payload === "string" ? payload : payload);
-  return this.end();
-};
-
-ServerResponse.prototype.setTimeout = function setTimeout(ms: number, handler?: () => void): any {
-  if (handler) this.once("timeout", handler);
-  return this;
-};
-
-ServerResponse.prototype.json = function json(obj: unknown): any {
-  this.setHeader("Content-Type", "application/json");
-  return this.end(JSON.stringify(obj));
-};
-
-ServerResponse.prototype.status = function status(c: number): any {
-  this.statusCode = c;
-  return this;
-};
-
-ServerResponse.prototype.redirect = function redirect(target: string | number, loc?: string): void {
-  if (typeof target === "number") {
-    this.statusCode = target;
-    this.setHeader("Location", loc!);
-  } else {
-    this.statusCode = 302;
-    this.setHeader("Location", target);
-  }
-  this.end();
-};
-
-// response bodies built for a completed response and referenced nowhere else
-const ownedResponseBodies = new WeakSet<object>();
-
-/** Whether `body` is a completed response's own buffer (see end()). */
-export function isOwnedResponseBody(body: unknown): boolean {
-  return typeof body === "object" && body !== null && ownedResponseBodies.has(body);
-}
-
-ServerResponse.prototype._collectedBody = function _collectedBody(): Buffer {
-  return Buffer.concat(this._chunks);
-};
-
-ServerResponse.prototype._collectedBodyText = function _collectedBodyText(): string {
-  return this._collectedBody().toString("utf8");
-};
-
 // Server
 
-export interface Server extends EventEmitter {
-  listening: boolean;
+export interface ServerOptions {
+  IncomingMessage?: typeof IncomingMessage;
+  ServerResponse?: typeof ServerResponse;
+  requestTimeout?: number;
+  headersTimeout?: number;
+  keepAliveTimeout?: number;
+  keepAliveTimeoutBuffer?: number;
+  connectionsCheckingInterval?: number;
+  maxHeaderSize?: number;
+  highWaterMark?: number;
+  insecureHTTPParser?: boolean;
+  requireHostHeader?: boolean;
+  joinDuplicateHeaders?: boolean;
+  rejectNonStandardBodyWrites?: boolean;
+  shouldUpgradeCallback?: (request: IncomingMessage) => boolean;
+  uniqueHeaders?: unknown;
+  [option: string]: unknown;
+}
+
+type HeaderRecord = Record<string, string | string[]>;
+
+export interface Server extends TcpServer {
   maxHeadersCount: number | null;
   timeout: number;
   keepAliveTimeout: number;
   headersTimeout: number;
   requestTimeout: number;
   maxRequestsPerSocket: number | null;
-  listen(portOrOpts?: any, hostOrCb?: any, cb?: any): this;
-  close(cb?: (err?: Error) => void): this;
-  address(): NetAddress | null;
   setTimeout(ms?: number, handler?: () => void): this;
-  ref(): this;
-  unref(): this;
-  closeAllConnections(): void;
   closeIdleConnections(): void;
-  dispatchUpgrade(target: string, hdrs: Record<string, string>): { req: IncomingMessage; socket: TcpSocket };
-  dispatchRequest(verb: string, target: string, hdrs: Record<string, string>, payload?: Buffer | string): Promise<CompletedResponse>;
+  dispatchUpgrade(target: string, headers: Record<string, string>): { req: IncomingMessage; socket: TcpSocket };
+  dispatchRequest(method: string, target: string, headers: Record<string, string>, payload?: Buffer | string): Promise<CompletedResponse>;
+  [kServe](method: string, target: string, lines: string[], body: Uint8Array | null | undefined, receiver: Receiver, trailers?: string[]): Exchange;
 }
 
 export interface ServerConstructor {
-  new (optsOrHandler?: Record<string, unknown> | HttpHandler, handler?: HttpHandler): Server;
-  (this: any, optsOrHandler?: Record<string, unknown> | HttpHandler, handler?: HttpHandler): void;
+  new (optsOrHandler?: ServerOptions | HttpHandler | null, handler?: HttpHandler): Server;
+  (this: any, optsOrHandler?: ServerOptions | HttpHandler | null, handler?: HttpHandler): void;
   prototype: any;
 }
 
-export const Server = function Server(
-  this: any,
-  optsOrHandler?: Record<string, unknown> | HttpHandler,
-  handler?: HttpHandler,
-) {
-  if (!(this instanceof (Server as any))) return new (Server as any)(optsOrHandler, handler);
-  EventEmitter.call(this);
+const kIncomingMessage = Symbol("IncomingMessage");
+const kServerResponse = Symbol("ServerResponse");
 
-  if (typeof optsOrHandler === "function") {
-    this._handler = optsOrHandler;
+/** The options that are a number: what they are without one. */
+const DURATIONS = {
+  requestTimeout: 300_000,
+  headersTimeout: TIMEOUTS.HTTP_HEADERS,
+  keepAliveTimeout: TIMEOUTS.HTTP_KEEP_ALIVE,
+  keepAliveTimeoutBuffer: 1000,
+  connectionsCheckingInterval: 30_000,
+};
+/** Those that are on or off. */
+const SWITCHES = { insecureHTTPParser: undefined, requireHostHeader: true, joinDuplicateHeaders: undefined, rejectNonStandardBodyWrites: false };
+
+export const Server = function Server(this: any, options?: ServerOptions | HttpHandler | null, handler?: HttpHandler) {
+  if (!(this instanceof (Server as any))) return new (Server as any)(options, handler);
+  if (typeof options === "function") {
+    handler = options;
+    options = {};
+  } else if (options === null || options === undefined) {
+    options = {};
   } else {
-    this._handler = handler;
+    requireObject(options, "options");
   }
-  this._tcp = new TcpServer();
+  TcpServer.call(this);
 
-  this.listening = false;
-  this.maxHeadersCount = null;
+  this[kIncomingMessage] = options.IncomingMessage || IncomingMessage;
+  this[kServerResponse] = options.ServerResponse || ServerResponse;
+  if (options.maxHeaderSize !== undefined) requireInteger(options.maxHeaderSize, "maxHeaderSize", 0);
+  this.maxHeaderSize = options.maxHeaderSize;
+  for (const [name, usual] of Object.entries(DURATIONS)) {
+    const given = options[name];
+    if (given !== undefined) requireInteger(given, name, 0);
+    this[name] = given ?? (name === "headersTimeout" ? Math.min(usual, this.requestTimeout) : usual);
+  }
+  if (this.requestTimeout > 0 && this.headersTimeout > this.requestTimeout) {
+    throw outOfRange("headersTimeout", "<= requestTimeout", this.headersTimeout);
+  }
+  for (const [name, usual] of Object.entries(SWITCHES)) {
+    const given = options[name];
+    if (given !== undefined) requireBoolean(given, `options.${name}`);
+    this[name] = given ?? usual;
+  }
+  if (options.shouldUpgradeCallback !== undefined) requireFunction(options.shouldUpgradeCallback, "options.shouldUpgradeCallback");
+  this.shouldUpgradeCallback = options.shouldUpgradeCallback ?? function (this: Server) {
+    return this.listenerCount("upgrade") > 0;
+  };
+  this.httpAllowHalfOpen = false;
   this.timeout = 0;
-  this.keepAliveTimeout = TIMEOUTS.HTTP_KEEP_ALIVE;
-  this.headersTimeout = TIMEOUTS.HTTP_HEADERS;
-  this.requestTimeout = 0;
-  this.maxRequestsPerSocket = null;
+  this.maxHeadersCount = null;
+  this.maxRequestsPerSocket = 0;
+  this._uniqueHeaders = options.uniqueHeaders;
+  Object.defineProperty(this, kOnFailure, { value: { request: requestFailed } });
 
-  const self = this;
-  this._tcp.on("listening", function onListening() {
-    self.listening = true;
-    self.emit("listening");
-  });
-  this._tcp.on("close", function onClose() {
-    self.listening = false;
-    self.emit("close");
-  });
-  this._tcp.on("error", function onError(e: unknown) { self.emit("error", e); });
+  if (handler) this.on("request", handler);
 } as unknown as ServerConstructor;
 
-Object.setPrototypeOf(Server.prototype, EventEmitter.prototype);
+Object.setPrototypeOf(Server.prototype, TcpServer.prototype);
+Object.setPrototypeOf(Server, TcpServer);
 
-Server.prototype.listen = function listen(
-  portOrOpts?: number | { port?: number; host?: string },
-  hostOrCb?: string | number | (() => void) | null,
-  backlogOrCb?: number | (() => void),
-  cb?: () => void,
-): any {
-  let port: number | undefined;
-  let host: string | undefined;
-  let done: (() => void) | undefined;
-
-  if (typeof portOrOpts === "number") {
-    port = portOrOpts;
-    // Node parity: listen(port, host, backlog, cb) with optional holes.
-    // Expo/Metro call listen(port, undefined, callback) — the previous
-    // implementation treated undefined host as "no callback" and dropped cb,
-    // so runServer's Promise never resolved and Expo HTML middleware never
-    // attached (GET / → Cannot GET /).
-    if (typeof hostOrCb === "function") {
-      done = hostOrCb;
-    } else if (typeof hostOrCb === "string") {
-      host = hostOrCb;
-      if (typeof backlogOrCb === "function") {
-        done = backlogOrCb;
-      } else if (typeof backlogOrCb === "number") {
-        done = typeof cb === "function" ? cb : undefined;
-      } else {
-        done = typeof cb === "function" ? cb : undefined;
-      }
-    } else if (typeof hostOrCb === "number") {
-      // listen(port, backlog, cb)
-      done = typeof backlogOrCb === "function" ? backlogOrCb : undefined;
-    } else {
-      // host omitted/undefined/null — callback may be 3rd or 4th arg
-      if (typeof backlogOrCb === "function") {
-        done = backlogOrCb;
-      } else if (typeof cb === "function") {
-        done = cb;
-      }
-    }
-  } else if (portOrOpts) {
-    port = portOrOpts.port;
-    host = portOrOpts.host;
-    done =
-      typeof hostOrCb === "function"
-        ? hostOrCb
-        : typeof backlogOrCb === "function"
-          ? backlogOrCb
-          : typeof cb === "function"
-            ? cb
-            : undefined;
-  }
-
-  const self = this;
-  const origDone = done;
-
-  // Conflict check before bind — registry is the real routing table.
-  if (typeof port === "number" && port !== 0 && _registry.has(port)) {
-    const existing = _registry.get(port);
-    if (existing && existing !== self) {
-      const err = new Error(
-        `listen EADDRINUSE: address already in use :::${port}`,
-      ) as NodeJS.ErrnoException;
-      err.code = "EADDRINUSE";
-      err.errno = -98;
-      (err as any).syscall = "listen";
-      (err as any).address = host ?? "::";
-      (err as any).port = port;
-      queueMicrotask(() => self.emit("error", err));
-      return this;
-    }
-  }
-
-  done = function onBound() {
-    const addr = self._tcp.address();
-    if (addr) {
-      if (!_addServer(addr.port, self)) {
-        // Race: another server claimed the port between check and bind.
-        const err = new Error(
-          `listen EADDRINUSE: address already in use :::${addr.port}`,
-        ) as NodeJS.ErrnoException;
-        err.code = "EADDRINUSE";
-        err.errno = -98;
-        (err as any).syscall = "listen";
-        (err as any).port = addr.port;
-        self._tcp.close();
-        self.emit("error", err);
-        return;
-      }
-    }
-    if (origDone) origDone();
-  };
-
-  this._tcp.listen(port, host, done);
-  return this;
+// (programs in this pod and the browser find the server by its port)
+Server.prototype._claim = function _claim(port: number): boolean {
+  return addServer(port, this);
 };
 
-Server.prototype.close = function close(cb?: (err?: Error) => void): any {
-  const addr = this._tcp.address();
-  if (addr) _removeServer(addr.port);
-  this._tcp.close(cb);
-  return this;
-};
-
-Server.prototype.address = function address(): NetAddress | null {
-  return this._tcp.address();
+Server.prototype._unbind = function _unbind(): void {
+  const port = this._addr?.port;
+  TcpServer.prototype._unbind.call(this);
+  if (getServer(port) === this) removeServer(port);
 };
 
 Server.prototype.setTimeout = function setTimeout(ms?: number, handler?: () => void): any {
-  this.timeout = ms || 0;
+  this.timeout = ms;
   if (handler) this.on("timeout", handler);
   return this;
 };
 
-Server.prototype.ref = function ref(): any {
-  this._tcp.ref();
-  return this;
+// (a connection here is there for one request)
+Server.prototype.closeIdleConnections = function closeIdleConnections(): void {};
+
+// With the option captureRejections. The answer to an error, as Node gives it.
+Server.prototype[Symbol.for("nodejs.rejection")] = function (error: Error, event: string, ...args: any[]): void {
+  if (event === "request") answerFailure(args[1]);
+  else this.emit("error", error);
 };
 
-Server.prototype.unref = function unref(): any {
-  this._tcp.unref();
-  return this;
-};
+function answerFailure(response: ServerResponse): void {
+  if (response.headersSent || response.writableEnded) {
+    response.destroy();
+    return;
+  }
+  for (const name of response.getHeaderNames()) response.removeHeader(name);
+  response.statusCode = 500;
+  response.end(STATUS_CODES[500]);
+}
 
-Server.prototype.closeAllConnections = function closeAllConnections(): void {
-  // No-op
-};
+/** For the terminal, also when it happens in a worker: a 500 alone doesn't say why. */
+function report(line: string): void {
+  try { console.error(line); } catch { /* nowhere to write to */ }
+  try { (globalThis as any).process?.stderr?.write(line); } catch { /* same */ }
+}
 
-Server.prototype.closeIdleConnections = function closeIdleConnections(): void {
-  // No-op
+// Node would end the program here. Nodepod reports it and answers, so that one
+// request that fails doesn't take a dev server along.
+function requestFailed(error: unknown, request: IncomingMessage, response: ServerResponse): void {
+  const stack = (error as Error)?.stack?.split("\n").slice(0, 8).join("\n") ?? "";
+  report(`[nodepod] error on ${request.method} ${request.url}: ${(error as Error)?.message || String(error)}\n${stack}\n`);
+  try {
+    if (!response.headersSent) answerFailure(response);
+    else if (!response.writableEnded) response.end();
+  } catch { /* the response can't be used any more */ }
+}
+
+let nextPeerPort = 49152;
+
+function makeConnection(server: any): TcpSocket {
+  const socket = new TcpSocket();
+  socket.remoteAddress = "127.0.0.1";
+  socket.remotePort = nextPeerPort;
+  nextPeerPort = nextPeerPort < 65535 ? nextPeerPort + 1 : 49152;
+  socket.remoteFamily = "IPv4";
+  socket.localPort = server.address()?.port ?? 0;
+  (socket as any).readyState = "open";
+  return socket;
+}
+
+function makeRequest(server: any, socket: TcpSocket, method: string, target: string, lines: string[]): IncomingMessage {
+  const request = new server[kIncomingMessage](socket) as IncomingMessage;
+  request.httpVersion = "1.1";
+  request.httpVersionMajor = request.httpVersionMinor = 1;
+  request.method = method;
+  request.url = target;
+  request.upgrade = false;
+  request.joinDuplicateHeaders = !!server.joinDuplicateHeaders;
+  request._addHeaderLines(lines);
+  return request;
+}
+
+// how much can wait for the other side before a program that writes has to
+const HIGH_WATER_MARK = 65536;
+
+Server.prototype[kServe] = function serve(
+  method: string,
+  target: string,
+  lines: string[],
+  body: Uint8Array | null | undefined,
+  receiver: Receiver,
+  trailers: string[] = [],
+): Exchange {
+  const socket = makeConnection(this);
+  // (a request under way keeps a program going, also when it takes no new ones)
+  const handle = getRegistry().register("TCPSocketWrap");
+  const request = makeRequest(this, socket, method, target, lines);
+  const response = new this[kServerResponse](request, {
+    highWaterMark: HIGH_WATER_MARK,
+    rejectNonStandardBodyWrites: this.rejectNonStandardBodyWrites,
+  });
+  response._keepAliveTimeout = this.keepAliveTimeout;
+  response.shouldKeepAlive = !/(?:^|\W)close(?:$|\W)/i.test(String(request.headers.connection));
+  setUniqueHeaders(response, this._uniqueHeaders);
+
+  // The other side hears everything a moment later, as it would over a
+  // network: not while the program is still in the middle of its handler.
+  let steps: (() => void)[] = [];
+  let waiting = 0;
+  let isFull = false;
+  let isOver = false;
+  const later = (step: () => void): void => {
+    if (steps.push(step) === 1) queueMicrotask(() => queueMicrotask(takeSteps));
+  };
+  const takeSteps = (): void => {
+    for (const step of steps) step(); // (also those that are added meanwhile)
+    steps = [];
+    if (!isFull) drained(response);
+  };
+  response[kDelivery] = {
+    head: () => {
+      socket._touch();
+      later(() => receiver.head(response));
+    },
+    information: (status, message, rest) => later(() => receiver.information?.(status, message, rest)),
+    body: (bytes) => {
+      socket._touch();
+      waiting += bytes.length;
+      later(() => {
+        waiting -= bytes.length;
+        if (receiver.body(bytes) === false) isFull = true;
+      });
+      return !isFull && waiting < HIGH_WATER_MARK;
+    },
+    end: (sent) => {
+      if (response.destroyed) return;
+      isOver = true;
+      queueMicrotask(sent);
+      later(() => receiver.end(sentTrailers(response)));
+    },
+  } satisfies ResponseDelivery;
+
+  socket.on("timeout", () => {
+    const heard = [!request.complete && request.emit("timeout", socket), response.emit("timeout", socket), this.emit("timeout", socket)];
+    if (!heard.includes(true)) socket.destroy();
+  });
+  socket.on("error", (error: Error) => this.emit("clientError", error, socket));
+  socket.on("close", () => {
+    handle.close();
+    if (isOver) return;
+    request.destroy(nodeError(Error, "ECONNRESET", "aborted"));
+    later(() => receiver.fail());
+  });
+  response.on("finish", () => {
+    if (!(request as any)._consuming) request._dump();
+    response.detachSocket(socket);
+    queueMicrotask(() => {
+      responseClosed(response);
+      socket.destroy();
+    });
+  });
+  if (this.timeout) socket.setTimeout(this.timeout);
+  this._addConnection(socket);
+  response.assignSocket(socket);
+
+  // what there is of the body waits for the handler: it can read at once
+  if (body?.length) request.push(body);
+  const expected = request.headers.expect as string | undefined;
+  if (expected === undefined) {
+    this.emit("request", request, response);
+  } else if (/(?:^|\W)100-continue(?:$|\W)/i.test(expected)) {
+    response._expect_continue = true;
+    if (this.listenerCount("checkContinue") > 0) {
+      this.emit("checkContinue", request, response);
+    } else {
+      response.writeContinue();
+      this.emit("request", request, response);
+    }
+  } else if (this.listenerCount("checkExpectation") > 0) {
+    this.emit("checkExpectation", request, response);
+  } else {
+    response.writeHead(417);
+    response.end();
+  }
+  request.complete = true;
+  request._addHeaderLines(trailers);
+  request.push(null);
+
+  return {
+    drained: () => {
+      isFull = false;
+      if (steps.length === 0) drained(response);
+    },
+    cancel: () => void socket.destroy(),
+  };
 };
 
 Server.prototype.dispatchUpgrade = function dispatchUpgrade(
   target: string,
-  hdrs: Record<string, string>,
+  headers: Record<string, string>,
 ): { req: IncomingMessage; socket: TcpSocket } {
-  const socket = new TcpSocket();
-  const req = new IncomingMessage(socket);
-  req.method = "GET";
-  req.url = target;
-  req.headers = {
-    ...hdrs,
-    upgrade: "websocket",
-    connection: "Upgrade",
-  };
-  for (const [k, v] of Object.entries(req.headers)) {
-    if (typeof v === "string") req.rawHeaders.push(k, v);
-  }
-  req.push(null);
+  const socket = makeConnection(this);
+  const req = makeRequest(this, socket, "GET", target, toLines({ ...headers, upgrade: "websocket", connection: "Upgrade" }));
+  req.upgrade = true;
   req.complete = true;
+  req.push(null);
 
-  const self = this;
   queueMicrotask(() => {
-    const listeners = self.listenerCount("upgrade");
-    if (listeners === 0) {
+    if (this.listenerCount("upgrade") === 0) {
       // no 'upgrade' handler means WS handshake never writes, silently breaks HMR, surface it instead of hanging
       console.warn(`[http.dispatchUpgrade] no 'upgrade' listener on server for ${target} — WS handshake will not complete`);
     }
-    self.emit("upgrade", req, socket, Buffer.alloc(0));
+    this._addConnection(socket);
+    this.emit("upgrade", req, socket, Buffer.alloc(0));
   });
 
   return { req, socket };
 };
 
-Server.prototype.dispatchRequest = async function dispatchRequest(
-  verb: string,
+function toLines(headers: HeaderRecord): string[] {
+  const lines: string[] = [];
+  for (const [name, value] of Object.entries(headers)) {
+    for (const item of Array.isArray(value) ? value : [value]) if (item !== undefined) lines.push(name, String(item));
+  }
+  return lines;
+}
+
+// response bodies built for a completed response and referenced nowhere else
+const ownedResponseBodies = new WeakSet<object>();
+
+/** Whether `body` is a completed response's own buffer: who ships it on may hand its memory over. */
+export function isOwnedResponseBody(body: unknown): boolean {
+  return typeof body === "object" && body !== null && ownedResponseBodies.has(body);
+}
+
+/** Has a request answered, and gives the response when all of it is there. */
+Server.prototype.dispatchRequest = function dispatchRequest(
+  method: string,
   target: string,
-  hdrs: Record<string, string>,
+  headers: Record<string, string>,
   payload?: Buffer | string,
 ): Promise<CompletedResponse> {
-  const self = this;
+  const body = typeof payload === "string" ? Buffer.from(payload) : payload;
+  const lines = toLines(headers);
+  const names = Object.keys(headers).map((name) => name.toLowerCase());
+  if (body && !names.includes("content-length") && !names.includes("transfer-encoding")) {
+    lines.push("content-length", String(body.byteLength));
+  }
   return new Promise((resolve, reject) => {
-    const req = IncomingMessage.build(verb, target, hdrs);
-    const res = new ServerResponse(req);
-    res._onComplete((completed) => {
-      resolve(completed);
-    });
-
-    const timeoutMs = self.timeout || TIMEOUTS.HTTP_DISPATCH_SAFETY;
+    const chunks: Uint8Array[] = [];
+    let response: ServerResponse;
     const timer = setTimeout(() => {
       // tell the user which request stalled so they can correlate it with
       // whatever wasi/rolldown chatter was going on
-      try {
-        const stderr = (globalThis as any).process?.stderr;
-        const line = `[nodepod] dispatchRequest TIMEOUT after ${timeoutMs}ms for ${verb} ${target}, middleware never responded\n`;
-        if (stderr && typeof stderr.write === "function") stderr.write(line);
-        else console.error(line);
-      } catch {}
-      reject(
-        new Error(
-          `dispatchRequest timed out after ${timeoutMs}ms for ${verb} ${target}`,
-        ),
-      );
-    }, timeoutMs);
-
-    res.on("finish", () => {
-      clearTimeout(timer);
-    });
-
-    // surface middleware errors to both console.error AND stderr.write so they
-    // reach the parent log even from inside a worker. without this a 500 on
-    // /src/index.css is silent.
-    const reportErr = (kind: "async" | "sync", err: unknown) => {
-      const msg = (err as Error)?.message || String(err);
-      const stack = (err as Error)?.stack?.split("\n").slice(0, 8).join("\n") ?? "";
-      const line = `[nodepod] dispatchRequest ${kind} error on ${verb} ${target}: ${msg}\n${stack}\n`;
-      try { console.error(line); } catch {}
-      try {
-        const stderr = (globalThis as any).process?.stderr;
-        if (stderr && typeof stderr.write === "function") stderr.write(line);
-      } catch {}
-    };
-
-    try {
-      // Queue payload before handlers run so middleware/proxies can attach
-      // listeners and read during the handler (matches socket chunk arrival).
-      if (payload !== undefined && payload !== null) {
-        ensureContentLength(req.headers, payload);
-        const chunk = typeof payload === "string" ? Buffer.from(payload) : payload;
-        req.push(chunk);
-      }
-
-      self.emit("request", req, res);
-      if (typeof self._handler === "function") {
-        const result = self._handler(req, res);
-        if (result && typeof (result as any).then === "function") {
-          (result as Promise<unknown>).catch((err) => {
-            clearTimeout(timer);
-            reportErr("async", err);
-            if (!res.headersSent) {
-              try {
-                res.statusCode = 500;
-                res.end("Internal Server Error");
-              } catch { /* ignore */ }
-            } else {
-              try { res.end(); } catch { /* ignore */ }
-            }
-          });
-        }
-      }
-
-      req.push(null);
-      req.complete = true;
-    } catch (err) {
-      clearTimeout(timer);
-      reportErr("sync", err);
-      if (!res.headersSent) {
-        try {
-          res.statusCode = 500;
-          res.end("Internal Server Error");
-        } catch { /* ignore */ }
-      }
-      reject(err);
-    }
+      const problem = `timed out after ${TIMEOUTS.HTTP_DISPATCH_SAFETY}ms for ${method} ${target}`;
+      report(`[nodepod] dispatchRequest ${problem}, middleware never responded\n`);
+      reject(new Error(`dispatchRequest ${problem}`));
+      exchange.cancel();
+    }, TIMEOUTS.HTTP_DISPATCH_SAFETY);
+    const exchange: Exchange = this[kServe](method, target, lines, body, {
+      head: (sent: ServerResponse) => void (response = sent),
+      body: (bytes: Uint8Array) => void chunks.push(bytes),
+      end: () => {
+        clearTimeout(timer);
+        const whole = chunks.length === 1 ? (chunks[0] as Buffer) : Buffer.concat(chunks);
+        ownedResponseBodies.add(whole);
+        resolve({
+          statusCode: response.statusCode,
+          statusMessage: response.statusMessage,
+          headers: sentHeaders(sentLines(response)),
+          body: whole,
+        });
+      },
+      fail: () => {
+        clearTimeout(timer);
+        reject(nodeError(Error, "ECONNRESET", "socket hang up"));
+      },
+    } satisfies Receiver);
   });
 };
 
-// createServer
-
-export function createServer(
-  optsOrHandler?: Record<string, unknown> | HttpHandler,
-  handler?: HttpHandler,
-): Server {
-  return new Server(optsOrHandler, handler);
-}
-
-// STATUS_CODES & METHODS
-
-export const STATUS_CODES: Record<number, string> = {
-  100: "Continue",
-  101: "Switching Protocols",
-  102: "Processing",
-  103: "Early Hints",
-  200: "OK",
-  201: "Created",
-  202: "Accepted",
-  203: "Non-Authoritative Information",
-  204: "No Content",
-  205: "Reset Content",
-  206: "Partial Content",
-  207: "Multi-Status",
-  208: "Already Reported",
-  226: "IM Used",
-  300: "Multiple Choices",
-  301: "Moved Permanently",
-  302: "Found",
-  303: "See Other",
-  304: "Not Modified",
-  305: "Use Proxy",
-  307: "Temporary Redirect",
-  308: "Permanent Redirect",
-  400: "Bad Request",
-  401: "Unauthorized",
-  402: "Payment Required",
-  403: "Forbidden",
-  404: "Not Found",
-  405: "Method Not Allowed",
-  406: "Not Acceptable",
-  407: "Proxy Authentication Required",
-  408: "Request Timeout",
-  409: "Conflict",
-  410: "Gone",
-  411: "Length Required",
-  412: "Precondition Failed",
-  413: "Payload Too Large",
-  414: "URI Too Long",
-  415: "Unsupported Media Type",
-  416: "Range Not Satisfiable",
-  417: "Expectation Failed",
-  418: "I'm a Teapot",
-  421: "Misdirected Request",
-  422: "Unprocessable Entity",
-  423: "Locked",
-  424: "Failed Dependency",
-  425: "Too Early",
-  426: "Upgrade Required",
-  428: "Precondition Required",
-  429: "Too Many Requests",
-  431: "Request Header Fields Too Large",
-  451: "Unavailable For Legal Reasons",
-  500: "Internal Server Error",
-  501: "Not Implemented",
-  502: "Bad Gateway",
-  503: "Service Unavailable",
-  504: "Gateway Timeout",
-  505: "HTTP Version Not Supported",
-  506: "Variant Also Negotiates",
-  507: "Insufficient Storage",
-  508: "Loop Detected",
-  509: "Bandwidth Limit Exceeded",
-  510: "Not Extended",
-  511: "Network Authentication Required",
-};
-
-export const METHODS = [
-  "GET",
-  "POST",
-  "PUT",
-  "DELETE",
-  "PATCH",
-  "HEAD",
-  "OPTIONS",
-  "CONNECT",
-  "TRACE",
-];
-
-// CORS proxy helper — unified with cross-origin.ts allowlist
-
-// ClientRequest  (fetch-backed)
-
-export interface ClientRequest extends OutgoingMessage {
-  method: string;
-  path: string;
-  readonly headers: Record<string, string | string[]>;
-  aborted: boolean;
-  reusedSocket: boolean;
-  maxHeadersCount: number | null;
-  readonly socket: TcpSocket;
-  readonly connection: TcpSocket;
-  write(chunk: any, encOrCb?: any, cb?: any): boolean;
-  end(dataOrCb?: any, encOrCb?: any, cb?: any): this;
-  abort(): void;
-  setTimeout(ms: number, handler?: () => void): this;
-  setNoDelay(noDelay?: boolean): void;
-  setSocketKeepAlive(enable?: boolean, initialDelay?: number): void;
-}
-
-export interface ClientRequestConstructor {
-  new (opts: ConnectionOptions, proto?: "http" | "https"): ClientRequest;
-  (this: any, opts: ConnectionOptions, proto?: "http" | "https"): void;
-  prototype: any;
-}
-
-export const ClientRequest = function ClientRequest(
-  this: any,
-  opts: ConnectionOptions,
-  proto?: "http" | "https",
-) {
-  if (!this) return;
-  OutgoingMessage.call(this);
-
-  this._opts = opts;
-  this._proto = proto || "http";
-  this.method = opts.method ?? "GET";
-  this.path = opts.path ?? "/";
-  this._pending = [];
-  this._cancelled = false;
-  this._timedOut = false;
-  this._waitMs = null;
-  this._waitTimer = null;
-  this._sealed = false;
-  this._socket = new TcpSocket();
-  this.aborted = false;
-  this.reusedSocket = false;
-  this.maxHeadersCount = null;
-
-  const given = opts.headers as Record<string, string | string[]> | string[] | [string, string][] | undefined;
-  if (Array.isArray(given)) {
-    // either pairs, or names and values in turn
-    const flat = given.flat() as string[];
-    for (let i = 0; i + 1 < flat.length; i += 2) this.appendHeader(flat[i], flat[i + 1]);
-  } else if (given) {
-    for (const [k, v] of Object.entries(given)) this.setHeader(k, v);
-  }
-  if (opts.auth && !this.hasHeader("authorization")) {
-    this.setHeader("Authorization", `Basic ${Buffer.from(opts.auth).toString("base64")}`);
-  }
-  // Emit socket event async
-  const self = this;
-  queueMicrotask(() => self.emit("socket", self._socket));
-} as unknown as ClientRequestConstructor;
-
-Object.setPrototypeOf(ClientRequest.prototype, OutgoingMessage.prototype);
-
-// Getters for socket/connection
-Object.defineProperty(ClientRequest.prototype, "socket", {
-  get: function (this: any) { return this._socket; },
-  configurable: true,
-});
-
-Object.defineProperty(ClientRequest.prototype, "connection", {
-  get: function (this: any) { return this._socket; },
-  configurable: true,
-});
-
-Object.defineProperty(ClientRequest.prototype, "headers", {
-  get: function (this: any) { return sentHeaders(this); },
-  configurable: true,
-});
-
-ClientRequest.prototype._implicitHeader = function _implicitHeader(): void {
-  this.headersSent = true;
-};
-
-ClientRequest.prototype.write = function write(
-  chunk: Uint8Array | string,
-  encOrCb?: BufferEncoding | ((err?: Error | null) => void),
-  cb?: (err?: Error | null) => void,
-): boolean {
-  this.headersSent = true;
-  const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-  this._pending.push(buf);
-  const fn = typeof encOrCb === "function" ? encOrCb : cb;
-  if (fn) queueMicrotask(() => fn(null));
-  return true;
-};
-
-ClientRequest.prototype.end = function end(
-  dataOrCb?: Uint8Array | string | (() => void),
-  encOrCb?: BufferEncoding | (() => void),
-  cb?: () => void,
-): any {
-  if (this._sealed) return this;
-  this._sealed = true;
-  this.finished = true;
-  this.headersSent = true;
-
-  let finalCb = cb;
-  if (typeof dataOrCb === "function") {
-    finalCb = dataOrCb;
-  } else if (dataOrCb !== undefined) {
-    this.write(dataOrCb as Uint8Array | string);
-  }
-  if (typeof encOrCb === "function") finalCb = encOrCb;
-
-  const self = this;
-  self._dispatch()
-    .then(() => {
-      if (finalCb) finalCb();
-    })
-    .catch((err: Error) => self.emit("error", err));
-
-  return this;
-};
-
-ClientRequest.prototype.abort = function abort(): void {
-  this._cancelled = true;
-  this.aborted = true;
-  if (this._waitTimer) clearTimeout(this._waitTimer);
-  this.emit("abort");
-};
-
-ClientRequest.prototype.setTimeout = function setTimeout(ms: number, handler?: () => void): any {
-  this._waitMs = ms;
-  if (handler) this.once("timeout", handler);
-  return this;
-};
-
-ClientRequest.prototype.setNoDelay = function setNoDelay(_noDelay?: boolean): void {
-  // No-op
-};
-
-ClientRequest.prototype.setSocketKeepAlive = function setSocketKeepAlive(
-  _enable?: boolean,
-  _initialDelay?: number,
-): void {
-  // No-op
-};
-
-/* ---------- ClientRequest internal dispatch ---------- */
-
-ClientRequest.prototype._dispatch = async function _dispatch(): Promise<void> {
-  if (this._cancelled) return;
-
-  try {
-    const scheme = this._proto === "https" ? "https:" : "http:";
-    let hostname = this._opts.hostname ?? "";
-    let portSuffix = this._opts.port ? `:${this._opts.port}` : "";
-    if (!hostname && this._opts.host) {
-      const parts = this._opts.host.split(":");
-      hostname = parts[0];
-      if (!portSuffix && parts[1]) portSuffix = `:${parts[1]}`;
-    }
-    if (!hostname) hostname = "localhost";
-    const endpoint = `${scheme}//${hostname}${portSuffix}${this._opts.path ?? "/"}`;
-
-    const headers = sentHeaders(this) as Record<string, string>;
-
-    // WebSocket upgrade -- delegate to native browser WS
-    if (String(headers["upgrade"]).toLowerCase() === "websocket") {
-      this._bridgeWebSocket(endpoint);
-      return;
-    }
-
-    // Route requests to virtual servers through the registry instead of fetch
-    const isLocal = hostname === "localhost" || hostname === "127.0.0.1" || hostname === "0.0.0.0";
-    const port = Number(this._opts.port) || (this._proto === "https" ? 443 : 80);
-    if (isLocal) {
-      const body = this._pending.length > 0 ? Buffer.concat(this._pending) : undefined;
-      if (body) ensureContentLength(headers, body);
-      this._armWaitTimer();
-      const vServer = _registry.get(port);
-      if (vServer) {
-        try {
-          const result = await vServer.dispatchRequest(
-            this.method,
-            this._opts.path ?? "/",
-            headers,
-            body,
-          );
-          if (this._cancelled || this._timedOut) return;
-          this._clearWaitTimer();
-          this._emitMappedResponse(result.statusCode, result.statusMessage, result.headers, result.body);
-        } catch (err) {
-          this._clearWaitTimer();
-          if (!this._timedOut) this.emit("error", err);
-        }
-        return;
-      }
-      if (_httpClientBridge) {
-        try {
-          const result = await _httpClientBridge(
-            port,
-            this.method,
-            this._opts.path ?? "/",
-            headers,
-            body,
-          );
-          if (this._cancelled || this._timedOut) return;
-          this._clearWaitTimer();
-          this._emitMappedResponse(result.statusCode, result.statusMessage, result.headers, result.body);
-        } catch (err) {
-          this._clearWaitTimer();
-          if (!this._timedOut) this.emit("error", err);
-        }
-        return;
-      }
-      this._clearWaitTimer();
-      // No virtual server on this port — emit ECONNREFUSED
-      const err = new Error(`connect ECONNREFUSED ${hostname}:${port}`) as NodeJS.ErrnoException;
-      err.code = "ECONNREFUSED";
-      err.errno = -111;
-      (err as any).syscall = "connect";
-      (err as any).address = hostname;
-      (err as any).port = port;
-      this.emit("error", err);
-      return;
-    }
-
-    let targetUrl: string;
-    try {
-      targetUrl = resolveProxyUrl(endpoint);
-    } catch (e) {
-      const err = e instanceof Error ? e : new Error(String(e));
-      this.emit("error", err);
-      return;
-    }
-
-    const init: RequestInit = { method: this.method, headers };
-    if (
-      this._pending.length > 0 &&
-      this.method !== "GET" &&
-      this.method !== "HEAD"
-    ) {
-      init.body = Buffer.concat(this._pending);
-    }
-
-    const ac = new AbortController();
-    init.signal = ac.signal;
-
-    if (this._waitMs) {
-      this._waitTimer = setTimeout(() => {
-        this._timedOut = true;
-        ac.abort();
-        this.emit("timeout");
-      }, this._waitMs);
-    }
-
-    const resp = await fetch(targetUrl, init);
-    this._clearWaitTimer();
-    if (this._cancelled || this._timedOut) return;
-
-    const incoming = await this._mapResponse(resp);
-    // Emit headers first (complete=false), then inject body so listeners see Node ordering.
-    this.emit("response", incoming);
-    const raw = (incoming as any)._pendingBody as Buffer | null | undefined;
-    if (raw !== undefined) {
-      delete (incoming as any)._pendingBody;
-      incoming._injectBody(this.method === "HEAD" ? null : raw);
-    }
-  } catch (err) {
-    this._clearWaitTimer();
-    if (this._cancelled || this._timedOut) return;
-    if (err instanceof Error && err.name === "AbortError") return;
-    this.emit("error", err);
-  }
-};
-
-ClientRequest.prototype._armWaitTimer = function _armWaitTimer(): void {
-  if (!this._waitMs || this._waitTimer) return;
-  const self = this;
-  this._waitTimer = setTimeout(() => {
-    self._timedOut = true;
-    self._waitTimer = null;
-    self.emit("timeout");
-  }, this._waitMs);
-};
-
-ClientRequest.prototype._clearWaitTimer = function _clearWaitTimer(): void {
-  if (this._waitTimer) {
-    clearTimeout(this._waitTimer);
-    this._waitTimer = null;
-  }
-};
-
-ClientRequest.prototype._emitMappedResponse = function _emitMappedResponse(
-  statusCode: number,
-  statusMessage: string,
-  headers: Record<string, string | string[] | undefined>,
-  body: Buffer | string | null | undefined,
-): void {
-  const incoming = new IncomingMessage();
-  incoming.statusCode = statusCode;
-  incoming.statusMessage = statusMessage;
-  applyHeadersToIncomingMessage(incoming, headers);
-  this.emit("response", incoming);
-  const payload =
-    this.method === "HEAD"
-      ? null
-      : body === undefined
-        ? null
-        : typeof body === "string"
-          ? Buffer.from(body)
-          : body;
-  incoming._injectBody(payload);
-};
-
-ClientRequest.prototype._mapResponse = async function _mapResponse(resp: Response): Promise<IncomingMessage> {
-  const msg = new IncomingMessage();
-  msg.statusCode = resp.status;
-  msg.statusMessage = resp.statusText || STATUS_CODES[resp.status] || "";
-  applyHeadersToIncomingMessage(msg, fetchHeadersToNodeRecord(resp.headers));
-  const raw = await resp.arrayBuffer();
-  // Stash body so caller can emit('response') before injecting (complete ordering).
-  (msg as any)._pendingBody = Buffer.from(raw);
-  return msg;
-};
-
-/* ---------- WebSocket upgrade bridge ---------- */
-
-ClientRequest.prototype._bridgeWebSocket = function _bridgeWebSocket(url: string): void {
-  const wsUrl = url.replace(/^https:/, "wss:").replace(/^http:/, "ws:");
-  const wsKey = String(this.getHeader("sec-websocket-key") ?? "");
-  const WS = _NativeWebSocket;
-
-  if (!WS) {
-    const self = this;
-    setTimeout(
-      () => self.emit("error", new TypeError("No WebSocket available")),
-      0,
-    );
-    return;
-  }
-
-  const acceptDigest = createHash("sha1")
-    .update(wsKey + WS_GUID)
-    .digest("base64") as string;
-
-  let ws: globalThis.WebSocket;
-  try {
-    ws = new WS(wsUrl);
-    ws.binaryType = "arraybuffer";
-  } catch (e) {
-    const self = this;
-    setTimeout(
-      () => self.emit("error", e instanceof Error ? e : new Error(String(e))),
-      0,
-    );
-    return;
-  }
-
-  const pipe = new TcpSocket();
-  let outboundBuf = new Uint8Array(0);
-
-  pipe.write = ((
-    chunk: Uint8Array | string,
-    encOrCb?: BufferEncoding | ((err?: Error | null) => void),
-    cb?: (err?: Error | null) => void,
-  ): boolean => {
-    const raw =
-      typeof chunk === "string" ? Buffer.from(chunk) : new Uint8Array(chunk);
-    const fn = typeof encOrCb === "function" ? encOrCb : cb;
-
-    const merged = new Uint8Array(outboundBuf.length + raw.length);
-    merged.set(outboundBuf, 0);
-    merged.set(raw, outboundBuf.length);
-    outboundBuf = merged;
-
-    while (outboundBuf.length >= 2) {
-      const frame = decodeFrame(outboundBuf);
-      if (!frame) break;
-      outboundBuf = outboundBuf.slice(frame.consumed);
-
-      if (ws.readyState !== WS.OPEN) continue;
-
-      switch (frame.op) {
-        case 0x08:
-          ws.close();
-          break;
-        case 0x09:
-          ws.send(frame.data);
-          break;
-        case 0x0a:
-          break; // pong -- ignore
-        case 0x01:
-          ws.send(new TextDecoder().decode(frame.data));
-          break;
-        case 0x02:
-          ws.send(frame.data);
-          break;
-      }
-    }
-
-    if (fn) queueMicrotask(() => fn(null));
-    return true;
-  }) as any;
-
-  const self = this;
-
-  ws.onopen = () => {
-    const fakeResp = new IncomingMessage(pipe);
-    fakeResp.statusCode = 101;
-    fakeResp.statusMessage = "Switching Protocols";
-    fakeResp.headers = {
-      upgrade: "websocket",
-      connection: "Upgrade",
-      "sec-websocket-accept": acceptDigest,
-    };
-    fakeResp.complete = true;
-    fakeResp.push(null);
-    self.emit("upgrade", fakeResp, pipe, Buffer.alloc(0));
-  };
-
-  ws.onmessage = (ev: MessageEvent) => {
-    let payload: Uint8Array;
-    let op: number;
-    if (typeof ev.data === "string") {
-      payload = new TextEncoder().encode(ev.data);
-      op = 0x01;
-    } else if (ev.data instanceof ArrayBuffer) {
-      payload = new Uint8Array(ev.data);
-      op = 0x02;
-    } else {
-      return;
-    }
-    const frame = encodeFrame(op, payload, false);
-    pipe._feedData(Buffer.from(frame));
-  };
-
-  ws.onclose = (ev: CloseEvent) => {
-    const code = ev.code || 1000;
-    const closeBuf = new Uint8Array(2);
-    closeBuf[0] = (code >> 8) & 0xff;
-    closeBuf[1] = code & 0xff;
-    const frame = encodeFrame(0x08, closeBuf, false);
-    pipe._feedData(Buffer.from(frame));
-    setTimeout(() => {
-      pipe._feedEnd();
-      // (also when nobody reads it to the end)
-      setTimeout(() => pipe.destroy(), 0);
-    }, 10);
-  };
-
-  ws.onerror = () => {
-    pipe.emit("error", new Error("WebSocket transport error"));
-    pipe.destroy();
-  };
-
-  const origDestroy = pipe.destroy.bind(pipe);
-  pipe.destroy = ((e?: Error): TcpSocket => {
-    if (ws.readyState === WS.OPEN || ws.readyState === WS.CONNECTING)
-      ws.close();
-    return origDestroy(e);
-  }) as any;
-};
-
-// Argument parsing helper
-
-function dissectArgs(
-  first: string | URL | ConnectionOptions,
-  second?: ConnectionOptions | ((r: IncomingMessage) => void),
-  third?: (r: IncomingMessage) => void,
-): { opts: ConnectionOptions; cb?: (r: IncomingMessage) => void } {
-  let opts: ConnectionOptions;
-  let cb = third;
-
-  if (typeof first === "string" || first instanceof URL) {
-    const parsed = new URL(first.toString());
-    opts = {
-      hostname: parsed.hostname,
-      port: parsed.port ? parseInt(parsed.port, 10) : undefined,
-      path: parsed.pathname + parsed.search,
-      method: "GET",
-    };
-    if (parsed.username || parsed.password) {
-      opts.auth = `${decodeURIComponent(parsed.username)}:${decodeURIComponent(parsed.password)}`;
-    }
-    if (typeof second === "function") cb = second;
-    else if (second) opts = { ...opts, ...second };
-  } else {
-    opts = first;
-    if (typeof second === "function") cb = second;
-  }
-
-  return { opts, cb };
+export function createServer(options?: ServerOptions | HttpHandler | null, handler?: HttpHandler): Server {
+  return new Server(options, handler);
 }
 
 // request / get
 
+type OnResponse = (response: IncomingMessage) => void;
+
 export function request(
   first: string | URL | ConnectionOptions,
-  second?: ConnectionOptions | ((r: IncomingMessage) => void),
-  third?: (r: IncomingMessage) => void,
+  second?: ConnectionOptions | OnResponse,
+  third?: OnResponse,
 ): ClientRequest {
-  const { opts, cb } = dissectArgs(first, second, third);
-  const cr = new ClientRequest(opts, "http");
-  if (cb) cr.once("response", cb as unknown as EventHandler);
-  return cr;
+  return new ClientRequest(first, second, third);
 }
 
 export function get(
   first: string | URL | ConnectionOptions,
-  second?: ConnectionOptions | ((r: IncomingMessage) => void),
-  third?: (r: IncomingMessage) => void,
+  second?: ConnectionOptions | OnResponse,
+  third?: OnResponse,
 ): ClientRequest {
-  const { opts, cb } = dissectArgs(first, second, third);
-  const cr = new ClientRequest({ ...opts, method: "GET" }, "http");
-  if (cb) cr.once("response", cb as unknown as EventHandler);
-  cr.end();
-  return cr;
+  const made = request(first, second, third);
+  made.end();
+  return made;
 }
-
-export function _buildClientRequest(
-  first: string | URL | ConnectionOptions,
-  second: ConnectionOptions | ((r: IncomingMessage) => void) | undefined,
-  third: ((r: IncomingMessage) => void) | undefined,
-  proto: "http" | "https",
-): ClientRequest {
-  const { opts, cb } = dissectArgs(first, second, third);
-  const cr = new ClientRequest(opts, proto);
-  if (cb) cr.once("response", cb as unknown as EventHandler);
-  return cr;
-}
-
-// Server registry (global, for server bridge routing)
-
-export type RegistryHook = (port: number, srv: Server) => void;
-
-const _registry = new Map<number, Server>();
-const _serverOwnership = new Map<number, number>(); // port → pid
-let _onBind: RegistryHook | null = null;
-let _onUnbind: ((port: number) => void) | null = null;
-
-export type HttpClientBridge = (
-  port: number,
-  method: string,
-  path: string,
-  headers: Record<string, string>,
-  body?: Buffer,
-) => Promise<CompletedResponse>;
-
-let _httpClientBridge: HttpClientBridge | null = null;
-
-/** Register server on port. Returns false if port is already taken by another server. */
-function _addServer(port: number, srv: Server, ownerPid?: number): boolean {
-  // loop liveness is held by the inner net.TcpServer's TCPServerWrap handle.
-  // this registry is just the port -> Server map for internal routing.
-  const existing = _registry.get(port);
-  if (existing && existing !== srv) return false;
-  _registry.set(port, srv);
-  if (ownerPid !== undefined) _serverOwnership.set(port, ownerPid);
-  if (_onBind) _onBind(port, srv);
-  return true;
-}
-
-function _removeServer(port: number): void {
-  _registry.delete(port);
-  _serverOwnership.delete(port);
-  if (_onUnbind) _onUnbind(port);
-}
-
-export function getServer(port: number): Server | undefined {
-  return _registry.get(port);
-}
-
-export function getAllServers(): Map<number, Server> {
-  return new Map(_registry);
-}
-
-export function closeAllServers(): void {
-  for (const [, srv] of _registry) {
-    try { srv.close(); } catch { /* best effort */ }
-  }
-  _registry.clear();
-  _serverOwnership.clear();
-}
-
-export function closeServersByPid(pid: number): void {
-  for (const [port, ownerPid] of _serverOwnership) {
-    if (ownerPid === pid) {
-      const srv = _registry.get(port);
-      if (srv) {
-        try { srv.close(); } catch { /* best effort */ }
-      }
-      _registry.delete(port);
-      _serverOwnership.delete(port);
-    }
-  }
-}
-
-export function getServerOwner(port: number): number | undefined {
-  return _serverOwnership.get(port);
-}
-
-export function setServerListenCallback(fn: RegistryHook | null): void {
-  _onBind = fn;
-}
-
-export function setServerCloseCallback(
-  fn: ((port: number) => void) | null,
-): void {
-  _onUnbind = fn;
-}
-
-export function setHttpClientBridge(fn: HttpClientBridge | null): void {
-  _httpClientBridge = fn;
-}
-
-export function isLoopbackHostname(hostname: string): boolean {
-  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "0.0.0.0";
-}
-
-/**
- * Deliver a request to the virtual server listening on a loopback port: the
- * one in this worker if it owns the port, otherwise the one another process
- * registered with the main thread. Resolves `null` when nothing listens
- * there (and no bridge exists), so callers can fall back to the network.
- * Used by the global fetch() patch so a pod command can talk to its own
- * dev server the way node's fetch reaches a local socket.
- */
-export async function dispatchLocalRequest(
-  port: number,
-  method: string,
-  path: string,
-  headers: Record<string, string>,
-  body?: Buffer,
-): Promise<CompletedResponse | null> {
-  const vServer = _registry.get(port);
-  if (vServer) return vServer.dispatchRequest(method, path, headers, body);
-  if (!_httpClientBridge) return null;
-  try {
-    return await _httpClientBridge(port, method, path, headers, body);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === "ECONNREFUSED") return null;
-    throw err;
-  }
-}
-
-// Agent
-
-export interface AgentConfig {
-  keepAlive?: boolean;
-  keepAliveMsecs?: number;
-  maxSockets?: number;
-  maxTotalSockets?: number;
-  maxFreeSockets?: number;
-  scheduling?: "fifo" | "lifo";
-  timeout?: number;
-}
-
-export interface Agent extends EventEmitter {
-  maxSockets: number;
-  maxFreeSockets: number;
-  maxTotalSockets: number;
-  sockets: Record<string, TcpSocket[]>;
-  freeSockets: Record<string, TcpSocket[]>;
-  requests: Record<string, IncomingMessage[]>;
-  options: AgentConfig;
-  createConnection(cfg: Record<string, unknown>, done?: (err: Error | null, sock: TcpSocket) => void): TcpSocket;
-  getName(o: { host?: string; port?: number; localAddress?: string }): string;
-  addRequest(r: ClientRequest, o: Record<string, unknown>): void;
-  destroy(): void;
-}
-
-export interface AgentConstructor {
-  new (cfg?: AgentConfig): Agent;
-  (this: any, cfg?: AgentConfig): void;
-  prototype: any;
-}
-
-export const Agent = function Agent(this: any, cfg?: AgentConfig) {
-  if (!(this instanceof (Agent as any))) return new (Agent as any)(cfg);
-  EventEmitter.call(this);
-
-  this.options = cfg ?? {};
-  this.maxSockets = cfg?.maxSockets ?? Infinity;
-  this.maxFreeSockets = cfg?.maxFreeSockets ?? 256;
-  this.maxTotalSockets = cfg?.maxTotalSockets ?? Infinity;
-  this.sockets = {};
-  this.freeSockets = {};
-  this.requests = {};
-} as unknown as AgentConstructor;
-
-Object.setPrototypeOf(Agent.prototype, EventEmitter.prototype);
-
-Agent.prototype.createConnection = function createConnection(
-  _cfg: Record<string, unknown>,
-  done?: (err: Error | null, sock: TcpSocket) => void,
-): TcpSocket {
-  const sock = new TcpSocket();
-  if (done) done(null, sock);
-  return sock;
-};
-
-Agent.prototype.getName = function getName(
-  o: { host?: string; port?: number; localAddress?: string },
-): string {
-  return `${o.host ?? "localhost"}:${o.port ?? 80}:${o.localAddress ?? ""}`;
-};
-
-Agent.prototype.addRequest = function addRequest(
-  _r: ClientRequest,
-  _o: Record<string, unknown>,
-): void {};
-
-Agent.prototype.destroy = function destroy(): void {
-  this.sockets = {};
-  this.freeSockets = {};
-  this.requests = {};
-};
-
-export const globalAgent = new Agent();
-
-// RFC 6455 Sec-WebSocket-Accept GUID (shared with ws polyfill)
-export const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-
-// WebSocket frame codec
-
-export function decodeFrame(raw: Uint8Array): {
-  op: number;
-  data: Uint8Array;
-  consumed: number;
-} | null {
-  if (raw.length < 2) return null;
-
-  const op = raw[0] & 0x0f;
-  const isMasked = (raw[1] & 0x80) !== 0;
-  let len = raw[1] & 0x7f;
-  let cursor = 2;
-
-  if (len === 126) {
-    if (raw.length < 4) return null;
-    len = (raw[2] << 8) | raw[3];
-    cursor = 4;
-  } else if (len === 127) {
-    if (raw.length < 10) return null;
-    len = (raw[6] << 24) | (raw[7] << 16) | (raw[8] << 8) | raw[9];
-    cursor = 10;
-  }
-
-  if (isMasked) {
-    if (raw.length < cursor + 4 + len) return null;
-    const mask = raw.slice(cursor, cursor + 4);
-    cursor += 4;
-    const payload = new Uint8Array(len);
-    for (let i = 0; i < len; i++) payload[i] = raw[cursor + i] ^ mask[i & 3];
-    return { op, data: payload, consumed: cursor + len };
-  }
-
-  if (raw.length < cursor + len) return null;
-  return { op, data: raw.slice(cursor, cursor + len), consumed: cursor + len };
-}
-
-export function encodeFrame(
-  op: number,
-  payload: Uint8Array,
-  masked: boolean,
-): Uint8Array {
-  const pLen = payload.length;
-  let headerLen = 2;
-  if (pLen > 125 && pLen <= 0xffff) headerLen += 2;
-  else if (pLen > 0xffff) headerLen += 8;
-  if (masked) headerLen += 4;
-
-  const frame = new Uint8Array(headerLen + pLen);
-  frame[0] = 0x80 | op;
-
-  let pos = 2;
-  if (pLen <= 125) {
-    frame[1] = (masked ? 0x80 : 0) | pLen;
-  } else if (pLen <= 0xffff) {
-    frame[1] = (masked ? 0x80 : 0) | 126;
-    frame[2] = (pLen >> 8) & 0xff;
-    frame[3] = pLen & 0xff;
-    pos = 4;
-  } else {
-    frame[1] = (masked ? 0x80 : 0) | 127;
-    frame[2] = 0;
-    frame[3] = 0;
-    frame[4] = 0;
-    frame[5] = 0;
-    frame[6] = (pLen >> 24) & 0xff;
-    frame[7] = (pLen >> 16) & 0xff;
-    frame[8] = (pLen >> 8) & 0xff;
-    frame[9] = pLen & 0xff;
-    pos = 10;
-  }
-
-  if (masked) {
-    const maskKey = new Uint8Array(4);
-    if (typeof crypto !== "undefined" && crypto.getRandomValues) {
-      crypto.getRandomValues(maskKey);
-    } else {
-      for (let i = 0; i < 4; i++) maskKey[i] = Math.floor(Math.random() * 256);
-    }
-    frame.set(maskKey, pos);
-    pos += 4;
-    for (let i = 0; i < pLen; i++) frame[pos + i] = payload[i] ^ maskKey[i & 3];
-  } else {
-    frame.set(payload, pos);
-  }
-
-  return frame;
-}
-
-export { OutgoingMessage, validateHeaderName, validateHeaderValue };
 
 // the browser's own
 export const { WebSocket, CloseEvent, MessageEvent } = globalThis;
@@ -1654,8 +500,6 @@ export const maxHeaderSize = 16384;
 export function setMaxIdleHTTPParsers(max: number): void {
   requireInteger(max, "max", 1);
 }
-
-// Default export
 
 export default {
   Server,
@@ -1682,7 +526,6 @@ export default {
   setHttpClientBridge,
   dispatchLocalRequest,
   isLoopbackHostname,
-  _buildClientRequest,
   Agent,
   globalAgent,
   decodeFrame,

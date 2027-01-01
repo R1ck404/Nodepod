@@ -4,9 +4,11 @@
 
 import { isExitSentinel } from "../helpers/event-loop.js";
 import { isInternalVfsPath } from "../constants/internal-vfs-paths.js";
+import { inspect } from "./inspect.js";
 import { setImmediate, clearImmediate } from "./timers.js";
-import { invalidArgType, nodeError, requireFunction } from "../helpers/argument-errors.js";
+import { invalidArgType, nodeError, requireBoolean, requireFunction, requireNumber } from "../helpers/argument-errors.js";
 import { on, once } from "../helpers/event-waiting.js";
+import { withName } from "../helpers/class-names.js";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type EventHandler = (...args: any[]) => void;
@@ -20,19 +22,17 @@ let DEFAULT_CEILING = 10;
 export const errorMonitor: unique symbol = Symbol("events.errorMonitor");
 /** The method that gets the rejections of async listeners (captureRejections). */
 export const captureRejectionSymbol: unique symbol = Symbol.for("nodejs.rejection") as never;
-let captureRejectionsByDefault = false;
 const kCapture = Symbol("kCapture");
+
+/**
+ * By event, what an emitter does when a listener throws or rejects: a server
+ * still has to answer. (Programs don't get this: they see the default export.)
+ */
+export const kOnFailure = Symbol("kOnFailure");
 
 // where setMaxListeners() keeps the number for an EventTarget
 export const kMaxEventTargetListeners: unique symbol = Symbol("events.maxEventTargetListeners");
 export const kMaxEventTargetListenersWarned: unique symbol = Symbol("events.maxEventTargetListenersWarned");
-
-function checkListenerCount(value: unknown, name: string): void {
-  if (typeof value !== "number") throw invalidArgType(name, "of type number", value);
-  if (Number.isNaN(value) || value < 0) {
-    throw nodeError(RangeError, "ERR_OUT_OF_RANGE", `The value of "${name}" is out of range. It must be >= 0. Received ${value}`);
-  }
-}
 
 // VFS->chokidar HMR bridge: chokidar's async fs.watch() setup chain doesn't
 // complete in browser, so we detect FSWatchers by _watched Map and bridge
@@ -88,25 +88,18 @@ function _bridgeVfsToWatcher(watcher: EventEmitter): void {
   watcher.once('close', selfCleanup);
 }
 
-// lazily init the listener map (handles Object.create() bypassing constructor)
-function _reg(self: any): Map<string, EventHandler[]> {
-  if (!self._registry) self._registry = new Map<string, EventHandler[]>();
-  return self._registry;
-}
+// What an emitter knows about its listeners is in properties with Node's names:
+// there are packages that read them, and copies of this class (`events` on npm,
+// eventemitter wrappers) that share them. By event a function, or several in an array.
+type Listeners = Record<string | symbol, EventHandler | (EventHandler[] & { warned?: boolean }) | undefined>;
 
-function _ensureSlot(self: any, name: string): EventHandler[] {
-  const reg = _reg(self);
-  let slot = reg.get(name);
-  if (!slot) {
-    slot = [];
-    reg.set(name, slot);
-  }
-  return slot;
-}
+const noListeners = (): Listeners => Object.create(null);
+
+/** Whether an emitter had its own `_events` before the constructor ran; then events stay in it. */
+const kShapeMode = Symbol("shapeMode");
 
 export interface EventEmitter {
-  _registry: Map<string, EventHandler[]>;
-  _ceiling: number;
+  _maxListeners: number | undefined;
   addListener(name: string, handler: EventHandler): this;
   on(name: string, handler: EventHandler): this;
   once(name: string, handler: EventHandler): this;
@@ -116,7 +109,7 @@ export interface EventEmitter {
   emit(name: string, ...payload: unknown[]): boolean;
   listeners(name: string): EventHandler[];
   rawListeners(name: string): EventHandler[];
-  listenerCount(name: string): number;
+  listenerCount(name: string, handler?: EventHandler): number;
   eventNames(): string[];
   setMaxListeners(limit: number): this;
   getMaxListeners(): number;
@@ -140,73 +133,111 @@ export interface EventEmitterConstructor {
   getEventListeners(target: EventEmitter, name: string): EventHandler[];
 }
 
-export const EventEmitter = function EventEmitter(this: any, options?: EventEmitterOptions) {
-  // guard against double-init (e.g. super() + EventEmitter.call(this))
-  if (this && !this._registry) {
-    this._registry = new Map<string, EventHandler[]>();
+export const EventEmitter = withName("EventEmitter", function (this: any, options?: EventEmitterOptions) {
+  if (this) init.call(this, options);
+} as unknown as EventEmitterConstructor);
+
+function init(this: any, options?: EventEmitterOptions): void {
+  // (not those of a prototype that is an emitter itself)
+  if (this._events === undefined || this._events === Object.getPrototypeOf(this)?._events) {
+    this._events = noListeners();
+    this._eventsCount = 0;
+    this[kShapeMode] = false;
+  } else {
+    this[kShapeMode] = true;
   }
-  if (this && this._ceiling === undefined) {
-    this._ceiling = DEFAULT_CEILING;
-  }
+  this._maxListeners ||= undefined;
   const capture = options?.captureRejections;
-  if (capture !== undefined && typeof capture !== "boolean") {
-    throw invalidArgType("options.captureRejections", "of type boolean", capture);
+  if (capture) {
+    requireBoolean(capture, "options.captureRejections");
+    this[kCapture] = capture;
+  } else {
+    this[kCapture] = (EventEmitter.prototype as any)[kCapture];
   }
-  if (this && (capture ?? captureRejectionsByDefault)) {
-    Object.defineProperty(this, kCapture, { value: true, configurable: true });
-  }
-} as unknown as EventEmitterConstructor;
+}
+
+Object.assign(EventEmitter.prototype, { _events: undefined, _eventsCount: 0, _maxListeners: undefined });
+Object.defineProperty(EventEmitter.prototype, kCapture, { value: false, writable: true });
 
 // What an async listener rejects with goes to the emitter's own handler, or
 // to 'error'. In a tick of its own, so that an error thrown there is uncaught.
 function captureRejection(emitter: any, result: unknown, name: string, payload: unknown[]): void {
-  const then = (result as PromiseLike<unknown> | undefined)?.then;
-  if (typeof then !== "function") return;
-  then.call(result, undefined, (error: unknown) => {
-    globalThis.process.nextTick(() => {
-      if (typeof emitter[captureRejectionSymbol] === "function") {
-        emitter[captureRejectionSymbol](error, name, ...payload);
-        return;
-      }
-      // (an async 'error' listener that rejects must not call itself again)
-      const capturing = Object.getOwnPropertyDescriptor(emitter, kCapture)!;
-      Object.defineProperty(emitter, kCapture, { value: false, configurable: true });
-      try {
-        emitter.emit("error", error);
-      } finally {
-        Object.defineProperty(emitter, kCapture, capturing);
-      }
+  try {
+    const then = (result as PromiseLike<unknown>).then;
+    if (typeof then !== "function") return;
+    then.call(result, undefined, (error: unknown) => {
+      globalThis.process.nextTick(() => {
+        if (typeof emitter[captureRejectionSymbol] === "function") {
+          emitter[captureRejectionSymbol](error, name, ...payload);
+          return;
+        }
+        // (an async 'error' listener that rejects must not call itself again)
+        const capturing = emitter[kCapture];
+        emitter[kCapture] = false;
+        try {
+          emitter.emit("error", error);
+        } finally {
+          emitter[kCapture] = capturing;
+        }
+      });
     });
-  });
-}
-
-// node emits 'newListener' before a listener is added and 'removeListener'
-// after one is removed, with the original function for once() wrappers.
-// libraries use them to react to subscriptions (IPC channels ref only while
-// someone listens for 'message', signal-exit, ...).
-function _announceAdd(target: any, name: string, handler: EventHandler): void {
-  if (_reg(target).has("newListener")) {
-    target.emit("newListener", name, (handler as any).listener ?? handler);
+  } catch (error) {
+    emitter.emit("error", error);
   }
 }
 
-function _announceRemove(target: any, name: string, handler: EventHandler): void {
-  if (_reg(target).has("removeListener")) {
-    target.emit("removeListener", name, (handler as any).listener ?? handler);
+function warnOfLeak(emitter: any, name: string | symbol, count: number, limit: number): void {
+  const warning = new Error(
+    `Possible EventEmitter memory leak detected. ${count} ${String(name)} listeners ` +
+      `added to ${inspect(emitter, { depth: -1 })}. MaxListeners is ${limit}. Use emitter.setMaxListeners() to increase limit`,
+  );
+  warning.name = "MaxListenersExceededWarning";
+  globalThis.process?.emitWarning?.(Object.assign(warning, { emitter, type: name, count }));
+}
+
+// Node emits 'newListener' before a listener is added and 'removeListener'
+// after one is removed, with the original function for once() wrappers.
+// Libraries use them to react to subscriptions (IPC channels ref only while
+// someone listens for 'message', signal-exit, ...).
+function addListenerTo(emitter: any, name: string, handler: EventHandler, first: boolean): void {
+  requireFunction(handler, "listener");
+  let events: Listeners | undefined = emitter._events;
+  if (events === undefined) {
+    events = emitter._events = noListeners();
+    emitter._eventsCount = 0;
+  } else if (events.newListener !== undefined) {
+    emitter.emit("newListener", name, (handler as any).listener ?? handler);
+    // (a listener of that can have removed them all)
+    events = emitter._events as Listeners;
+  }
+  const existing = events[name];
+  if (existing === undefined) {
+    events[name] = handler;
+    emitter._eventsCount++;
+    return;
+  }
+  let several;
+  if (typeof existing === "function") {
+    several = events[name] = first ? [handler, existing] : [existing, handler];
+  } else {
+    several = existing;
+    if (first) several.unshift(handler);
+    else several.push(handler);
+  }
+  const limit = emitter._maxListeners ?? EventEmitter.defaultMaxListeners;
+  if (limit > 0 && several.length > limit && !(several as { warned?: boolean }).warned) {
+    (several as { warned?: boolean }).warned = true;
+    warnOfLeak(emitter, name, several.length, limit);
   }
 }
 
 EventEmitter.prototype.addListener = function addListener(name: string, handler: EventHandler): any {
-  _announceAdd(this, name, handler);
-  const slot = _ensureSlot(this, name);
-  slot.push(handler);
-
+  addListenerTo(this, name, handler, false);
   // VFS->chokidar HMR bridge: detect FSWatcher by _watched Map
-  if (name === 'change' && !_vfsBridged.has(this) && (this as any)._watched instanceof Map) {
+  if (name === "change" && !_vfsBridged.has(this) && (this as any)._watched instanceof Map) {
     _vfsBridged.add(this);
     _bridgeVfsToWatcher(this as any);
   }
-
   return this;
 };
 
@@ -214,180 +245,210 @@ EventEmitter.prototype.addListener = function addListener(name: string, handler:
 // subclass overrides cause infinite recursion
 EventEmitter.prototype.on = EventEmitter.prototype.addListener;
 
-EventEmitter.prototype.once = function once(name: string, handler: EventHandler): any {
-  const self = this;
-  const wrapper: EventHandler = function (this: any, ...payload: unknown[]) {
-    self.removeListener(name, wrapper);
-    handler.apply(self, payload);
-  };
-  // Node exposes the original on wrapper.listener so removeListener(original) works
-  (wrapper as any).listener = handler;
-  // use _ensureSlot directly, not addListener, to avoid recursion
-  _announceAdd(this, name, wrapper);
-  const slot = _ensureSlot(this, name);
-  slot.push(wrapper);
+EventEmitter.prototype.prependListener = function prependListener(name: string, handler: EventHandler): any {
+  addListenerTo(this, name, handler, true);
   return this;
 };
 
-EventEmitter.prototype.removeListener = function removeListener(name: string, handler: EventHandler): any {
-  const slot = _reg(this).get(name);
-  if (slot) {
-    let pos = slot.indexOf(handler);
-    if (pos === -1) {
-      // once-wrappers: match by .listener === original handler (Node parity)
-      pos = slot.findIndex(
-        (fn) => (fn as any).listener === handler,
-      );
+/** Has the listener itself as `listener`, by which it is found again. */
+function onceWrapper(emitter: EventEmitter, name: string, listener: EventHandler): EventHandler {
+  let fired = false;
+  const wrapper = (...payload: unknown[]) => {
+    if (fired) return;
+    emitter.removeListener(name, wrapper);
+    fired = true;
+    return listener.apply(emitter, payload);
+  };
+  wrapper.listener = listener;
+  return wrapper;
+}
+
+// (these two go through on() and prependListener(), which classes override)
+EventEmitter.prototype.once = function once(name: string, handler: EventHandler): any {
+  requireFunction(handler, "listener");
+  this.on(name, onceWrapper(this, name, handler));
+  return this;
+};
+
+EventEmitter.prototype.prependOnceListener = function prependOnceListener(name: string, handler: EventHandler): any {
+  requireFunction(handler, "listener");
+  this.prependListener(name, onceWrapper(this, name, handler));
+  return this;
+};
+
+EventEmitter.prototype.removeListener = function removeListener(this: any, name: string, handler: EventHandler): any {
+  requireFunction(handler, "listener");
+  const events: Listeners | undefined = this._events;
+  const list = events?.[name];
+  if (events === undefined || list === undefined) return this;
+  if (typeof list === "function") {
+    const original = (list as any).listener;
+    if (list !== handler && original !== handler) return this;
+    this._eventsCount--;
+    if (this[kShapeMode]) events[name] = undefined;
+    else if (this._eventsCount === 0) this._events = noListeners();
+    else {
+      delete events[name];
+      if (events.removeListener) this.emit("removeListener", name, original ?? handler);
     }
-    if (pos !== -1) {
-      const [removed] = slot.splice(pos, 1);
-      _announceRemove(this, name, removed);
-    }
+    return this;
   }
+  // the one that was added last, by itself or with once()
+  let position = list.length - 1;
+  while (position >= 0 && list[position] !== handler && (list[position] as any).listener !== handler) position--;
+  if (position < 0) return this;
+  list.splice(position, 1);
+  if (list.length === 1) events[name] = list[0];
+  if (events.removeListener !== undefined) this.emit("removeListener", name, handler);
   return this;
 };
 
 EventEmitter.prototype.off = EventEmitter.prototype.removeListener;
 
-EventEmitter.prototype.removeAllListeners = function removeAllListeners(name?: string): any {
-  const reg = _reg(this);
-  if (!reg.has("removeListener")) {
-    if (name !== undefined) reg.delete(name);
-    else reg.clear();
+EventEmitter.prototype.removeAllListeners = function removeAllListeners(this: any, name?: string): any {
+  const events: Listeners | undefined = this._events;
+  if (events === undefined) return this;
+  const all = arguments.length === 0;
+  if (events.removeListener === undefined) {
+    if (all || (events[name!] !== undefined && --this._eventsCount === 0)) {
+      this._events = noListeners();
+      this._eventsCount = 0;
+    } else {
+      delete events[name!];
+    }
+    this[kShapeMode] = false;
     return this;
   }
-  // announce each removal, newest first, like node; 'removeListener'
-  // listeners go last so they hear about everything else
-  const names = name !== undefined
-    ? [name]
-    : [...reg.keys()].filter((n) => n !== "removeListener").concat("removeListener");
-  for (const n of names) {
-    const slot = reg.get(n);
-    if (!slot) continue;
-    for (let i = slot.length - 1; i >= 0; i--) this.removeListener(n, slot[i]);
-    reg.delete(n);
+  // announce each removal; the 'removeListener' listeners go last, so that
+  // they hear about everything else
+  if (all) {
+    for (const key of Reflect.ownKeys(events)) {
+      if (key !== "removeListener") this.removeAllListeners(key);
+    }
+    this.removeAllListeners("removeListener");
+    this._events = noListeners();
+    this._eventsCount = 0;
+    this[kShapeMode] = false;
+    return this;
   }
+  const list = events[name!];
+  if (typeof list === "function") this.removeListener(name, list);
+  else if (list !== undefined) for (let i = list.length - 1; i >= 0; i--) this.removeListener(name, list[i]);
   return this;
 };
 
-EventEmitter.prototype.emit = function emit(name: string, ...payload: unknown[]): boolean {
-  const slot = _reg(this).get(name);
-  if (name === "error" && _reg(this).has(errorMonitor as never)) this.emit(errorMonitor as never, ...payload);
-  if (!slot || slot.length === 0) {
-    if (name === "error") {
-      const problem = payload[0];
-      if (problem instanceof Error) throw problem;
-      throw new Error("Unhandled error event");
-    }
-    return false;
+/** What emit("error") throws when nobody listens for it. */
+function unhandled(problem: unknown): unknown {
+  if (problem instanceof Error) return problem;
+  let shown;
+  try {
+    shown = inspect(problem);
+  } catch {
+    shown = problem;
   }
+  return Object.assign(nodeError(Error, "ERR_UNHANDLED_ERROR", `Unhandled error. (${shown})`), { context: problem });
+}
 
-  // node's EventEmitter.emit is fire-and-forget. returned Promises from
-  // async listeners are NOT awaited and do NOT keep the event loop alive.
-  // an earlier version of this polyfill registered a Handle per async
-  // listener Promise, which broke parity (any listener returning a
-  // never-settling Promise leaked a refed Handle, which e.g. made vite's
-  // `q` shortcut fail to exit). fire-and-forget is correct.
-  //
-  // process.exit() throws our branded ProcessExitSentinel and we let it
-  // propagate so the wait loop sees didExit and short-circuits the rest
-  // of the handlers. other errors swallowed (matches node's per-listener
-  // exception handling in events.js for non-error events).
+// Nothing waits for the promises of async listeners, and they don't keep a
+// program alive either.
+//
+// process.exit() throws our branded ProcessExitSentinel and we let it
+// propagate so the wait loop sees didExit and short-circuits the rest
+// of the handlers. Other errors are swallowed.
+function listenerFailed(emitter: any, error: unknown, name: string, payload: unknown[]): void {
+  if (isExitSentinel(error)) throw error;
+  emitter[kOnFailure]?.[name]?.(error, ...payload);
+}
 
-  // fast path: single listener, avoid slice()
-  if (slot.length === 1) {
+/** What a listener returned, if it was something. */
+function listenerReturned(emitter: any, result: unknown, name: string, payload: unknown[]): void {
+  if (emitter[kCapture]) captureRejection(emitter, result, name, payload);
+  else if (emitter[kOnFailure]?.[name]) {
+    Promise.resolve(result).catch((error) => listenerFailed(emitter, error, name, payload));
+  }
+}
+
+EventEmitter.prototype.emit = function emit(this: any, name: string, ...payload: unknown[]): boolean {
+  const events: Listeners | undefined = this._events;
+  if (name === "error") {
+    if (events?.[errorMonitor] !== undefined) this.emit(errorMonitor, ...payload);
+    if (events?.error === undefined) throw unhandled(payload[0]);
+  }
+  const listeners = events?.[name];
+  if (listeners === undefined) return false;
+  // (twice the same: this runs for every chunk of every stream)
+  if (typeof listeners === "function") {
     try {
-      const result = slot[0].apply(this, payload) as unknown;
-      if (result !== undefined && (this as any)[kCapture]) captureRejection(this, result, name, payload);
-    } catch (e) {
-      if (isExitSentinel(e)) throw e;
-      /* ignore */
+      const result = listeners.apply(this, payload) as unknown;
+      if (result !== undefined && result !== null) listenerReturned(this, result, name, payload);
+    } catch (error) {
+      listenerFailed(this, error, name, payload);
     }
     return true;
   }
-
-  const snapshot = slot.slice();
-  for (const handler of snapshot) {
+  const snapshot = listeners.slice();
+  for (let i = 0; i < snapshot.length; i++) {
     try {
-      const result = handler.apply(this, payload) as unknown;
-      if (result !== undefined && (this as any)[kCapture]) captureRejection(this, result, name, payload);
-    } catch (e) {
-      if (isExitSentinel(e)) throw e;
-      /* ignore */
+      const result = snapshot[i].apply(this, payload) as unknown;
+      if (result !== undefined && result !== null) listenerReturned(this, result, name, payload);
+    } catch (error) {
+      listenerFailed(this, error, name, payload);
     }
   }
   return true;
 };
 
+/** With the functions that once() wraps around its listeners. */
+EventEmitter.prototype.rawListeners = function rawListeners(this: any, name: string): EventHandler[] {
+  const list: EventHandler | EventHandler[] | undefined = this._events?.[name];
+  if (list === undefined) return [];
+  return typeof list === "function" ? [list] : list.slice();
+};
+
 EventEmitter.prototype.listeners = function listeners(name: string): EventHandler[] {
-  const slot = _reg(this).get(name);
-  return slot ? slot.slice() : [];
+  return EventEmitter.prototype.rawListeners.call(this, name).map((handler: any) => handler.listener || handler);
 };
 
-EventEmitter.prototype.rawListeners = function rawListeners(name: string): EventHandler[] {
-  return this.listeners(name);
+EventEmitter.prototype.listenerCount = function listenerCount(name: string, handler?: EventHandler): number {
+  const list: EventHandler | EventHandler[] | undefined = (this as any)._events?.[name];
+  if (list === undefined) return 0;
+  if (handler == null) return typeof list === "function" ? 1 : list.length;
+  return EventEmitter.prototype.rawListeners
+    .call(this, name)
+    .filter((listener: any) => listener === handler || listener.listener === handler).length;
 };
 
-EventEmitter.prototype.listenerCount = function listenerCount(name: string): number {
-  const slot = _reg(this).get(name);
-  return slot ? slot.length : 0;
-};
-
-EventEmitter.prototype.eventNames = function eventNames(): string[] {
-  return Array.from(_reg(this).keys());
+EventEmitter.prototype.eventNames = function eventNames(this: any): string[] {
+  return this._eventsCount > 0 ? (Reflect.ownKeys(this._events) as string[]) : [];
 };
 
 EventEmitter.prototype.setMaxListeners = function setMaxListeners(limit: number): any {
-  checkListenerCount(limit, "setMaxListeners");
-  this._ceiling = limit;
+  requireNumber(limit, "setMaxListeners", 0);
+  this._maxListeners = limit;
   return this;
 };
 
 EventEmitter.prototype.getMaxListeners = function getMaxListeners(): number {
-  return this._ceiling ?? DEFAULT_CEILING;
-};
-
-EventEmitter.prototype.prependListener = function prependListener(name: string, handler: EventHandler): any {
-  _announceAdd(this, name, handler);
-  const slot = _ensureSlot(this, name);
-  slot.unshift(handler);
-  return this;
-};
-
-EventEmitter.prototype.prependOnceListener = function prependOnceListener(name: string, handler: EventHandler): any {
-  const self = this;
-  const wrapper: EventHandler = function (this: any, ...payload: unknown[]) {
-    self.removeListener(name, wrapper);
-    handler.apply(self, payload);
-  };
-  (wrapper as any).listener = handler;
-  return this.prependListener(name, wrapper);
-};
-
-EventEmitter.listenerCount = function (target: EventEmitter, name: string): number {
-  return target.listenerCount(name);
+  return this._maxListeners ?? EventEmitter.defaultMaxListeners;
 };
 
 // read/write through DEFAULT_CEILING so emitters created after a write
-// pick up the updated value
+// pick up the updated value (0 is unlimited)
 Object.defineProperty(EventEmitter, "defaultMaxListeners", {
-  get() {
-    return DEFAULT_CEILING;
-  },
-  set(v: number) {
-    const n = Number(v);
-    // node accepts 0 (unlimited) and any positive integer, rejects negative
-    // or non-numeric.
-    if (!Number.isFinite(n) || n < 0) {
-      throw new RangeError(
-        `defaultMaxListeners must be a non-negative number; got ${v}`,
-      );
-    }
-    DEFAULT_CEILING = n;
+  get: () => DEFAULT_CEILING,
+  set(limit: number) {
+    requireNumber(limit, "defaultMaxListeners", 0);
+    DEFAULT_CEILING = limit;
   },
   enumerable: true,
   configurable: true,
 });
+
+// (the build shortens their names; on and off are the same as the full ones)
+for (const name of Object.keys(EventEmitter.prototype)) {
+  const method = (EventEmitter.prototype as any)[name];
+  if (typeof method === "function" && name !== "on" && name !== "off") withName(name, method);
+}
 
 // supports both `import EventEmitter from 'events'` and `import { EventEmitter }`
 const moduleFacade = EventEmitter as EventEmitterConstructor & {
@@ -458,7 +519,7 @@ const isAbortSignal = (value: unknown): value is AbortSignal =>
 
 /** For the given emitters and event targets, or for all that are still to be made. */
 export function setMaxListeners(limit: number = DEFAULT_CEILING, ...eventTargets: unknown[]): void {
-  checkListenerCount(limit, "setMaxListeners");
+  requireNumber(limit, "setMaxListeners", 0);
   if (eventTargets.length === 0) {
     DEFAULT_CEILING = limit;
     return;
@@ -506,26 +567,33 @@ Object.assign(moduleFacade, {
   addAbortListener,
   errorMonitor,
   captureRejectionSymbol,
+  init,
   kMaxEventTargetListeners,
   kMaxEventTargetListenersWarned,
   usingDomains: false,
 });
 
 Object.defineProperty(EventEmitter, "captureRejections", {
-  get: () => captureRejectionsByDefault,
+  get: () => (EventEmitter.prototype as any)[kCapture],
   set(value: unknown) {
-    if (typeof value !== "boolean") throw invalidArgType("EventEmitter.captureRejections", "of type boolean", value);
-    captureRejectionsByDefault = value;
+    requireBoolean(value, "EventEmitter.captureRejections");
+    (EventEmitter.prototype as any)[kCapture] = value;
   },
   enumerable: true,
   configurable: true,
 });
 
 // (a browser doesn't tell which listeners an EventTarget has)
-moduleFacade.getEventListeners = (target: EventEmitter, name: string) =>
-  typeof target.listeners !== "function" && isEventTarget(target) ? [] : target.listeners(name);
+moduleFacade.getEventListeners = (target: EventEmitter, name: string) => {
+  if (typeof target?.listeners === "function") return target.listeners(name);
+  if (isEventTarget(target)) return [];
+  throw invalidArgType("emitter", "an instance of EventEmitter or EventTarget", target);
+};
 
+// (also of emitters that don't have the method)
 moduleFacade.listenerCount = (target: EventEmitter, name: string) =>
-  target.listenerCount(name);
+  typeof target.listenerCount === "function"
+    ? target.listenerCount(name)
+    : EventEmitter.prototype.listenerCount.call(target, name);
 
 export default moduleFacade;

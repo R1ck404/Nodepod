@@ -61,6 +61,12 @@ export const Stream = function Stream(this: any) {
 Object.setPrototypeOf(Stream.prototype, EventEmitter.prototype);
 Object.setPrototypeOf(Stream, EventEmitter);
 
+/** Hears of it before the program does. (Emitters of old packages can't do that.) */
+function listenFirst(emitter: any, name: string, listener: (...args: any[]) => void): void {
+  if (typeof emitter.prependListener === "function") emitter.prependListener(name, listener);
+  else emitter.on(name, listener);
+}
+
 Stream.prototype.pipe = function pipe(target: any, options?: { end?: boolean }): any {
   const source = this;
   let ended = false;
@@ -102,8 +108,8 @@ Stream.prototype.pipe = function pipe(target: any, options?: { end?: boolean }):
     source.on("end", onEnd);
     source.on("close", onClose);
   }
-  source.prependListener("error", onError);
-  target.prependListener("error", onError);
+  listenFirst(source, "error", onError);
+  listenFirst(target, "error", onError);
   source.on("end", cleanup);
   source.on("close", cleanup);
   target.on("close", cleanup);
@@ -235,7 +241,8 @@ function destroyWith(stream: any, fault: Error | null | undefined, clear?: () =>
       // (who destroys a stream can still start to listen after that)
       queueMicrotask(() => {
         try {
-          if (error || fault) emitError(stream, error || fault);
+          // (a _destroy that doesn't pass it on keeps an error to itself)
+          if (error) emitError(stream, error);
         } finally {
           if (stream._emitClose) stream.emit("close");
         }
@@ -456,16 +463,6 @@ Readable.prototype.addListener = function addListener(
   fn: (...args: unknown[]) => void,
 ): any {
   return this.on(evt, fn);
-};
-
-Readable.prototype.once = function once(evt: string | symbol, fn: (...args: unknown[]) => void): any {
-  if (evt === "end" && endedBefore(this)) {
-    queueMicrotask(() => fn());
-    return this;
-  }
-  EventEmitter.prototype.once.call(this, evt as string, fn);
-  startListening(this, evt);
-  return this;
 };
 
 // without anyone who waits for 'readable', it can flow again

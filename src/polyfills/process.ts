@@ -565,8 +565,8 @@ export function buildProcessEnv(config?: {
       bus.removeListener(evt, fn);
       return proc;
     },
-    removeAllListeners(evt) {
-      bus.removeAllListeners(evt);
+    removeAllListeners(...evt) {
+      bus.removeAllListeners(...evt);
       return proc;
     },
     listeners(evt) {

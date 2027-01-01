@@ -87,3 +87,117 @@ describe("events.addAbortListener", () => {
     expect(() => events.addAbortListener(new AbortController().signal, undefined as never)).toThrow(invalidType);
   });
 });
+
+describe("the listeners of an emitter", () => {
+  const one = () => {};
+  const two = () => {};
+
+  it("are given as they were added, without what once() makes of them", () => {
+    const emitter = new EventEmitter();
+    emitter.once("a", one);
+    emitter.on("a", two);
+    expect(emitter.listeners("a")).toEqual([one, two]);
+    expect(emitter.rawListeners("a")[0]).not.toBe(one);
+    expect((emitter.rawListeners("a")[0] as any).listener).toBe(one);
+  });
+
+  it("go from the last one on, and their event with them", () => {
+    const emitter = new EventEmitter();
+    emitter.once("a", one);
+    emitter.on("a", two);
+    emitter.on("a", one);
+    emitter.removeListener("a", one);
+    expect(emitter.listeners("a")).toEqual([one, two]);
+    emitter.off("a", one).off("a", two);
+    expect(emitter.eventNames()).toEqual([]);
+  });
+
+  it("aren't shared through a prototype that is an emitter", () => {
+    function Old(this: any) {
+      (EventEmitter as any).call(this);
+    }
+    Old.prototype = new EventEmitter();
+    const [first, second] = [new (Old as any)(), new (Old as any)()];
+    first.on("a", one);
+    expect([first.listenerCount("a"), second.listenerCount("a")]).toEqual([1, 0]);
+  });
+
+  it("are kept apart from a program's own properties", () => {
+    // (restify's router has a _registry)
+    const emitter: any = new EventEmitter();
+    emitter._registry = { routes: 1 };
+    emitter.on("a", one);
+    expect(emitter._registry).toEqual({ routes: 1 });
+    expect(emitter.listenerCount("a")).toBe(1);
+  });
+});
+
+describe("an emitter, as packages look into it", () => {
+  const one = () => {};
+  const two = () => {};
+
+  it("has its listeners in _events, and how many events in _eventsCount", () => {
+    const emitter: any = new EventEmitter();
+    expect([Object.getPrototypeOf(emitter._events), emitter._eventsCount, emitter._maxListeners]).toEqual([null, 0, undefined]);
+    emitter.on("a", one);
+    expect(emitter._events.a).toBe(one);
+    emitter.prependListener("a", two).on("b", one);
+    expect([emitter._events.a, emitter._eventsCount]).toEqual([[two, one], 2]);
+    emitter.off("a", one).removeAllListeners("b");
+    expect([emitter._events.a, emitter._eventsCount, emitter.eventNames()]).toEqual([two, 1, ["a"]]);
+  });
+
+  it("takes only functions as listeners", () => {
+    const emitter: any = new EventEmitter();
+    for (const method of ["on", "once", "prependListener", "prependOnceListener", "off"]) {
+      expect(() => emitter[method]("a", "no function")).toThrow(invalidType);
+    }
+  });
+
+  it("has once() go through the on() of a class", () => {
+    const added: string[] = [];
+    class Counting extends EventEmitter {
+      on(name: string, listener: any): this {
+        added.push(name);
+        return super.on(name, listener);
+      }
+    }
+    const emitter = new Counting();
+    let calls = 0;
+    emitter.once("a", () => calls++);
+    emitter.emit("a");
+    emitter.emit("a");
+    expect([added, calls]).toEqual([["a"], 1]);
+  });
+
+  it("counts a listener by itself too", () => {
+    const emitter: any = new EventEmitter();
+    emitter.on("a", one).once("a", one).on("a", two);
+    expect([emitter.listenerCount("a"), emitter.listenerCount("a", one), emitter.listenerCount("b", one)]).toEqual([3, 2, 0]);
+  });
+
+  it("warns once of a leak", async () => {
+    const warnings: any[] = [];
+    const warned = (warning: any) => warnings.push(warning);
+    process.on("warning", warned);
+    const emitter = new EventEmitter();
+    emitter.setMaxListeners(1);
+    for (let i = 0; i < 4; i++) emitter.on("a", () => {});
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    process.off("warning", warned);
+    expect(warnings).toEqual([expect.objectContaining({ name: "MaxListenersExceededWarning", type: "a", count: 2, emitter })]);
+    expect(warnings[0].message).toBe(
+      "Possible EventEmitter memory leak detected. 2 a listeners added to [EventEmitter]. MaxListeners is 1. " +
+        "Use emitter.setMaxListeners() to increase limit",
+    );
+  });
+});
+
+describe("an 'error' nobody listens for", () => {
+  it("is thrown, also when it isn't an Error", () => {
+    const problem = { a: 1 };
+    expect(() => new EventEmitter().emit("error", problem)).toThrow(
+      expect.objectContaining({ code: "ERR_UNHANDLED_ERROR", message: "Unhandled error. ({ a: 1 })", context: problem }),
+    );
+  });
+});
