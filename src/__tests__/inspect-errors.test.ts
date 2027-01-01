@@ -187,8 +187,8 @@ describe("an assertion error", () => {
     let err!: Error;
     try { assert.strictEqual(1, 2); } catch (e) { err = e as Error; }
     const text = inspect(err);
-    expect(text).toMatch(/^AssertionError: 1 === 2\n {4}at /);
-    expect(text.split("\n")[1]).toContain("inspect-errors.test.ts");
+    expect(text).toMatch(/^AssertionError \[ERR_ASSERTION\]: Expected values to be strictly equal:\n\n1 !== 2\n\n {4}at /);
+    expect(text.split("\n")[4]).toContain("inspect-errors.test.ts");
     expect(text).toContain("actual: 1,\n  expected: 2,");
   });
 });
