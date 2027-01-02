@@ -131,10 +131,15 @@ function writeToDumbTerminal(this: LineInterface, text?: string | Uint8Array | n
   }
 }
 
-export const createInterface = withName(
-  "createInterface",
-  (input: InterfaceOptions | any, output, completer, terminal) => new Interface(input, output, completer, terminal),
-) as (...args: InterfaceArguments) => Interface;
+// (Not arrow functions: some packages write `new readline.createInterface()`.)
+export const createInterface = withName("createInterface", function (
+  input: InterfaceOptions | any,
+  output?: any,
+  completer?: InterfaceOptions["completer"],
+  terminal?: boolean,
+): Interface {
+  return new Interface(input, output, completer, terminal);
+});
 
 // readline/promises
 
@@ -166,7 +171,9 @@ class PromisesInterface extends LineInterface {
 export const promises = {
   Interface: withName("Interface", PromisesInterface),
   Readline: withName("Readline", Readline),
-  createInterface: (...args: InterfaceArguments) => new PromisesInterface(...args),
+  createInterface: function (...args: InterfaceArguments): PromisesInterface {
+    return new PromisesInterface(...args);
+  },
 };
 
 export { clearLine, clearScreenDown, cursorTo, emitKeypressEvents, moveCursor };

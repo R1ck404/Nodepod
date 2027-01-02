@@ -7,9 +7,8 @@ import { invalidArgType, nodeError, requireBoolean, requireDuration, requireSign
 import { getRegistry } from "../helpers/event-loop.js";
 import { getHttpClientBridge, getServer, isLoopbackHostname, kServe, type Exchange, type Receiver } from "../helpers/http-servers.js";
 import { abortError, onAbort } from "../helpers/stream-checks.js";
-import { decodeFrame, encodeFrame, WS_GUID } from "../helpers/websocket-frames.js";
+import { acceptKey, decodeFrame, encodeFrame } from "../helpers/websocket-frames.js";
 import { Buffer } from "./buffer.js";
-import { createHash } from "./crypto.js";
 import { fetchHeadersToNodeRecord } from "./fetch-response.js";
 import { globalAgent, secureGlobalAgent, type Agent } from "./http-agent.js";
 import { IncomingMessage } from "./http-incoming.js";
@@ -529,9 +528,7 @@ function bridgeWebSocket(request: any, url: string): void {
     return;
   }
 
-  const acceptDigest = createHash("sha1")
-    .update(wsKey + WS_GUID)
-    .digest("base64") as string;
+  const acceptDigest = acceptKey(wsKey);
 
   let ws: globalThis.WebSocket;
   try {

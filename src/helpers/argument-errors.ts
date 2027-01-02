@@ -37,6 +37,17 @@ export function nodeError<E extends Error>(
   return Object.assign(error, { code });
 }
 
+/** One that Node doesn't make in JavaScript: its text doesn't show the code. */
+export function nativeError<E extends Error>(
+  Type: new (message: string) => E,
+  code: string,
+  message: string,
+): E & { code: string } {
+  const error = Object.assign(new Type(message), { code });
+  Error.captureStackTrace?.(error, nativeError);
+  return error;
+}
+
 /**
  * `expected` as in "of type string" or "an instance of EventEmitter". A name
  * with a dot is that of a property, as in "options.signal"; "first argument"

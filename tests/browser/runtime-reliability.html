@@ -133,10 +133,11 @@
       // the build shortens names; programs see those of Node's classes
       await run("class-names", "node", [
         "-e",
-        "const { EventEmitter } = require('events'); const fs = require('fs');" +
+        "const { EventEmitter } = require('events'); const fs = require('fs'); const crypto = require('crypto');" +
           "console.log([new EventEmitter(), new (require('net').Socket)(), require('http').createServer(), fs.createReadStream('lib.mjs')," +
           " fs.readdirSync('.', { withFileTypes: true })[0], Promise.resolve(), (async () => {})(), new Response(), new Request('http://a.b')," +
-          " Buffer.from('a'), new TextDecoder(), setTimeout(() => {}, 1)].map((value) => value.constructor.name).join(' '))",
+          " Buffer.from('a'), new TextDecoder(), setTimeout(() => {}, 1), crypto.createHash('md5'), crypto.createHmac('md5', 'a')," +
+          " crypto.createSecretKey(Buffer.from('a')), crypto.generateKeyPairSync('ed25519').publicKey].map((value) => value.constructor.name).join(' '))",
       ]);
 
       // objects look as in Node, those of the browser's own classes too

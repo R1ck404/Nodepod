@@ -24,7 +24,7 @@ import {
   type HttpClientBridge,
   type Receiver,
 } from "../helpers/http-servers.js";
-import { decodeFrame, encodeFrame, WS_GUID } from "../helpers/websocket-frames.js";
+import { decodeFrame, encodeFrame } from "../helpers/websocket-frames.js";
 import { Buffer } from "./buffer.js";
 import { kOnFailure } from "./events.js";
 import { Agent, globalAgent, type AgentConfig } from "./http-agent.js";
@@ -67,7 +67,6 @@ export {
   STATUS_CODES,
   validateHeaderName,
   validateHeaderValue,
-  WS_GUID,
 };
 export type { AgentConfig, ConnectionOptions, HttpClientBridge };
 

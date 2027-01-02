@@ -1,9 +1,9 @@
 // ws-compatible WebSocket polyfill wrapping browser native WebSocket
 
 
-import { encodeFrame, decodeFrame, WS_GUID } from "./http.js";
+import { encodeFrame, decodeFrame } from "./http.js";
+import { acceptKey } from "../helpers/websocket-frames.js";
 import { Buffer } from "./buffer.js";
-import { createHash } from "./crypto.js";
 import type { TcpSocket } from "./net.js";
 import { getRegistry, type Handle } from "../helpers/event-loop.js";
 import { withName } from "../helpers/class-names.js";
@@ -467,18 +467,6 @@ WebSocket.prototype._deliverMessage = function _deliverMessage(this: any, data: 
   this.onmessage?.(me);
 };
 
-// Sec-WebSocket-Accept key computation (RFC 6455)
-function _computeAcceptKey(wsKey: string): string {
-  try {
-    const hash = createHash('sha1');
-    hash.update(wsKey + WS_GUID);
-    return hash.digest('base64') as string;
-  } catch {
-    // bridge only checks for "HTTP/1.1 101", so a placeholder works
-    return btoa(wsKey + WS_GUID).slice(0, 28);
-  }
-}
-
 export interface ServerConfig {
   host?: string;
   port?: number;
@@ -616,11 +604,11 @@ WebSocketServer.prototype.handleUpgrade = function handleUpgrade(
     // Compute Sec-WebSocket-Accept
     const reqHeaders = (req as { headers?: Record<string, string> })?.headers || {};
     const wsKey = reqHeaders['sec-websocket-key'] || '';
-    const acceptKey = _computeAcceptKey(wsKey);
+    const accept = acceptKey(wsKey);
 
     // Write HTTP 101 Switching Protocols response to the TcpSocket
     // This triggers handshakeDone in the request-proxy bridge
-    const handshake = `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptKey}\r\n\r\n`;
+    const handshake = `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`;
     tcp.write(Buffer.from(handshake));
 
     // Listen for incoming data from the TcpSocket (client→server frames)

@@ -1,12 +1,13 @@
 import { describe, it, expect } from "vitest";
 import { Buffer } from "../polyfills/buffer";
-import {
+import crypto from "../polyfills/crypto";
+
+const {
   checkPrimeSync,
   createHash,
   createHmac,
   createSecretKey,
   generatePrimeSync,
-  getCiphers,
   getDiffieHellman,
   pbkdf2Sync,
   randomBytes,
@@ -14,7 +15,7 @@ import {
   randomFillSync,
   scryptSync,
   timingSafeEqual,
-} from "../polyfills/crypto";
+} = crypto;
 
 describe("crypto sync digests", () => {
   it("SHA-256 of 'abc'", () => {
@@ -64,11 +65,10 @@ describe("crypto sync digests", () => {
     );
   });
 
-  it("SHA-256 string matches UTF-8 bytes", async () => {
-    const h = createHash("sha256").update("日本語");
-    const sync = h.digest("hex");
-    const async_ = await createHash("sha256").update("日本語").digestAsync("hex");
-    expect(sync).toBe(async_);
+  it("SHA-256 string matches UTF-8 bytes", () => {
+    expect(createHash("sha256").update("日本語").digest("hex")).toBe(
+      "77710aedc74ecfa33685e33a6c7df5cc83004da1bdcef7fb280f5c2b2e97e0a5",
+    );
   });
 
   it("pbkdf2Sync SHA-1", () => {
@@ -76,16 +76,18 @@ describe("crypto sync digests", () => {
       pbkdf2Sync("password", "salt", 1, 20, "sha1").toString("hex"),
     ).toBe("0c60c80f961f0e71f3a9b524af6012062fe037a6");
   });
-
-  it("sync and async SHA-256 agree", async () => {
-    const h = createHash("sha256").update("hello");
-    const sync = h.digest("hex");
-    const async_ = await h.digestAsync("hex");
-    expect(sync).toBe(async_);
-  });
 });
 
 describe("crypto API fidelity", () => {
+  it("has functions that can be called with new, as openpgp does", () => {
+    const create = (name: "createHash" | "createCipheriv" | "createSign", ...args: unknown[]) =>
+      new (crypto as any)[name](...args);
+    expect(create("createHash", "sha1").update("abc").digest("hex")).toBe("a9993e364706816aba3e25717850c26c9cd0d89d");
+    expect(create("createSign", "sha256")).toBeInstanceOf(crypto.Sign);
+    const cipher = create("createCipheriv", "aes-128-ecb", Buffer.alloc(16), null);
+    expect(cipher.update(Buffer.alloc(16)).toString("hex")).toBe("66e94bd4ef8a2c3b884cfa59ca342b2e");
+  });
+
   it("timingSafeEqual compares equal buffers", () => {
     const a = Buffer.from([1, 2, 3, 4]);
     const b = Buffer.from([1, 2, 3, 4]);
@@ -185,9 +187,5 @@ describe("crypto API fidelity", () => {
     const secretA = a.computeSecret(bPub);
     const secretB = b.computeSecret(aPub);
     expect(Buffer.from(secretA).equals(Buffer.from(secretB))).toBe(true);
-  });
-
-  it("getCiphers is empty while AES is unsupported", () => {
-    expect(getCiphers()).toEqual([]);
   });
 });

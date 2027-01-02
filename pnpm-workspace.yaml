@@ -1,5 +1,9 @@
 packages:
   - website
 
+overrides:
+  # the same hashes as those of this project, instead of a second copy
+  "@noble/curves>@noble/hashes": npm:@r1ck404/fast-noble-hashes@1.8.2
+
 onlyBuiltDependencies:
   - esbuild

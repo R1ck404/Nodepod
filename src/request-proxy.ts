@@ -43,7 +43,6 @@ function transferableBuffer(bytes: Uint8Array): ArrayBuffer {
   return new Uint8Array(bytes).buffer as ArrayBuffer;
 }
 import { TIMEOUTS, WS_OPCODE } from "./constants/config.js";
-import { createHash } from "./polyfills/crypto.js";
 import {
   NodepodSWSetupError,
   detectFrameworkHint,

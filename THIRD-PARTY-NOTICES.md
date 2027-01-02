@@ -8,6 +8,16 @@ These files follow code of Node.js 22:
 | --- | --- | --- |
 | `src/polyfills/assert.ts` | the functions of `assert` | `lib/assert.js` |
 | `src/polyfills/buffer.ts` | `Buffer` and the rest of the module | `lib/buffer.js` |
+| `src/polyfills/crypto-cipher.ts` | ciphers, and encryption with RSA | `lib/internal/crypto/cipher.js` |
+| `src/polyfills/crypto-common.ts` | the streams that start when they're used | `lib/internal/streams/lazy_transform.js` |
+| `src/polyfills/crypto-dh.ts` | Diffie-Hellman and ECDH | `lib/internal/crypto/diffiehellman.js` |
+| `src/polyfills/crypto-hash.ts` | hashes and HMAC | `lib/internal/crypto/hash.js` |
+| `src/polyfills/crypto-kdf.ts` | `pbkdf2`, `scrypt` and `hkdf` | `pbkdf2.js`, `scrypt.js` and `hkdf.js` in `lib/internal/crypto` |
+| `src/polyfills/crypto-keygen.ts` | the functions that make keys | `lib/internal/crypto/keygen.js` |
+| `src/polyfills/crypto-keys.ts` | `crypto.KeyObject` | `lib/internal/crypto/keys.js` |
+| `src/polyfills/crypto-random.ts` | random numbers and primes | `lib/internal/crypto/random.js` |
+| `src/polyfills/crypto-sign.ts` | signatures | `lib/internal/crypto/sig.js` |
+| `src/polyfills/crypto-x509.ts` | `crypto.X509Certificate` and `crypto.Certificate` | `x509.js` and `certificate.js` in `lib/internal/crypto` |
 | `src/polyfills/diagnostics_channel.ts` | the channels | `lib/diagnostics_channel.js` |
 | `src/polyfills/events.ts` | the methods of `EventEmitter` | `lib/events.js` |
 | `src/polyfills/http-client.ts` | `http.ClientRequest` | `lib/_http_client.js` |
@@ -26,6 +36,7 @@ These files follow code of Node.js 22:
 | `src/helpers/buffer-encodings.ts` | the encodings of `Buffer` | `src/string_bytes.cc` |
 | `src/helpers/buffer-numbers.ts` | the numbers of a `Buffer` | `lib/internal/buffer.js` |
 | `src/helpers/call-tracker.ts` | `assert.CallTracker` | `lib/internal/assert/calltracker.js` |
+| `src/helpers/crypto/certificate-names.ts` | the names in a certificate as text | `src/crypto/crypto_x509.cc` |
 | `src/helpers/deep-equal.ts` | deep equality of `assert` and `util` | `lib/internal/util/comparisons.js` |
 | `src/helpers/env-file.ts` | `util.parseEnv` | `src/node_dotenv.cc` |
 | `src/helpers/event-waiting.ts` | `events.once`, `events.on` | `lib/events.js` |
@@ -93,3 +104,12 @@ Node.js comes under this licence:
 > LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 > FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 > IN THE SOFTWARE.
+
+## OpenSSL
+
+The checks of `src/helpers/crypto/certificate-names.ts`, whether a certificate
+is for a host, a mailbox or an IP address, follow `crypto/x509/v3_utl.c` of
+OpenSSL 3.5.
+
+Copyright The OpenSSL Project Authors. Licensed under the Apache License,
+Version 2.0: https://www.apache.org/licenses/LICENSE-2.0
