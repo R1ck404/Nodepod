@@ -59,6 +59,23 @@ describe("redirects and input for compound commands", () => {
   });
 });
 
+describe("numbers before a redirect", () => {
+  it.each([
+    ["echo 1 > f; cat f", "1\n"],
+    ["echo 1 2 > f; cat f", "1 2\n"],
+    ["echo a 1>f; cat f", "a\n"],
+    ["echo a2>f; cat f", "a2\n"],
+    ["echo a 2>f; wc -c < f", "a\n0\n"],
+    ["echo '2'>f; cat f", "2\n"],
+    ["x=2; echo $x>f; cat f", "2\n"],
+    ["echo 7 >> data.txt; tail -n 1 data.txt", "7\n"],
+    ["nope 2> f; wc -l < f", "1\n"],
+    ["echo 1 2>&1", "1\n"],
+  ])("%s", async (line, expected) => {
+    expect(await out(line)).toBe(expected);
+  });
+});
+
 describe("prefix assignments and arithmetic", () => {
   it.each([
     ["FOO=x bash -c 'echo $FOO'", "x\n"],
