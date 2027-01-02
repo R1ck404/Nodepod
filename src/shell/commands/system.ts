@@ -1,11 +1,7 @@
+import { MOCK_IDS, MOCK_OS } from "../../constants/config.js";
 import type { BuiltinFn } from "../shell-types.js";
-import { fail, ok, resolvePath, scheduleLongTimeout, yieldToEventLoop } from "../shell-helpers.js";
+import { fail, ok, resolvePath, scheduleLongTimeout, shellQuote, yieldToEventLoop } from "../shell-helpers.js";
 import { stat_cmd, od_cmd } from "./stat-od.js";
-
-function shellQuote(value: string): string {
-  if (value.length > 0 && /^[A-Za-z0-9_./:@%+=,-]+$/.test(value)) return value;
-  return `'${value.replace(/'/g, "'\\''")}'`;
-}
 
 function parseTimeoutDuration(value: string): number | null {
   const match = value.match(/^(\d+(?:\.\d+)?)(ms|s|m|h|d)?$/i);
@@ -24,22 +20,37 @@ function parseTimeoutDuration(value: string): number | null {
 
 const whoami: BuiltinFn = (_args, ctx) => ok(`${ctx.env.USER || ctx.env.LOGNAME || "user"}\n`);
 
-const id: BuiltinFn = (_args, ctx) => {
+const id: BuiltinFn = (args, ctx) => {
   const user = ctx.env.USER || ctx.env.LOGNAME || "user";
-  return ok(`uid=1000(${user}) gid=1000(${user}) groups=1000(${user})\n`);
+  const flags = new Set(args.filter((arg) => /^-[a-zA-Z]+$/.test(arg)).flatMap((arg) => [...arg.slice(1)]));
+  const long = (name: string) => args.includes(`--${name}`);
+  // (the user and the only group have the same number)
+  if (flags.has("u") || flags.has("g") || flags.has("G") || long("user") || long("group") || long("groups")) {
+    return ok(`${flags.has("n") || long("name") ? user : MOCK_IDS.UID}\n`);
+  }
+  return ok(`uid=${MOCK_IDS.UID}(${user}) gid=${MOCK_IDS.GID}(${user}) groups=${MOCK_IDS.GID}(${user})\n`);
 };
 
 const uname: BuiltinFn = (args) => {
   const fields: Record<string, string> = {
-    s: "Nodepod",
-    n: "nodepod",
-    r: "virtual",
-    v: "Nodepod virtual kernel",
-    m: "browser",
+    s: MOCK_OS.TYPE,
+    n: MOCK_OS.HOSTNAME,
+    r: MOCK_OS.RELEASE,
+    v: MOCK_OS.VERSION,
+    m: MOCK_OS.MACHINE,
+    p: MOCK_OS.MACHINE,
+    i: MOCK_OS.MACHINE,
+    o: "GNU/Linux",
   };
-  if (args.includes("-a")) return ok(Object.values(fields).join(" ") + "\n");
-  const flag = args.find((arg) => /^-[snrvm]$/.test(arg))?.slice(1) ?? "s";
-  return ok(`${fields[flag] ?? fields.s}\n`);
+  const long: Record<string, string> = {
+    "--all": "a", "--kernel-name": "s", "--nodename": "n", "--kernel-release": "r", "--kernel-version": "v",
+    "--machine": "m", "--processor": "p", "--hardware-platform": "i", "--operating-system": "o",
+  };
+  const flags = args.map((arg) => long[arg] ?? arg.replace(/^-/, "")).join("") || "s";
+  const unknown = [...flags].find((flag) => flag !== "a" && !fields[flag]);
+  if (unknown) return fail(`uname: invalid option -- '${unknown}'\n`);
+  const shown = Object.keys(fields).filter((flag) => flags.includes("a") || flags.includes(flag));
+  return ok(`${shown.map((flag) => fields[flag]).join(" ")}\n`);
 };
 
 const hostname: BuiltinFn = (_args, ctx) => ok(`${ctx.env.HOSTNAME || "nodepod"}\n`);

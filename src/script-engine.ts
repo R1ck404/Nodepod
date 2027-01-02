@@ -16,7 +16,8 @@ import { LRUCache as _LRUCache } from "./memory-handler.js";
 import { bytesToBase64, bytesToHex, decodeShortAscii } from "./helpers/byte-encoding.js";
 import { inSyncScope, syncScopeDepth, setSyncPromiseClass } from "./helpers/sync-scope.js";
 import { guardExitCallback, guardExitRejection, installPromiseExitGuard } from "./helpers/promise-exit.js";
-import { buildFileSystemBridge, FsBridge } from "./polyfills/fs.js";
+import { buildFileSystemBridge, FS_PROXY_INTERNALS, FsBridge } from "./polyfills/fs.js";
+import { getActiveContext } from "./threading/process-context.js";
 import * as pathPolyfill from "./polyfills/path.js";
 import {
   RESOLVE_EXTENSIONS,
@@ -66,27 +67,21 @@ function forwardedDescriptor(
   return desc;
 }
 
+/** Stands for exports that aren't loaded yet. What a program changes in it goes there as well. */
+const lateExports = (load: () => object | undefined): object =>
+  new Proxy({}, {
+    get: (_target, prop) => Reflect.get(load() ?? {}, prop),
+    set: (_target, prop, value) => Reflect.set(load() ?? {}, prop, value),
+    has: (_target, prop) => Reflect.has(load() ?? {}, prop),
+    deleteProperty: (_target, prop) => Reflect.deleteProperty(load() ?? {}, prop),
+    defineProperty: (_target, prop, desc) => Reflect.defineProperty(load() ?? {}, prop, desc),
+    ownKeys: () => Reflect.ownKeys(load() ?? {}),
+    getOwnPropertyDescriptor: (_target, prop) => forwardedDescriptor(load() ?? {}, prop),
+  });
+
 // child_process is lazy-loaded to avoid pulling in the shell at import time
 let _shellExecPolyfill: any = null;
 let _initShellExec: ((vol: any) => void) | null = null;
-const shellExecProxy = new Proxy({} as any, {
-  get(_target, prop) {
-    if (!_shellExecPolyfill) return undefined;
-    return _shellExecPolyfill[prop];
-  },
-  ownKeys() {
-    if (!_shellExecPolyfill) return [];
-    return Reflect.ownKeys(_shellExecPolyfill);
-  },
-  getOwnPropertyDescriptor(_target, prop) {
-    if (!_shellExecPolyfill) return undefined;
-    return forwardedDescriptor(_shellExecPolyfill, prop);
-  },
-  has(_target, prop) {
-    if (!_shellExecPolyfill) return false;
-    return prop in _shellExecPolyfill;
-  },
-});
 
 // Set eagerly so require('child_process') works sync in workers.
 // The async .then() in the constructor fires too late for top-level require() calls.
@@ -757,6 +752,21 @@ ${vars}Object.defineProperty(${body}, "name", { value: "${isEsmModule ? "" : "Ob
 return ${body}.bind(${isEsmModule ? "this" : "$exports"});
 })
 ${sourceUrlComment(sourceName)}`;
+}
+
+/** Evaluates a wrapper whose code sees the built-in modules by their names. */
+function evaluateWithBuiltins(wrapper: string, resolver: ResolverFn): Function {
+  const scope: Record<string, unknown> = Object.create(null);
+  for (const name of moduleSysPolyfill.builtinModules) {
+    if (/^_|[/:]/.test(name)) continue;
+    Object.defineProperty(scope, name, {
+      get: () => resolver(name),
+      set: (value) => Object.defineProperty(scope, name, { value, writable: true }),
+      configurable: true,
+    });
+  }
+  return (0, eval)(`(function(scope) {with (scope) return ${wrapper}
+})`)(scope);
 }
 
 /**
@@ -1846,6 +1856,8 @@ export interface RunFileOptions {
   resolveDir?: string;
   /** What stack traces call the file (default: filename). */
   sourceName?: string;
+  /** The built-in modules are variables of the code, as with `node -e`. */
+  hasBuiltins?: boolean;
 }
 
 export interface ModuleRecord {
@@ -1861,6 +1873,8 @@ export interface ModuleRecord {
 export interface EngineOptions {
   cwd?: string;
   env?: Record<string, string>;
+  /** `env` is all there is in process.env: nothing usual is added. */
+  hasWholeEnv?: boolean;
   onConsole?: (method: string, args: unknown[]) => void;
   onStdout?: (data: string) => void;
   onStderr?: (data: string) => void;
@@ -1956,25 +1970,8 @@ const CORE_MODULES: Record<string, unknown> = {
   crypto: cryptoPolyfill,
   zlib: zlibPolyfill,
   dns: dnsPolyfill,
-  child_process: shellExecProxy,
-  "child_process/promises": new Proxy({} as any, {
-    get(_t, prop) {
-      if (!_shellExecPolyfill?.promises) return undefined;
-      return _shellExecPolyfill.promises[prop];
-    },
-    ownKeys() {
-      if (!_shellExecPolyfill?.promises) return [];
-      return Reflect.ownKeys(_shellExecPolyfill.promises);
-    },
-    getOwnPropertyDescriptor(_t, prop) {
-      if (!_shellExecPolyfill?.promises) return undefined;
-      return forwardedDescriptor(_shellExecPolyfill.promises, prop);
-    },
-    has(_t, prop) {
-      if (!_shellExecPolyfill?.promises) return false;
-      return prop in _shellExecPolyfill.promises;
-    },
-  }),
+  child_process: lateExports(() => _shellExecPolyfill?.default),
+  "child_process/promises": lateExports(() => _shellExecPolyfill?.promises),
   assert: assertPolyfill,
   string_decoder: stringDecoderPolyfill,
   timers: timersPolyfill,
@@ -3522,11 +3519,14 @@ export class ScriptEngine {
     this.proc = buildProcessEnv({
       cwd: opts.cwd || "/",
       env: opts.env,
+      hasWholeEnv: opts.hasWholeEnv,
       onStdout: opts.onStdout,
       onStderr: opts.onStderr,
     });
     this.fsBridge = buildFileSystemBridge(vol, () => this.proc.cwd());
     ownReadFileSync.set(this.fsBridge, this.fsBridge.readFileSync);
+    const context = getActiveContext();
+    if (context) context.files = (this.fsBridge as any)[FS_PROXY_INTERNALS].files;
     this.proc.loadEnvFile = (path) => {
       const file = path ?? ".env";
       if (typeof file !== "string" && !(file instanceof Uint8Array) && !file.href) {
@@ -4368,7 +4368,7 @@ export class ScriptEngine {
         moduleExportName,
       });
       const asyncLoader = makeDynamicLoader(resolver);
-      const fn = (0, eval)(wrapper);
+      const fn = opts?.hasBuiltins ? evaluateWithBuiltins(wrapper, resolver) : (0, eval)(wrapper);
       if (isEsModule(processed, filename)) startNamespace(mod);
       const evaluating = runModuleBody(
         () =>

@@ -3,6 +3,7 @@
 
 import { EventEmitter } from "../polyfills/events.js";
 import type { HostWorker } from "../host/types.js";
+import { endsProcess, signalExitCode } from "../helpers/signals.js";
 import { attachWasmMessageMetadata, receiveWasmMessageMetadata } from "../helpers/wasm-message-metadata.js";
 import type {
   MainToWorkerMessage,
@@ -10,10 +11,32 @@ import type {
   SpawnConfig,
   MainToWorker_Init,
   MainToWorker_Exec,
+  ProcessPlace,
+  TerminalStreams,
+  VFSChange,
 } from "./worker-protocol.js";
+
+/** The files a message is about, if it is about files. */
+function describeChanges(msg: MainToWorkerMessage): VFSChange[] | null {
+  switch (msg.type) {
+    case "vfs-sync":
+      return [[msg.path, msg.content === null ? "gone" : msg.isDirectory ? "directory" : "file"]];
+    case "vfs-invalidate":
+      return [[msg.path, "file"]];
+    case "vfs-snapshot":
+      return msg.snapshot.manifest.map(({ path, isDirectory, symlinkTarget }) =>
+        symlinkTarget !== undefined ? [path, "link", symlinkTarget] : [path, isDirectory ? "directory" : "file"]);
+    case "vfs-relist":
+      return msg.paths.map((path) => [path, "listing"]);
+    default:
+      return null;
+  }
+}
 
 const MAX_HANDLE_OUTPUT_BYTES = 5_000_000;
 const PROCESS_READY_TIMEOUT_MS = 30_000;
+// how long a process may take to notice a signal
+const SIGNAL_TIMEOUT_MS = 250;
 
 /* ------------------------------------------------------------------ */
 /*  ProcessHandle                                                      */
@@ -27,6 +50,13 @@ export class ProcessHandle extends EventEmitter {
   readonly command: string;
   readonly args: string[];
   readonly parentPid?: number;
+  /** What it is to the others. */
+  readonly place: ProcessPlace;
+  readonly isThread: boolean;
+  readonly startedAt = Date.now();
+  // the signals its program has listeners for
+  private _listensTo = new Set<string>();
+  private _signalTimer: ReturnType<typeof setTimeout> | null = null;
 
   private _state: ProcessState = "starting";
   private _exitCode: number | undefined;
@@ -57,6 +87,15 @@ export class ProcessHandle extends EventEmitter {
   holdSync(): void { this._syncBlockedCount++; }
   releaseSync(): void { this._syncBlockedCount = Math.max(0, this._syncBlockedCount - 1); }
 
+  // what changes in the files while the worker waits for a child
+  private _heldChanges: VFSChange[] | null = null;
+  holdChanges(): void { this._heldChanges ??= []; }
+  takeChanges(): VFSChange[] {
+    const changes = this._heldChanges ?? [];
+    this._heldChanges = null;
+    return changes;
+  }
+
   get stdout(): string { return this._stdout; }
   get stderr(): string { return this._stderr; }
 
@@ -76,6 +115,8 @@ export class ProcessHandle extends EventEmitter {
     this.command = config.command;
     this.args = config.args;
     this.parentPid = config.parentPid;
+    this.place = config.place;
+    this.isThread = !!config.isThread;
     this._fallbackWorker = fallbackWorker ?? null;
 
     this._setupWorkerListeners(worker);
@@ -86,6 +127,13 @@ export class ProcessHandle extends EventEmitter {
   }
 
   postMessage(msg: MainToWorkerMessage, transfer?: Transferable[]): void {
+    if (this._heldChanges) {
+      const changes = describeChanges(msg);
+      if (changes) {
+        for (const change of changes) this._heldChanges.push(change);
+        return;
+      }
+    }
     if (this._pendingInit) {
       this._queuedBeforeInit.push({ msg, transfer });
       return;
@@ -122,12 +170,12 @@ export class ProcessHandle extends EventEmitter {
     this.postMessage(initMsg, transfer);
   }
 
-  // whether this process's stdout is a terminal (a child spawned with
-  // stdio "inherit" gets the same)
-  stdoutIsTTY = true;
+  // which streams are a terminal (a child spawned with stdio "inherit" gets
+  // the same)
+  isTTY: TerminalStreams = { stdin: true, stdout: true, stderr: true };
 
   exec(execMsg: MainToWorker_Exec): void {
-    if (execMsg.stdoutIsTTY !== undefined) this.stdoutIsTTY = execMsg.stdoutIsTTY;
+    if (execMsg.isTTY) this.isTTY = execMsg.isTTY;
     this.postMessage(execMsg);
   }
 
@@ -150,6 +198,32 @@ export class ProcessHandle extends EventEmitter {
     if (!this.workerExited && !this.syncBlocked) {
       this.postMessage({ type: "stdin", data: "", end: true, forwarded: reached.children > 0 });
     }
+  }
+
+  /**
+   * A signal from another program, as opposed to kill(): the process ends by
+   * it unless it listens to it. Returns whether there is a process.
+   */
+  signal(signal: string): boolean {
+    if (this._state === "exited") return false;
+    const listens = signal !== "SIGKILL" && this._listensTo.has(signal);
+    const ends = endsProcess(signal) && !listens;
+    if (ends && this._deferredExit) {
+      // (it has ended already: only its children are left)
+      this._terminate(this._deferredExit.exitCode);
+    } else if (ends && (signal === "SIGKILL" || this._state === "starting")) {
+      this._terminate(signalExitCode(signal), signal);
+    } else if (ends || listens) {
+      this.postMessage({ type: "signal", signal, fromProgram: true });
+      // (a busy one doesn't notice)
+      if (ends) this._signalTimer ??= setTimeout(() => this._terminate(signalExitCode(signal), signal), SIGNAL_TIMEOUT_MS);
+    }
+    return true;
+  }
+
+  private _stopSignalTimer(): void {
+    if (this._signalTimer) clearTimeout(this._signalTimer);
+    this._signalTimer = null;
   }
 
   kill(signal: string = "SIGTERM"): void {
@@ -204,7 +278,7 @@ export class ProcessHandle extends EventEmitter {
     }
   }
 
-  private _terminate(exitCode: number = 1): void {
+  private _terminate(exitCode: number = 1, signal?: string): void {
     if (this._state === "exited") return;
     this._state = "exited";
     this._exitCode = exitCode;
@@ -216,10 +290,11 @@ export class ProcessHandle extends EventEmitter {
     if (this._readyTimer) clearTimeout(this._readyTimer);
     this._probeTimer = null;
     this._readyTimer = null;
+    this._stopSignalTimer();
     try { this.worker.terminate(); } catch {
       /* ignore */
     }
-    this.emit("exit", exitCode, this._stdout, this._stderr);
+    this.emit("exit", exitCode, this._stdout, this._stderr, signal);
   }
 
   private _setupWorkerListeners(worker: HostWorker): void {
@@ -260,7 +335,10 @@ export class ProcessHandle extends EventEmitter {
           const stderr = msg.stderr || this._stderr;
           this._stdout = this._trim(stdout);
           this._stderr = this._trim(stderr);
-          if (this._exitHoldCount > 0) {
+          this._stopSignalTimer();
+          if (msg.signal) {
+            this._terminate(msg.exitCode, msg.signal);
+          } else if (this._exitHoldCount > 0) {
             // Children still running — defer exit, keep output flowing
             this._deferredExit = { exitCode: msg.exitCode, stdout, stderr };
             this.emit("worker-done", msg.exitCode);
@@ -314,8 +392,19 @@ export class ProcessHandle extends EventEmitter {
           this.emit("child-stdin", msg);
           break;
 
-        case "fork-request":
-          this.emit("fork-request", msg);
+        case "process-kill":
+        case "process-list":
+        case "vfs-catch-up":
+        case "shell-announce":
+          this.emit(msg.type, msg);
+          break;
+
+        case "signal-listeners":
+          this._listensTo = new Set(msg.signals);
+          break;
+
+        case "signal-received":
+          this._stopSignalTimer();
           break;
 
         case "workerthread-request":

@@ -7,6 +7,7 @@ import { TcpSocket } from "../polyfills/net.js";
 import { Duplex } from "../polyfills/stream.js";
 import { StringDecoder } from "../polyfills/string_decoder.js";
 import { nodeError } from "./argument-errors.js";
+import { bytesToText } from "./byte-text.js";
 import { getRegistry } from "./event-loop.js";
 import { forcedColorDepth, getColorDepth, parseColorCount } from "./terminal-colors.js";
 import { clearLine, clearScreenDown, cursorTo, moveCursor } from "./terminal-cursor.js";
@@ -87,6 +88,9 @@ const writeMethods = {
     let text: string;
     if (typeof chunk === "string" && RE_UTF8.test(encoding) && !this._decoder) {
       text = chunk;
+    } else if (this._isStdio && !this.isTTY) {
+      // (another program gets the same bytes)
+      text = bytesToText(typeof chunk === "string" ? Buffer.from(chunk, encoding) : chunk);
     } else {
       // a character can be split over several writes
       this._decoder ??= new StringDecoder();

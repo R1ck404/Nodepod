@@ -1464,6 +1464,17 @@ export class MemoryVolume {
     return this.resolveNode(p, true);
   }
 
+  // locate/locateRaw, which fetch what only the main thread has so far
+  private find(norm: string): VolumeNode | undefined {
+    const node = this.locate(norm);
+    return !node && this._missHandler && this._hydrateMiss(norm) ? this.locate(norm) : node;
+  }
+
+  private findRaw(norm: string): VolumeNode | undefined {
+    const node = this.locateRaw(norm);
+    return !node && this._missHandler && this._hydrateMiss(norm) ? this.locateRaw(norm) : node;
+  }
+
   private ensureDir(p: string): VolumeNode {
     if (p === '/') return this.tree;
     let current = this.tree;
@@ -2513,6 +2524,11 @@ export class MemoryVolume {
 
   // ---- Lean spawn mode: lazy hydration ----
 
+  /** Whether a file that the main thread has can be fetched when something reads it. */
+  get canPull(): boolean {
+    return this._missHandler !== null;
+  }
+
   // Install a synchronous fallback for read misses under the given directory
   // names (lean spawn snapshots exclude e.g. node_modules). Pass null to
   // remove. Only read paths consult the handler; writes behave as always.
@@ -2576,6 +2592,15 @@ export class MemoryVolume {
       if (parent === '/') break;
       parent = this.parentOf(parent);
     }
+  }
+
+  // The entry at `norm` was removed or moved away here. The main thread hears
+  // that after the watchers ran, so until it says the path changed it is not
+  // asked about it: its answer would bring the entry back.
+  private _noteRemoved(norm: string): void {
+    if (!this._missHandler) return;
+    this._lazyInvalidated.delete(norm);
+    if (this._isUnderLazy(norm)) this._lazyNegative.add(norm);
   }
 
   // After a move the subtree is complete locally (a lazy source was hydrated
@@ -2651,7 +2676,7 @@ export class MemoryVolume {
   // Drop the local copy silently; the next read pulls fresh content through
   // the miss handler (works for any path, not just lazy dir names). No-op
   // without a miss handler — better a stale copy than a lost file.
-  markLazyInvalidated(p: string): void {
+  markLazyInvalidated(p: string, notify = false): void {
     if (!this._missHandler) return;
     const norm = this.normalize(p);
     this._untrackLazyTree(norm);
@@ -2660,9 +2685,10 @@ export class MemoryVolume {
     this._invalidateLazyListedChain(norm);
     const parentPath = this.parentOf(norm);
     const parent = this.locate(parentPath);
+    let old: VolumeNode | undefined;
     if (parent?.kind === 'directory') {
       const name = this.nameOf(norm);
-      const old = parent.children?.get(name);
+      old = parent.children?.get(name);
       if (old) this._releaseNodeLinks(old, norm);
       if (this._isUnderLazy(parentPath)) {
         // a lazy directory is listed again on its next readdir, which finds the file
@@ -2677,6 +2703,9 @@ export class MemoryVolume {
       }
     }
     if (this._handler) this._handler.invalidateStat(norm);
+    if (!notify) return;
+    this.triggerWatchers(norm, old ? 'change' : 'rename');
+    this.notifyGlobalListeners(norm, old ? 'change' : 'add');
   }
 
   private _isUnderLazy(norm: string): boolean {
@@ -2809,6 +2838,11 @@ export class MemoryVolume {
     return true;
   }
 
+  // The main thread may not know a link made here: ask for what it leads to.
+  private _pathToFetch(norm: string, node: VolumeNode): string {
+    return this._locateCanonical(norm) === node ? norm : this.realpathSync(norm);
+  }
+
   // Fetch content for a lazy stub created by _lazyList.
   private _hydrateStub(norm: string, node: VolumeNode): void {
     if (!this._missHandler) {
@@ -2821,19 +2855,18 @@ export class MemoryVolume {
       node.lazy = false;
       return;
     }
+    const path = this._pathToFetch(norm, node);
     let bytes: Uint8Array | null = null;
-    try { bytes = this._missHandler.readFile(norm); } catch { bytes = null; }
+    try { bytes = this._missHandler.readFile(path); } catch { bytes = null; }
     if (bytes === null) {
       // keep lazy=true and content undefined so a later read can retry
       return;
     }
     node.lazy = false;
-    this._fileInodeAt(norm, node).content = bytes;
+    this._fileInodeAt(path, node).content = bytes;
     node.lazySize = undefined;
-    node.modified = Date.now();
-    this._fileInodeAt(norm, node).mtime = node.modified;
     if (this._handler) this._handler.invalidateStat(norm);
-    this._trackLazyResident(norm, node);
+    this._trackLazyResident(path, node);
   }
 
   // Fetch only the size for a lazy stub — stat must not pull full content
@@ -2843,7 +2876,7 @@ export class MemoryVolume {
     if (!this._missHandler || node.lazySize !== undefined) return;
     let st: { isFile: boolean; isDirectory: boolean; size: number } | null = null;
     try {
-      st = this._missHandler.stat(norm);
+      st = this._missHandler.stat(this._pathToFetch(norm, node));
     } catch (e) {
       if (isTransientMiss(e)) return;
       st = null;
@@ -2918,10 +2951,7 @@ export class MemoryVolume {
 
   existsSync(p: string): boolean {
     const norm = this.normalize(p);
-    let node = this.locate(norm);
-    if (!node && this._missHandler && this._hydrateMiss(norm)) {
-      node = this.locate(norm);
-    }
+    const node = this.find(norm);
     return node !== undefined;
   }
 
@@ -2933,8 +2963,7 @@ export class MemoryVolume {
    */
   childKindsSync(dirPath: string, names: string[]): Array<'file' | 'directory' | 'symlink' | null> {
     const norm = this.normalize(dirPath);
-    let dir = this.locate(norm);
-    if (!dir && this._missHandler && this._hydrateMiss(norm)) dir = this.locate(norm);
+    const dir = this.find(norm);
     const children = dir?.kind === 'directory' ? dir.children : undefined;
     const kinds: Array<'file' | 'directory' | 'symlink' | null> = new Array(names.length);
     for (let i = 0; i < names.length; i++) {
@@ -2951,10 +2980,7 @@ export class MemoryVolume {
    */
   kindSync(p: string): 'file' | 'directory' | null {
     const norm = this.normalize(p);
-    let node = this.locate(norm);
-    if (!node && this._missHandler && this._hydrateMiss(norm)) {
-      node = this.locate(norm);
-    }
+    const node = this.find(norm);
     if (!node) return null;
     return node.kind === 'file' ? 'file' : 'directory';
   }
@@ -2967,10 +2993,7 @@ export class MemoryVolume {
       if (cached !== undefined) return cached;
     }
 
-    let node = this.locate(norm);
-    if (!node && this._missHandler && this._hydrateMiss(norm)) {
-      node = this.locate(norm);
-    }
+    const node = this.find(norm);
     if (!node) throw makeSystemError('ENOENT', 'stat', p);
     if (node.lazy) this._hydrateStubStat(norm, node);
 
@@ -3026,10 +3049,7 @@ export class MemoryVolume {
 
   lstatSync(p: string): FileStat {
     const norm = this.normalize(p);
-    let node = this.locateRaw(norm);
-    if (!node && this._missHandler && this._hydrateMiss(norm)) {
-      node = this.locateRaw(norm);
-    }
+    const node = this.findRaw(norm);
     if (!node) throw makeSystemError('ENOENT', 'lstat', p);
 
     if (node.kind === 'symlink') {
@@ -3058,10 +3078,7 @@ export class MemoryVolume {
   readFileSync(p: string, encoding: 'utf8' | 'utf-8'): string;
   readFileSync(p: string, encoding?: 'utf8' | 'utf-8'): Uint8Array | string {
     const norm = this.normalize(p);
-    let node = this.locate(norm);
-    if (!node && this._missHandler && this._hydrateMiss(norm)) {
-      node = this.locate(norm);
-    }
+    const node = this.find(norm);
     if (!node) throw makeSystemError('ENOENT', 'open', p);
     if (node.kind !== 'file') throw makeSystemError('EISDIR', 'read', p);
     const inode = this._fileInodeAt(norm, node);
@@ -3087,10 +3104,7 @@ export class MemoryVolume {
 
   openFileHandleSync(p: string, { createMode, truncate }: OpenHandleOptions = {}): VolumeFileHandle {
     const norm = this.normalize(p);
-    let node = this.locate(norm);
-    if (!node && this._missHandler && this._hydrateMiss(norm)) {
-      node = this.locate(norm);
-    }
+    let node = this.find(norm);
     const created = !node;
     if (!node) {
       if (createMode === undefined) throw makeSystemError('ENOENT', 'open', p);
@@ -3229,10 +3243,10 @@ export class MemoryVolume {
     const name = this.nameOf(norm);
     if (!name) return undefined;
 
-    const parent = this.locate(parentPath);
+    const parent = this.find(parentPath);
     if (!parent) throw makeSystemError('ENOENT', 'mkdir', parentPath);
     if (parent.kind !== 'directory') throw makeSystemError('ENOTDIR', 'mkdir', parentPath);
-    if (parent.children!.has(name)) throw makeSystemError('EEXIST', 'mkdir', p);
+    if (this.findRaw(norm)) throw makeSystemError('EEXIST', 'mkdir', p);
 
     parent.children!.set(name, {
       kind: 'directory',
@@ -3241,7 +3255,8 @@ export class MemoryVolume {
       mode,
     });
 
-    this._invalidateLazyListedFor(norm);
+    // (the main thread has none either: nothing to list)
+    if (this._isUnderLazy(norm)) this._lazyListed.add(norm);
     if (this._handler) this._handler.invalidateStat(norm);
     if (this._journaling) this._journal({ op: 'mkdir', path: this._canonicalPath(norm) });
     this.triggerWatchers(norm, 'rename');
@@ -3251,10 +3266,7 @@ export class MemoryVolume {
 
   readdirSync(p: string): string[] {
     const norm = this.normalize(p);
-    let node = this.locate(norm);
-    if (!node && this._missHandler && this._hydrateMiss(norm)) {
-      node = this.locate(norm);
-    }
+    const node = this.find(norm);
     if (!node) throw makeSystemError('ENOENT', 'scandir', p);
     if (node.kind !== 'directory') throw makeSystemError('ENOTDIR', 'scandir', p);
     if (this._missHandler) this._lazyList(norm, node);
@@ -3266,6 +3278,7 @@ export class MemoryVolume {
     const parentPath = this.parentOf(norm);
     const name = this.nameOf(norm);
 
+    this.findRaw(norm);
     const parent = this.locate(parentPath);
     if (!parent || parent.kind !== 'directory') throw makeSystemError('ENOENT', 'unlink', p);
 
@@ -3277,6 +3290,7 @@ export class MemoryVolume {
     this._invalidateLazyListedFor(norm);
     this._releaseNodeLinks(target, norm);
     parent.children!.delete(name);
+    this._noteRemoved(norm);
     if (this._handler) this._handler.invalidateStat(norm);
     if (this._journaling) this._journal({ op: 'remove', path: this._canonicalPath(norm) });
     this.triggerWatchers(norm, 'rename');
@@ -3291,15 +3305,18 @@ export class MemoryVolume {
 
     if (!name) throw new Error(`EPERM: operation not permitted, '${p}'`);
 
+    this.findRaw(norm);
     const parent = this.locate(parentPath);
     if (!parent || parent.kind !== 'directory') throw makeSystemError('ENOENT', 'rmdir', p);
 
     const target = parent.children!.get(name);
     if (!target) throw makeSystemError('ENOENT', 'rmdir', p);
     if (target.kind !== 'directory') throw makeSystemError('ENOTDIR', 'rmdir', p);
+    if (this._missHandler) this._lazyList(norm, target);
     if (target.children!.size > 0) throw makeSystemError('ENOTEMPTY', 'rmdir', p);
 
     parent.children!.delete(name);
+    this._noteRemoved(norm);
     if (this._handler) this._handler.invalidateStat(norm);
     if (this._journaling) this._journal({ op: 'remove', path: this._canonicalPath(norm) });
 
@@ -3318,12 +3335,10 @@ export class MemoryVolume {
     const name = this.nameOf(norm);
     if (!name) throw new Error(`EPERM: operation not permitted, '${p}'`);
 
+    this.findRaw(norm);
     const parent = this.locate(parentPath);
     if (!parent || parent.kind !== 'directory') throw makeSystemError('ENOENT', 'rm', p);
-    let target = parent.children!.get(name);
-    if (!target && this._missHandler && this._hydrateMiss(norm)) {
-      target = parent.children!.get(name);
-    }
+    const target = parent.children!.get(name);
     if (!target) throw makeSystemError('ENOENT', 'rm', p);
     if (target.kind !== 'directory') {
       this.unlinkSync(norm);
@@ -3351,7 +3366,7 @@ export class MemoryVolume {
     try {
       for (const removedPath of removed) {
         this._lazyListed.delete(removedPath);
-        if (this._missHandler) this._lazyNegative.add(removedPath);
+        this._noteRemoved(removedPath);
         if (this._handler) this._handler.invalidateStat(removedPath);
         this.triggerWatchers(removedPath, 'rename');
         this.broadcast('delete', removedPath);
@@ -3366,14 +3381,12 @@ export class MemoryVolume {
     const normFrom = this.normalize(from);
     const normTo = this.normalize(to);
 
+    this.findRaw(normFrom);
     const fromParent = this.locate(this.parentOf(normFrom));
     if (!fromParent || fromParent.kind !== 'directory') throw makeSystemError('ENOENT', 'rename', from);
 
     const fromName = this.nameOf(normFrom);
-    let node = fromParent.children!.get(fromName);
-    if (!node && this._missHandler && this._hydrateMiss(normFrom)) {
-      node = fromParent.children!.get(fromName);
-    }
+    const node = fromParent.children!.get(fromName);
     if (!node) throw makeSystemError('ENOENT', 'rename', from);
     if (node.kind === 'directory' && normTo.startsWith(normFrom === '/' ? '/' : normFrom + '/')) {
       // moving a directory into itself would make the tree a cycle
@@ -3434,6 +3447,12 @@ export class MemoryVolume {
     this._invalidateLazyListedFor(normTo);
     // a complete local copy: lookups under the new location needn't list
     if (this._missHandler && hydrated) this._markLazyTreeListed(normTo, node);
+    this._noteRemoved(normFrom);
+    this._lazyNegative.delete(normTo);
+    for (const pair of descendantPairs) {
+      this._noteRemoved(pair.oldPath);
+      this._lazyNegative.delete(pair.newPath);
+    }
     // an install extracts a package elsewhere and moves it into node_modules
     if (this._packState?.deflate && isInstalledPackagePath(normTo) && !isInstalledPackagePath(normFrom)) {
       this._notePackageWrite(residentBytes(node));
@@ -3551,7 +3570,12 @@ export class MemoryVolume {
       }
       return currentPath || '/';
     };
-    return resolve(norm, new Set());
+    try {
+      return resolve(norm, new Set());
+    } catch (error) {
+      if (!this._missHandler || !this._hydrateMiss(norm)) throw error;
+      return resolve(norm, new Set());
+    }
   }
 
   symlinkSync(target: string, linkPath: string, type?: string): void {
@@ -3562,7 +3586,7 @@ export class MemoryVolume {
     if (!name) throw new Error(`EISDIR: invalid symlink path, '${linkPath}'`);
     const parent = this.ensureDir(parentPath);
 
-    if (parent.children!.has(name)) throw makeSystemError('EEXIST', 'symlink', linkPath);
+    if (this.findRaw(normLink)) throw makeSystemError('EEXIST', 'symlink', linkPath);
     const now = Date.now();
     parent.children!.set(name, {
       kind: 'symlink',
@@ -3583,7 +3607,7 @@ export class MemoryVolume {
 
   readlinkSync(p: string): string {
     const norm = this.normalize(p);
-    const node = this.locateRaw(norm);
+    const node = this.findRaw(norm);
     if (!node) throw makeSystemError('ENOENT', 'readlink', p);
     if (node.kind !== 'symlink') throw makeSystemError('EINVAL', 'readlink', p);
     return node.target!;
@@ -3591,7 +3615,7 @@ export class MemoryVolume {
 
   linkSync(existingPath: string, newPath: string): void {
     const normExisting = this.normalize(existingPath);
-    const existing = this.locate(normExisting);
+    const existing = this.find(normExisting);
     if (!existing) throw makeSystemError('ENOENT', 'link', existingPath);
     if (existing.kind !== 'file') throw makeSystemError('EISDIR', 'link', existingPath);
     // sharing a content-less stub would alias undefined content. a paged-out
@@ -3604,7 +3628,7 @@ export class MemoryVolume {
     const name = this.nameOf(normNew);
     const parent = this.ensureDir(parentPath);
 
-    if (parent.children!.has(name)) throw makeSystemError('EEXIST', 'link', newPath);
+    if (this.findRaw(normNew)) throw makeSystemError('EEXIST', 'link', newPath);
     const inode = this._fileInodeAt(normExisting, existing);
     this._settle(inode);
     inode.nlink++;
@@ -3664,7 +3688,7 @@ export class MemoryVolume {
 
   chmodSync(_p: string, _mode: number): void {
     const norm = this.normalize(_p);
-    const node = this.locate(norm);
+    const node = this.find(norm);
     if (!node) throw makeSystemError('ENOENT', 'chmod', _p);
     const mode = _mode & 0o7777;
     if (node.kind === 'file') {
@@ -3682,7 +3706,7 @@ export class MemoryVolume {
 
   lchmodSync(p: string, mode: number): void {
     const norm = this.normalize(p);
-    const node = this.locateRaw(norm);
+    const node = this.findRaw(norm);
     if (!node) throw makeSystemError('ENOENT', 'lchmod', p);
     const bits = mode & 0o7777;
     if (node.kind === 'file') {
@@ -3700,7 +3724,7 @@ export class MemoryVolume {
 
   chownSync(p: string, uid: number, gid: number): void {
     const norm = this.normalize(p);
-    const node = this.locate(norm);
+    const node = this.find(norm);
     if (!node) throw makeSystemError('ENOENT', 'chown', p);
     if (node.kind === 'file') {
       const inode = this._fileInodeAt(norm, node);
@@ -3719,7 +3743,7 @@ export class MemoryVolume {
 
   lchownSync(p: string, uid: number, gid: number): void {
     const norm = this.normalize(p);
-    const node = this.locateRaw(norm);
+    const node = this.findRaw(norm);
     if (!node) throw makeSystemError('ENOENT', 'lchown', p);
     if (node.kind === 'file') {
       const inode = this._fileInodeAt(norm, node);
@@ -3757,7 +3781,7 @@ export class MemoryVolume {
 
   utimesSync(p: string, atime: number | Date, mtime: number | Date): void {
     const norm = this.normalize(p);
-    const node = this.locate(norm);
+    const node = this.find(norm);
     if (!node) throw makeSystemError('ENOENT', 'utimes', p);
     const { atimeMs, mtimeMs } = this._parseTimes(p, 'utimes', atime, mtime);
     if (node.kind === 'file') {
@@ -3776,7 +3800,7 @@ export class MemoryVolume {
 
   lutimesSync(p: string, atime: number | Date, mtime: number | Date): void {
     const norm = this.normalize(p);
-    const node = this.locateRaw(norm);
+    const node = this.findRaw(norm);
     if (!node) throw makeSystemError('ENOENT', 'lutimes', p);
     const { atimeMs, mtimeMs } = this._parseTimes(p, 'lutimes', atime, mtime);
     if (node.kind === 'file') {
@@ -3796,7 +3820,7 @@ export class MemoryVolume {
   appendFileSync(p: string, data: string | Uint8Array | unknown): void {
     const norm = this.normalize(p);
     let existing: Uint8Array = new Uint8Array(0);
-    const node = this.locate(norm);
+    const node = this.find(norm);
     if (node && node.kind === 'file') {
       if (node.lazy) this._hydrateStub(norm, node);
       const inode = this._fileInodeAt(norm, node);
@@ -3812,7 +3836,7 @@ export class MemoryVolume {
 
   truncateSync(p: string, len: number = 0): void {
     const norm = this.normalize(p);
-    const node = this.locate(norm);
+    const node = this.find(norm);
     if (!node) throw makeSystemError('ENOENT', 'truncate', p);
     if (node.kind !== 'file') throw makeSystemError('EISDIR', 'truncate', p);
     if (node.lazy) this._hydrateStub(norm, node);
@@ -3958,7 +3982,28 @@ export class MemoryVolume {
     return handle;
   }
 
+  /** What watchers and listeners should hear later. */
+  private _untold: Array<() => void> | null = null;
+
+  /** Changes files without telling those who watch them. Gives back what does tell them. */
+  quietly(run: () => void): () => void {
+    const before = this._untold;
+    const untold: Array<() => void> = (this._untold = []);
+    try {
+      run();
+    } finally {
+      this._untold = before;
+    }
+    return () => {
+      for (const tell of untold) tell();
+    };
+  }
+
   private triggerWatchers(changedPath: string, event: WatchEventKind): void {
+    if (this._untold) {
+      this._untold.push(() => this.triggerWatchers(changedPath, event));
+      return;
+    }
     // changedPath is already normalized by the caller — no need to re-normalize
     const norm = changedPath;
     const watchers = this.activeWatchers;
@@ -4027,6 +4072,10 @@ export class MemoryVolume {
   }
 
   private notifyGlobalListeners(path: string, event: string): void {
+    if (this._untold) {
+      this._untold.push(() => this.notifyGlobalListeners(path, event));
+      return;
+    }
     for (const cb of this.globalChangeListeners) {
       try { cb(path, event); } catch (e) { console.error('Global VFS listener error:', e); }
     }

@@ -25,6 +25,8 @@ class FakeWorker {
   }
 }
 
+const place = { pid: 100, firstChildPid: 1000, hasWholeEnv: false, stdinIsPipe: false };
+
 describe("ProcessHandle worker handshake", () => {
   afterEach(() => vi.useRealTimers());
 
@@ -38,6 +40,7 @@ describe("ProcessHandle worker handshake", () => {
       cwd: "/",
       env: {},
       snapshot: { manifest: [], data: new ArrayBuffer(0) },
+      place,
     };
     const handle = new ProcessHandle(
       direct as unknown as Worker,
@@ -45,13 +48,13 @@ describe("ProcessHandle worker handshake", () => {
       () => embedded as unknown as Worker,
     );
 
-    handle.init({ type: "init", pid: 100, cwd: "/", env: {}, snapshot: config.snapshot });
+    handle.init({ type: "init", pid: 100, place, cwd: "/", env: {}, snapshot: config.snapshot });
     expect(direct.sent).toEqual([{ type: "probe" }]);
     vi.advanceTimersByTime(2_000);
 
     expect(direct.terminated).toBe(true);
     expect(embedded.sent).toEqual([
-      { type: "init", pid: 100, cwd: "/", env: {}, snapshot: config.snapshot },
+      { type: "init", pid: 100, place, cwd: "/", env: {}, snapshot: config.snapshot },
     ]);
   });
 
@@ -63,6 +66,7 @@ describe("ProcessHandle worker handshake", () => {
       cwd: "/",
       env: {},
       snapshot: { manifest: [], data: new ArrayBuffer(0) },
+      place,
     };
     const handle = new ProcessHandle(
       direct as unknown as Worker,
@@ -70,12 +74,12 @@ describe("ProcessHandle worker handshake", () => {
       () => new FakeWorker() as unknown as Worker,
     );
 
-    handle.init({ type: "init", pid: 100, cwd: "/", env: {}, snapshot: config.snapshot });
+    handle.init({ type: "init", pid: 100, place, cwd: "/", env: {}, snapshot: config.snapshot });
     direct.emit("message", { data: { type: "probe-ready" } });
 
     expect(direct.sent).toEqual([
       { type: "probe" },
-      { type: "init", pid: 100, cwd: "/", env: {}, snapshot: config.snapshot },
+      { type: "init", pid: 100, place, cwd: "/", env: {}, snapshot: config.snapshot },
     ]);
   });
 
@@ -87,13 +91,14 @@ describe("ProcessHandle worker handshake", () => {
       cwd: "/",
       env: {},
       snapshot: { manifest: [], data: new ArrayBuffer(0) },
+      place,
     };
     const handle = new ProcessHandle(
       direct as unknown as Worker,
       config,
       () => new FakeWorker() as unknown as Worker,
     );
-    const init = { type: "init" as const, pid: 100, cwd: "/", env: {}, snapshot: config.snapshot };
+    const init = { type: "init" as const, pid: 100, place, cwd: "/", env: {}, snapshot: config.snapshot };
 
     handle.init(init);
     // a file written on the main thread while the worker starts
@@ -121,13 +126,14 @@ describe("ProcessHandle worker handshake", () => {
       cwd: "/",
       env: {},
       snapshot: { manifest: [], data: new ArrayBuffer(0) },
+      place,
     };
     const handle = new ProcessHandle(
       direct as unknown as Worker,
       config,
       () => embedded as unknown as Worker,
     );
-    const init = { type: "init" as const, pid: 100, cwd: "/", env: {}, snapshot: config.snapshot };
+    const init = { type: "init" as const, pid: 100, place, cwd: "/", env: {}, snapshot: config.snapshot };
 
     handle.init(init);
     handle.postMessage({ type: "vfs-sync", path: "/a.js", content: null, isDirectory: false });
@@ -149,16 +155,17 @@ describe("ProcessHandle worker handshake", () => {
       cwd: "/",
       env: {},
       snapshot: { manifest: [], data: new ArrayBuffer(0) },
+      place,
     };
     const handle = new ProcessHandle(worker as unknown as Worker, config);
     const exited = vi.fn();
     handle.on("exit", exited);
 
-    handle.init({ type: "init", pid: 100, cwd: "/", env: {}, snapshot: config.snapshot });
+    handle.init({ type: "init", pid: 100, place, cwd: "/", env: {}, snapshot: config.snapshot });
     vi.advanceTimersByTime(30_000);
 
     expect(worker.terminated).toBe(true);
     expect(handle.state).toBe("exited");
-    expect(exited).toHaveBeenCalledWith(1, "", "");
+    expect(exited).toHaveBeenCalledWith(1, "", "", undefined);
   });
 });

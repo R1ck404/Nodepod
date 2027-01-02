@@ -10,6 +10,7 @@ import {
   setStreamingCallbacks,
   takeStdinBacklog,
 } from "../polyfills/child_process";
+import { shownText, textToBytes } from "../helpers/byte-text";
 import net from "../polyfills/net";
 import { buildProcessEnv } from "../polyfills/process";
 import { Readable, Writable } from "../polyfills/stream";
@@ -45,7 +46,22 @@ describe("process.stdout", () => {
     stdout.write(new Uint8Array([33]));
     // a character in several pieces
     for (const byte of new TextEncoder().encode("日")) stdout.write(new Uint8Array([byte]));
-    expect(written()).toBe("éhi!日");
+    expect(shownText(written())).toBe("éhi!日");
+  });
+
+  it("gives the exact bytes to another program, and whole characters to a terminal", () => {
+    const halves = [Buffer.from("日").subarray(0, 1), Buffer.from("日").subarray(1)];
+    const toProgram = streams();
+    for (const half of halves) toProgram.stdout.write(half);
+    toProgram.stdout.write(new Uint8Array([0xff]));
+    expect([...textToBytes(toProgram.written())]).toEqual([...Buffer.from("日"), 0xff]);
+
+    const toTerminal = streams();
+    toTerminal.stdout.isTTY = true;
+    toTerminal.stdout.write(halves[0]);
+    expect(toTerminal.written()).toBe("");
+    toTerminal.stdout.write(halves[1]);
+    expect(toTerminal.written()).toBe("日");
   });
 
   it("can be written to again after it ended", async () => {
@@ -108,7 +124,7 @@ describe("a script in a terminal", () => {
       getCols: () => 70,
       getRows: () => 20,
       onRawModeChange: (raw) => rawModes.push(raw),
-      isTTY,
+      isTTY: { stdin: isTTY, stdout: isTTY, stderr: isTTY },
     });
     const env = { HOME: "/home", PATH: "/usr/bin", TERM: "xterm-256color", COLORTERM: "truecolor" };
     const ended = executeNodeBinary("/app.mjs", [], {

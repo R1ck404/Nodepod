@@ -76,7 +76,7 @@ describe("SyncChannel free-list + generation", () => {
     // multi-byte characters so chunk boundaries fall inside one
     const stdout = "é".repeat(40_000) + "end-of-stdout";
     const stderr = "warn ".repeat(10_000);
-    const writer = new SyncResultWriter(ctrl.buffer, handle, 0, stdout, stderr);
+    const writer = new SyncResultWriter(ctrl.buffer, handle, { exitCode: 0, stdout, stderr });
     let requests = 0;
     expect(writer.writeNext()).toBe(true);
     // single thread: answer each request right away, before the next wait

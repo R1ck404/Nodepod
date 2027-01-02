@@ -23,7 +23,20 @@ import type {
   VFSBinarySnapshot,
   WorkerToMain_SpawnRequest,
   WorkerToMain_VFSMeta,
-  WorkerToMain_ForkRequest,
+  WorkerToMain_ChildSignal,
+  WorkerToMain_ChildStdin,
+  WorkerToMain_IPC,
+  WorkerToMain_ProcessKill,
+  WorkerToMain_ProcessList,
+  WorkerToMain_VFSCatchUp,
+  WorkerToMain_ShellAnnounce,
+  ChildRequest,
+  IPCDisconnect,
+  MainToWorker_Exec,
+  ProcessPlace,
+  ProgramInfo,
+  StreamMode,
+  TerminalStreams,
   WorkerToMain_WorkerThreadRequest,
   WorkerToMain_WasiWorkerRequest,
   WorkerToMain_WasiWorkerTerminate,
@@ -38,7 +51,10 @@ import type { VFSBridge } from "./vfs-bridge.js";
 import { getRuntimeHost } from "../host/runtime-host.js";
 import { getFetchPolicy } from "../cross-origin.js";
 import type { HostWorker } from "../host/types.js";
-import { SyncResultWriter, SYNC_STATUS_ERROR } from "./sync-channel.js";
+import { SyncResultWriter, type SyncResult } from "./sync-channel.js";
+import { textToBytes } from "../helpers/byte-text.js";
+import { firstChildPid, PidRange } from "../helpers/process-ids.js";
+import { shellCommandFromArgv } from "../shell/shell-helpers.js";
 import type { PerformanceTracker } from "../performance-tracker.js";
 import type { NodepodProfilerImpl } from "../profiling/profiler.js";
 
@@ -58,6 +74,32 @@ function childEnv(env: Record<string, unknown> | undefined): Record<string, stri
 
 const MAX_PROCESS_DEPTH = 10;
 const MAX_PROCESSES = 50;
+// how long output for a file waits for more
+const FILE_OUTPUT_DELAY_MS = 20;
+
+const stdioModes = (stdio: ChildRequest["stdio"] = "pipe"): StreamMode[] =>
+  typeof stdio === "string" ? [stdio, stdio, stdio] : stdio;
+
+const isNode = (command: string): boolean => /(?:^|\/)node$/.test(command);
+const isShell = (command: string): boolean => /^(?:(?:\/usr)?\/bin\/)?(?:ba)?sh$/.test(command);
+
+function concat(pieces: Uint8Array[]): Uint8Array {
+  const bytes = new Uint8Array(pieces.reduce((size, piece) => size + piece.length, 0));
+  let at = 0;
+  for (const piece of pieces) {
+    bytes.set(piece, at);
+    at += piece.length;
+  }
+  return bytes;
+}
+
+/** How a process starts that another one asks for. */
+type ChildStart = ChildRequest & Partial<Pick<WorkerToMain_SpawnRequest, "shell" | "background" | "detached" | "ipc">>;
+
+interface ChildEvents {
+  output(stream: "stdout" | "stderr", data: string, mode: StreamMode): void;
+  exit(exitCode: number, signal: string | undefined): void;
+}
 
 // lean spawn mode: dirs excluded from spawn snapshots at any depth, hydrated
 // lazily by the worker. Mirrors the SDK's shallow-snapshot exclude set.
@@ -98,7 +140,9 @@ const PAGE_IN_FS_OPS = new Set(["readFileSync", "readFile", "openSync", "copyFil
 
 export class ProcessManager extends EventEmitter {
   private _processes = new Map<number, ProcessHandle>();
-  private _nextPid = 100;
+  // (those of their children start at 1000)
+  private _pids = new PidRange(100, 900);
+  private _started = 0;
   private _volume: MemoryVolume;
   private _performance: PerformanceTracker | null;
   private _profiler: NodepodProfilerImpl | null;
@@ -120,6 +164,14 @@ export class ProcessManager extends EventEmitter {
   private _ttyChildren = new Set<number>();
   // children started by a shell's background job (`cmd &`); Ctrl-C's SIGINT skips them
   private _backgroundChildren = new Set<number>();
+  // children that don't end with the one that started them
+  private _detachedChildren = new Set<number>();
+  // children by the process that asked for them and the number of its request
+  private _requested = new Map<string, ProcessHandle>();
+  // shells that run inside a process, by pid
+  private _shells = new Map<number, { owner: ProcessHandle; command: string; startedAt: number }>();
+  // what still has to be written to files
+  private _fileOutput = new Map<string, Uint8Array[]>();
   // spawnSync/execSync results bigger than one sync slot, by slot handle
   private _syncWriters = new Map<number, { pid: number; writer: SyncResultWriter }>();
   private _httpCallbacks = new Map<
@@ -178,6 +230,15 @@ export class ProcessManager extends EventEmitter {
     env?: Record<string, string>;
     shell?: ShellOptions;
     parentPid?: number;
+    /** The number that whoever starts it has given it. */
+    pid?: number;
+    /** What its program sees as its parent, if that isn't the process that asks for it. */
+    programParentPid?: number;
+    /** For a thread: the process it is part of. */
+    threadOf?: ProcessHandle;
+    /** `env` is all it gets. */
+    hasWholeEnv?: boolean;
+    stdinIsPipe?: boolean;
   }): ProcessHandle {
     const stopSpawn = this._performance?.start("process.ready");
     const spawnSpan = this._profiler?.begin("process.spawn", {
@@ -185,7 +246,7 @@ export class ProcessManager extends EventEmitter {
       metadata: { command: config.command },
     }) ?? null;
     if (this._processes.size >= MAX_PROCESSES) {
-      throw new Error(`Process limit exceeded (max ${MAX_PROCESSES})`);
+      throw Object.assign(new Error(`Process limit exceeded (max ${MAX_PROCESSES})`), { code: "EAGAIN" });
     }
 
     if (config.parentPid !== undefined) {
@@ -197,11 +258,19 @@ export class ProcessManager extends EventEmitter {
         depth++;
       }
       if (depth >= MAX_PROCESS_DEPTH) {
-        throw new Error(`Process tree depth limit exceeded (max ${MAX_PROCESS_DEPTH})`);
+        throw Object.assign(new Error(`Process tree depth limit exceeded (max ${MAX_PROCESS_DEPTH})`), { code: "EAGAIN" });
       }
     }
 
-    const pid = this._nextPid++;
+    const isTaken = (taken: number): boolean => this._processes.has(taken);
+    const pid = config.pid !== undefined && !isTaken(config.pid) ? config.pid : this._pids.take(isTaken);
+    const place: ProcessPlace = {
+      pid: config.threadOf?.place.pid ?? pid,
+      parentPid: config.threadOf ? config.threadOf.place.parentPid : config.programParentPid,
+      firstChildPid: firstChildPid(this._started++),
+      hasWholeEnv: !!config.hasWholeEnv,
+      stdinIsPipe: !!config.stdinIsPipe,
+    };
 
     // a JS tool starting where esbuild is installed: start compiling the
     // shared wasm module now so it is ready by the time the new process
@@ -244,6 +313,8 @@ export class ProcessManager extends EventEmitter {
       snapshot,
       syncBuffer: this._syncBuffer ?? undefined,
       parentPid: config.parentPid,
+      place,
+      isThread: !!config.threadOf,
     };
 
     const stopWorker = this._performance?.start("process.workerConstruct");
@@ -314,6 +385,7 @@ export class ProcessManager extends EventEmitter {
     const initMsg: MainToWorker_Init = {
       type: "init",
       pid,
+      place,
       cwd: spawnConfig.cwd,
       env: spawnConfig.env,
       shell: spawnConfig.shell,
@@ -434,12 +506,13 @@ export class ProcessManager extends EventEmitter {
     }
   }
 
-  private _killDescendants(pid: number, signal: string, foregroundOnly = false): void {
+  private _killDescendants(pid: number, signal: string, which: "all" | "foreground" | "attached" = "all"): void {
     const children = this._childPids.get(pid);
     if (!children) return;
     for (const childPid of children) {
+      if (which !== "all" && this._detachedChildren.has(childPid)) continue;
       // as in a terminal, Ctrl-C reaches the foreground job, not background ones
-      if (foregroundOnly && this._backgroundChildren.has(childPid)) continue;
+      if (which === "foreground" && this._backgroundChildren.has(childPid)) continue;
       const childHandle = this._processes.get(childPid);
       if (childHandle && childHandle.state !== "exited") {
         this._killWithFallback(childHandle, signal);
@@ -447,8 +520,54 @@ export class ProcessManager extends EventEmitter {
         childHandle.removeAllListeners("stdout");
         childHandle.removeAllListeners("stderr");
       }
-      this._killDescendants(childPid, signal, foregroundOnly);
+      this._killDescendants(childPid, signal, which);
     }
+  }
+
+  /** A program gives another one a signal, or with a negative number all of a detached one. False if there is none. */
+  private _signal(pid: number, signal: string | 0): boolean {
+    const target = Math.abs(pid);
+    const handle = this._processes.get(target);
+    if (handle && !handle.isThread) {
+      if (pid > 0) return !handle.workerExited && (signal === 0 || handle.signal(signal));
+      if (handle.state === "exited" || !(this._detachedChildren.has(target) || handle.parentPid === undefined)) return false;
+      if (signal !== 0) this._signalGroup(handle, signal);
+      return true;
+    }
+    const shell = pid > 0 && this._shells.get(target);
+    if (!shell || shell.owner.workerExited) return false;
+    if (signal !== 0) shell.owner.postMessage({ type: "signal", signal, shellPid: target });
+    return true;
+  }
+
+  private _signalGroup(handle: ProcessHandle, signal: string): void {
+    for (const pid of [...(this._childPids.get(handle.pid) ?? [])]) {
+      const child = this._processes.get(pid);
+      if (child && !child.isThread && !this._detachedChildren.has(pid)) this._signalGroup(child, signal);
+    }
+    handle.signal(signal);
+  }
+
+  /** What `ps` shows. */
+  private _listPrograms(): ProgramInfo[] {
+    const handles = [...this._processes.values()].filter((handle) => !handle.isThread && !handle.workerExited);
+    const shells = [...this._shells].filter(([, { owner }]) => !owner.workerExited);
+    const pids = new Set([...handles.map(({ pid }) => pid), ...shells.map(([pid]) => pid)]);
+    // (what has lost its parent belongs to process 1)
+    const parent = (pid: number | undefined): number => (pid === undefined ? 0 : pids.has(pid) ? pid : 1);
+    return [
+      ...handles.map(({ pid, place, command, args, startedAt }) =>
+        ({ pid, parentPid: parent(place.parentPid), command: [command, ...args].join(" "), startedAt })),
+      ...shells.map(([pid, { owner, command, startedAt }]) =>
+        ({ pid, parentPid: parent(owner.place.pid), command: `/bin/sh -c ${command}`, startedAt })),
+    ].sort((a, b) => a.pid - b.pid);
+  }
+
+  private _answer(syncSlot: number, pid: number, result: SyncResult): void {
+    if (!this._syncBuffer) return;
+    // in as many chunks as it needs: the worker asks for each further one with "sync-more"
+    const writer = new SyncResultWriter(this._syncBuffer, syncSlot, result);
+    if (writer.writeNext()) this._syncWriters.set(syncSlot, { pid, writer });
   }
 
   teardown(): void {
@@ -466,6 +585,9 @@ export class ProcessManager extends EventEmitter {
     this._inheritStdinChildren.clear();
     this._ttyChildren.clear();
     this._backgroundChildren.clear();
+    this._detachedChildren.clear();
+    this._requested.clear();
+    this._shells.clear();
     for (const [requestId, entry] of this._httpCallbacks) {
       entry.fn({
         type: "http-response",
@@ -490,6 +612,7 @@ export class ProcessManager extends EventEmitter {
     this._inheritStdinChildren.delete(pid);
     this._ttyChildren.delete(pid);
     this._backgroundChildren.delete(pid);
+    this._detachedChildren.delete(pid);
     this._childPids.delete(pid);
     for (const children of this._childPids.values()) children.delete(pid);
     for (const [key, owned] of this._wasiWorkers) {
@@ -533,8 +656,6 @@ export class ProcessManager extends EventEmitter {
         type: "child-exit",
         requestId,
         exitCode,
-        stdout: "",
-        stderr: "",
       });
     }
   }
@@ -921,10 +1042,145 @@ export class ProcessManager extends EventEmitter {
     return getRuntimeHost().createWorker({ type: "process", embedded: true });
   }
 
+  /**
+   * Starts a process for another one, which shares its terminal and its input
+   * with it as far as `request` says. What comes of it goes to `events`.
+   */
+  private _startChild(parent: ProcessHandle, request: ChildStart, events: ChildEvents): ProcessHandle {
+    const env = childEnv(request.env);
+    const [stdin, stdout, stderr] = stdioModes(request.stdio);
+    const isTTY: TerminalStreams = {
+      stdin: stdin === "inherit" && parent.isTTY.stdin,
+      stdout: stdout === "inherit" && parent.isTTY.stdout,
+      stderr: stderr === "inherit" && parent.isTTY.stderr,
+    };
+    const child = this.spawn({
+      command: request.command,
+      args: request.args,
+      cwd: request.cwd,
+      env,
+      shell: request.shell,
+      parentPid: parent.pid,
+      pid: request.pid,
+      programParentPid: request.parentPid ?? parent.place.pid,
+      hasWholeEnv: true,
+      stdinIsPipe: !isTTY.stdin,
+    });
+    const key = `${parent.pid}:${request.requestId}`;
+    this._requested.set(key, child);
+    this._addChild(parent, child);
+    if (stdin === "inherit") this._inheritStdinChildren.add(child.pid);
+    if (stdout === "inherit" || stderr === "inherit") this._shareTerminal(parent, child);
+    if (request.background) this._backgroundChildren.add(child.pid);
+    if (request.detached) this._detachedChildren.add(child.pid);
+    for (const data of request.stdin ?? []) child.sendStdin(data);
+    if (request.stdinEnded) child.endStdin();
+
+    // The parent's exit, and the prompt, wait for the child (create-vite runs
+    // vite dev). A background job lets the prompt return, and a detached child
+    // is on its own.
+    const holdsShellDone = !request.background && !request.detached;
+    if (!request.detached) parent.holdExit();
+    if (holdsShellDone) parent.holdShellDone();
+
+    const disconnect = (): void => this._disconnect(child);
+    if (request.ipc) {
+      const targetRequestId = request.requestId;
+      child.on("ipc-message", ({ data }: WorkerToMain_IPC) => {
+        if (!parent.workerExited) parent.postMessage({ type: "ipc-message", targetRequestId, data });
+      });
+      child.on("ipc-disconnect", () => {
+        if (!parent.workerExited) parent.postMessage({ type: "ipc-disconnect", targetRequestId });
+      });
+      // the channel closes when the parent has ended; the child's own work goes on
+      parent.on("worker-done", disconnect);
+    }
+    child.on("stdout", (data: string) => events.output("stdout", data, stdout));
+    child.on("stderr", (data: string) => events.output("stderr", data, stderr));
+    child.on("stdin-raw-status", (isRaw: boolean) => parent.emit("stdin-raw-status", isRaw));
+    child.on("exit", (exitCode: number, _stdout: string, _stderr: string, signal?: string) => {
+      parent.removeListener("worker-done", disconnect);
+      this._requested.delete(key);
+      this._removeChild(parent, child);
+      events.exit(exitCode, signal);
+      if (!request.detached) parent.releaseExit();
+      if (holdsShellDone) parent.releaseShellDone();
+    });
+
+    const start = (): void => child.exec(this._execMessage(request, env, isTTY));
+    if (child.state === "running") start();
+    else child.on("ready", start);
+    return child;
+  }
+
+  private _execMessage(request: ChildStart, env: Record<string, string>, isTTY: TerminalStreams): MainToWorker_Exec {
+    const { command, args, cwd, execArgv, argv0, ipc } = request;
+    const message = { type: "exec", cwd, env, isTTY } as const;
+    // With options for node itself before the file, the shell's `node` sorts
+    // them out: what follows --require isn't the file to run.
+    if (isNode(command) && args.length > 0 && !args[0].startsWith("-")) {
+      return { ...message, filePath: args[0], args: args.slice(1), isShell: false, execArgv, argv0, ipc };
+    }
+    const isLine = isShell(command) && args.length === 2 && args[0] === "-c";
+    const shellCommand = isLine ? args[1] : shellCommandFromArgv(command, args);
+    return { ...message, filePath: "", args, isShell: true, shellCommand };
+  }
+
+  /** Tells a child that the process which started it has closed the channel between them. */
+  private _disconnect(child: ProcessHandle): void {
+    const tell = (): void => child.postMessage({ type: "ipc-disconnect" });
+    if (child.state === "running") tell();
+    // (only then it has got what it runs)
+    else if (child.state === "starting") child.once("ready", tell);
+  }
+
+  private _addChild(parent: ProcessHandle, child: ProcessHandle): void {
+    const children = this._childPids.get(parent.pid);
+    if (children) children.add(child.pid);
+    else this._childPids.set(parent.pid, new Set([child.pid]));
+  }
+
+  private _removeChild(parent: ProcessHandle, child: ProcessHandle): void {
+    const children = this._childPids.get(parent.pid);
+    children?.delete(child.pid);
+    if (children?.size === 0) this._childPids.delete(parent.pid);
+    this._inheritStdinChildren.delete(child.pid);
+    this._ttyChildren.delete(child.pid);
+  }
+
+  /** Adds output to a file. Others see it a moment later. */
+  private _writeOutput(path: string, text: string): void {
+    const waiting = this._fileOutput.get(path);
+    if (waiting) {
+      waiting.push(textToBytes(text));
+      return;
+    }
+    this._fileOutput.set(path, [textToBytes(text)]);
+    setTimeout(() => this._flushOutput(path), FILE_OUTPUT_DELAY_MS);
+  }
+
+  private _flushOutput(path: string): void {
+    const added = this._fileOutput.get(path);
+    if (!added) return;
+    this._fileOutput.delete(path);
+    try {
+      const before = this._volume.existsSync(path) ? [this._volume.readFileSync(path)] : [];
+      const bytes = concat([...before, ...added]);
+      if (this._vfsBridge) {
+        this._vfsBridge.handleWorkerWrite(path, bytes);
+        this._vfsBridge.broadcastChange(path, bytes.buffer as ArrayBuffer, false, -1);
+      } else {
+        this._volume.writeFileSync(path, bytes);
+      }
+    } catch {
+      /* its folder is gone */
+    }
+  }
+
   private _wireHandleEvents(handle: ProcessHandle): void {
     // forward signals to all descendants, works whether parent is running or exited
     handle.on("signal", (signal: string) => {
-      this._killDescendants(handle.pid, signal, signal === "SIGINT");
+      this._killDescendants(handle.pid, signal, signal === "SIGINT" ? "foreground" : "all");
     });
 
     // forward stdin to children even when parent is blocked on Atomics.wait.
@@ -966,7 +1222,10 @@ export class ProcessManager extends EventEmitter {
       }
     });
 
-    handle.on("exit", (exitCode: number) => {
+    handle.on("exit", (exitCode: number, _stdout: string, _stderr: string, signal?: string) => {
+      // (what it started would go on without anyone who sees it)
+      if (signal) this._killDescendants(handle.pid, "SIGKILL", "attached");
+      for (const [pid, { owner }] of this._shells) if (owner === handle) this._shells.delete(pid);
       for (const [port, pid] of this._serverPorts) {
         if (pid === handle.pid) {
           this._serverPorts.delete(port);
@@ -1035,340 +1294,73 @@ export class ProcessManager extends EventEmitter {
     });
 
     handle.on("spawn-request", (msg: WorkerToMain_SpawnRequest) => {
-      // Quote args that need it so spaces/metacharacters survive shell parsing.
-      const quoteShell = (a: string) =>
-        a === ""
-          ? "''"
-          : /^[a-zA-Z0-9_./:@%+=,-]+$/.test(a)
-            ? a
-            : `'${a.replace(/'/g, `'\\''`)}'`;
-      const fullCmd = msg.args.length
-        ? `${quoteShell(msg.command)} ${msg.args.map(quoteShell).join(" ")}`
-        : quoteShell(msg.command);
+      const { requestId, files } = msg;
       try {
-        const childHandle = this.spawn({
-          command: msg.command,
-          args: msg.args,
-          cwd: msg.cwd,
-          env: childEnv(msg.env),
-          shell: msg.shell,
-          parentPid: handle.pid,
+        const child = this._startChild(handle, msg, {
+          output: (stream, data, mode) => {
+            const file = files?.[stream === "stdout" ? 1 : 2];
+            if (file) {
+              this._writeOutput(file, data);
+            } else if (mode === "inherit" && (handle.workerExited || handle.shellCommandDone)) {
+              // (otherwise the parent shows it itself)
+              handle.emit(stream, data);
+            } else if (mode !== "ignore" && !handle.workerExited) {
+              handle.postMessage({ type: "child-output", requestId, stream, data });
+            }
+          },
+          exit: (exitCode, signal) => {
+            for (const file of Object.values(files ?? {})) this._flushOutput(file);
+            if (handle.workerExited) return;
+            handle.postMessage({ type: "child-exit", requestId, exitCode, ...(signal ? { signal } : {}) });
+          },
         });
-
-        if (!this._childPids.has(handle.pid)) {
-          this._childPids.set(handle.pid, new Set());
-        }
-        this._childPids.get(handle.pid)!.add(childHandle.pid);
-
-        // remember stdio:inherit so stdin-forward routes parent's stdin here.
-        // msg.stdio can be the legacy string or node's [stdin, stdout, stderr].
-        const inheritsStdin = msg.stdio === "inherit"
-          || (Array.isArray(msg.stdio) && msg.stdio[0] === "inherit");
-        if (inheritsStdin) this._inheritStdinChildren.add(childHandle.pid);
-        // input the parent held for its next reader (typed before this child
-        // started), or a piped child's whole input
-        for (const data of msg.stdin ?? []) childHandle.sendStdin(data);
-        if (msg.stdinEnded) childHandle.endStdin();
-        if (msg.stdio === "inherit" || (Array.isArray(msg.stdio) && msg.stdio[1] === "inherit")) {
-          this._shareTerminal(handle, childHandle);
-        }
-
-        // defer parent exit/done until child finishes (e.g. create-vite -> vite dev).
-        // A background job's child leaves the shell's line done, so the prompt returns.
-        const holdsShellDone = !msg.background;
-        if (msg.background) this._backgroundChildren.add(childHandle.pid);
-        handle.holdExit();
-        if (holdsShellDone) handle.holdShellDone();
-
+        handle.postMessage({ type: "spawn-result", requestId, pid: child.pid });
+      } catch (error) {
         handle.postMessage({
           type: "spawn-result",
-          requestId: msg.requestId,
-          pid: childHandle.pid,
-        });
-
-        // A plain `node file.js` can go through direct execution. Invocations
-        // beginning with Node flags (tsx uses --require and --import) must go
-        // through the shell's node argv parser first so preload arguments are
-        // not mistaken for the entry module.
-        const isNodeBin = /(?:^|\/)node$/.test(msg.command);
-        const isDirectNodeFile = isNodeBin
-          && msg.args.length > 0
-          && !msg.args[0].startsWith("-");
-        // stdout read by the parent (the default) is a pipe; an inherited one
-        // is whatever the parent's is
-        const stdoutMode = Array.isArray(msg.stdio) ? msg.stdio[1] : msg.stdio;
-        const stdoutIsTTY = stdoutMode === "inherit" && handle.stdoutIsTTY;
-        const sendExec = () => {
-          if (isDirectNodeFile) {
-            childHandle.exec({
-              type: "exec",
-              filePath: msg.args[0],
-              args: msg.args.slice(1),
-              cwd: msg.cwd,
-              env: childEnv(msg.env),
-              isShell: false,
-              stdoutIsTTY,
-              execArgv: msg.execArgv,
-            });
-          } else {
-            childHandle.exec({
-              type: "exec",
-              filePath: "",
-              args: msg.args,
-              cwd: msg.cwd,
-              env: childEnv(msg.env),
-              isShell: true,
-              shellCommand: fullCmd,
-              stdoutIsTTY,
-            });
-          }
-        };
-
-        if (childHandle.state === "running") {
-          sendExec();
-        } else {
-          childHandle.on("ready", sendExec);
-        }
-
-        // relay child output — direct emit if parent is done, postMessage otherwise
-        childHandle.on("stdout", (data: string) => {
-          if (handle.workerExited || handle.shellCommandDone) {
-            handle.emit("stdout", data);
-          } else {
-            handle.postMessage({
-              type: "child-output",
-              requestId: msg.requestId,
-              stream: "stdout",
-              data,
-            });
-          }
-        });
-        childHandle.on("stderr", (data: string) => {
-          if (handle.workerExited || handle.shellCommandDone) {
-            handle.emit("stderr", data);
-          } else {
-            handle.postMessage({
-              type: "child-output",
-              requestId: msg.requestId,
-              stream: "stderr",
-              data,
-            });
-          }
-        });
-
-        childHandle.on("stdin-raw-status", (isRaw: boolean) => {
-          handle.emit("stdin-raw-status", isRaw);
-        });
-
-        const relayChildSignal = (signalMsg: { requestId: number; signal: string }) => {
-          if (signalMsg.requestId !== msg.requestId || childHandle.state === "exited") return;
-          this._killWithFallback(childHandle, signalMsg.signal);
-        };
-        handle.on("child-signal", relayChildSignal);
-
-        // input the parent's worker received for this child before it was
-        // started here, so stdin-forward could not reach it
-        const relayStdinToChild = (stdinMsg: { requestId: number; data: string; end?: boolean }) => {
-          if (stdinMsg.requestId !== msg.requestId || childHandle.state === "exited") return;
-          if (stdinMsg.end) childHandle.endStdin();
-          else childHandle.sendStdin(stdinMsg.data);
-        };
-        handle.on("child-stdin", relayStdinToChild);
-
-        childHandle.on("exit", (exitCode: number) => {
-          handle.removeListener("child-signal", relayChildSignal);
-          handle.removeListener("child-stdin", relayStdinToChild);
-          if (!handle.workerExited) {
-            handle.postMessage({
-              type: "child-exit",
-              requestId: msg.requestId,
-              exitCode,
-              stdout: childHandle.stdout,
-              stderr: childHandle.stderr,
-            });
-          }
-          const children = this._childPids.get(handle.pid);
-          if (children) {
-            children.delete(childHandle.pid);
-            if (children.size === 0) this._childPids.delete(handle.pid);
-          }
-          this._inheritStdinChildren.delete(childHandle.pid);
-          this._ttyChildren.delete(childHandle.pid);
-          handle.releaseExit();
-          if (holdsShellDone) handle.releaseShellDone();
-        });
-      } catch (e) {
-        handle.postMessage({
-          type: "spawn-result",
-          requestId: msg.requestId,
+          requestId,
           pid: -1,
-          error: e instanceof Error ? e.message : String(e),
+          error: error instanceof Error ? error.message : String(error),
+          code: (error as { code?: string })?.code,
         });
       }
     });
 
-    handle.on("fork-request", (msg: WorkerToMain_ForkRequest) => {
-      try {
-        let ipcDisconnected = handle.workerExited;
-        const childHandle = this.spawn({
-          command: "node",
-          args: [msg.modulePath, ...msg.args],
-          cwd: msg.cwd,
-          env: childEnv(msg.env),
-          parentPid: handle.pid,
-        });
+    const requested = (requestId: number | undefined): ProcessHandle | undefined => {
+      const child = this._requested.get(`${handle.pid}:${requestId}`);
+      return child && child.state !== "exited" ? child : undefined;
+    };
+    handle.on("child-signal", ({ requestId, signal }: WorkerToMain_ChildSignal) => {
+      requested(requestId)?.signal(signal);
+    });
+    // a pipe, or input that the parent's worker got for a child that inherits
+    // its stdin before that was started here (stdin-forward can't reach it)
+    handle.on("child-stdin", ({ requestId, data, end }: WorkerToMain_ChildStdin) => {
+      const child = requested(requestId);
+      if (end) child?.endStdin();
+      else child?.sendStdin(data);
+    });
+    handle.on("ipc-message", ({ targetRequestId, data }: WorkerToMain_IPC) => {
+      requested(targetRequestId)?.postMessage({ type: "ipc-message", data });
+    });
+    handle.on("ipc-disconnect", ({ targetRequestId }: IPCDisconnect) => {
+      const child = requested(targetRequestId);
+      if (child) this._disconnect(child);
+    });
 
-        if (!this._childPids.has(handle.pid)) {
-          this._childPids.set(handle.pid, new Set());
-        }
-        this._childPids.get(handle.pid)!.add(childHandle.pid);
-        handle.holdExit();
-        handle.holdShellDone();
-
-        handle.postMessage({
-          type: "spawn-result",
-          requestId: msg.requestId,
-          pid: childHandle.pid,
-        });
-
-        const sendExec = () => {
-          childHandle.exec({
-            type: "exec",
-            filePath: msg.modulePath,
-            args: msg.args,
-            cwd: msg.cwd,
-            env: childEnv(msg.env),
-            isShell: false,
-            isFork: true,
-            serialization: msg.serialization,
-            execArgv: msg.execArgv,
-          });
-          // Keep EOF after exec, including a child still probing/initializing
-          // when its owner finishes. A fallback worker cannot inherit messages
-          // sent to the worker it replaced before initialization.
-          if (ipcDisconnected || handle.workerExited) childHandle.postMessage({ type: "ipc-disconnect" });
-        };
-
-        if (childHandle.state === "running") {
-          sendExec();
-        } else {
-          childHandle.on("ready", sendExec);
-        }
-
-        childHandle.on("stdout", (data: string) => {
-          if (handle.workerExited || handle.shellCommandDone) {
-            handle.emit("stdout", data);
-          } else {
-            handle.postMessage({
-              type: "child-output",
-              requestId: msg.requestId,
-              stream: "stdout",
-              data,
-            });
-          }
-        });
-        childHandle.on("stderr", (data: string) => {
-          if (handle.workerExited || handle.shellCommandDone) {
-            handle.emit("stderr", data);
-          } else {
-            handle.postMessage({
-              type: "child-output",
-              requestId: msg.requestId,
-              stream: "stderr",
-              data,
-            });
-          }
-        });
-
-        // IPC child → parent
-        childHandle.on("ipc-message", (ipcMsg: any) => {
-          const payload = ipcMsg?.data ?? ipcMsg;
-          if (!handle.workerExited) {
-            handle.postMessage({
-              type: "ipc-message",
-              targetRequestId: msg.requestId,
-              data: payload,
-            } as any);
-          }
-        });
-
-        // IPC parent → child
-        const relayIpcToChild = (ipcMsg: any) => {
-          if (ipcMsg.targetRequestId === msg.requestId) {
-            childHandle.postMessage({
-              type: "ipc-message",
-              data: ipcMsg.data,
-            });
-          }
-        };
-        handle.on("ipc-message", relayIpcToChild);
-
-        const disconnectChild = () => {
-          ipcDisconnected = true;
-          if (childHandle.state === "running") childHandle.postMessage({ type: "ipc-disconnect" });
-        };
-        const relayDisconnect = (message: { targetRequestId?: number }) => {
-          if (message.targetRequestId === msg.requestId) disconnectChild();
-        };
-        const notifyParentDisconnect = () => {
-          if (!handle.workerExited) handle.postMessage({ type: "ipc-disconnect", targetRequestId: msg.requestId });
-        };
-        // A native fork's IPC pipe closes when its parent exits, including
-        // unref'd worker pools. Preserve the child's own timers and other work.
-        handle.on("worker-done", disconnectChild);
-        handle.on("ipc-disconnect", relayDisconnect);
-        childHandle.on("ipc-disconnect", notifyParentDisconnect);
-
-        const relayStdinToChild = (
-          stdinMsg: { requestId: number; data: string; end?: boolean },
-        ) => {
-          if (stdinMsg.requestId !== msg.requestId || childHandle.state === "exited") return;
-          if (stdinMsg.end) childHandle.endStdin();
-          else childHandle.sendStdin(stdinMsg.data);
-        };
-        handle.on("child-stdin", relayStdinToChild);
-
-        const relayChildSignal = (signalMsg: { requestId: number; signal: string }) => {
-          if (signalMsg.requestId === msg.requestId && childHandle.state !== "exited") {
-            this._killWithFallback(childHandle, signalMsg.signal);
-          }
-        };
-        handle.on("child-signal", relayChildSignal);
-
-        childHandle.on("exit", (exitCode: number) => {
-          handle.removeListener("ipc-message", relayIpcToChild);
-          handle.removeListener("worker-done", disconnectChild);
-          handle.removeListener("ipc-disconnect", relayDisconnect);
-          childHandle.removeListener("ipc-disconnect", notifyParentDisconnect);
-          handle.removeListener("child-stdin", relayStdinToChild);
-          handle.removeListener("child-signal", relayChildSignal);
-          if (!handle.workerExited) {
-            handle.postMessage({
-              type: "child-exit",
-              requestId: msg.requestId,
-              exitCode,
-              stdout: childHandle.stdout,
-              stderr: childHandle.stderr,
-            });
-          }
-          const children = this._childPids.get(handle.pid);
-          if (children) {
-            children.delete(childHandle.pid);
-            if (children.size === 0) this._childPids.delete(handle.pid);
-          }
-          this._inheritStdinChildren.delete(childHandle.pid);
-          this._ttyChildren.delete(childHandle.pid);
-          handle.releaseExit();
-          handle.releaseShellDone();
-        });
-      } catch (e) {
-        handle.postMessage({
-          type: "spawn-result",
-          requestId: msg.requestId,
-          pid: -1,
-          error: e instanceof Error ? e.message : String(e),
-        });
-      }
+    handle.on("process-kill", ({ pid, signal, syncSlot }: WorkerToMain_ProcessKill) => {
+      const exists = this._signal(pid, signal);
+      this._answer(syncSlot, handle.pid, { exitCode: exists ? 0 : 1, stdout: "", stderr: "" });
+    });
+    handle.on("process-list", ({ syncSlot }: WorkerToMain_ProcessList) => {
+      this._answer(syncSlot, handle.pid, { exitCode: 0, stdout: JSON.stringify(this._listPrograms()), stderr: "" });
+    });
+    handle.on("vfs-catch-up", ({ syncSlot }: WorkerToMain_VFSCatchUp) => {
+      this._answer(syncSlot, handle.pid, { exitCode: 0, stdout: JSON.stringify(handle.takeChanges()), stderr: "" });
+    });
+    handle.on("shell-announce", ({ pid, command }: WorkerToMain_ShellAnnounce) => {
+      if (command === null) this._shells.delete(pid);
+      else this._shells.set(pid, { owner: handle, command, startedAt: Date.now() });
     });
 
     handle.on("workerthread-request", (msg: WorkerToMain_WorkerThreadRequest) => {
@@ -1393,12 +1385,11 @@ export class ProcessManager extends EventEmitter {
           cwd: msg.cwd,
           env: childEnv(msg.env),
           parentPid: handle.pid,
+          threadOf: handle,
+          hasWholeEnv: true,
+          stdinIsPipe: true,
         });
-
-        if (!this._childPids.has(handle.pid)) {
-          this._childPids.set(handle.pid, new Set());
-        }
-        this._childPids.get(handle.pid)!.add(childHandle.pid);
+        this._addChild(handle, childHandle);
         handle.holdExit();
         handle.holdShellDone();
 
@@ -1416,7 +1407,6 @@ export class ProcessManager extends EventEmitter {
             cwd: msg.cwd,
             env: childEnv(msg.env),
             isShell: false,
-            isFork: true,
             isWorkerThread: true,
             workerData: msg.workerData,
             threadId: msg.threadId,
@@ -1518,17 +1508,9 @@ export class ProcessManager extends EventEmitter {
               type: "child-exit",
               requestId: msg.requestId,
               exitCode: terminated ? 1 : exitCode,
-              stdout: childHandle.stdout,
-              stderr: childHandle.stderr,
             });
           }
-          const children = this._childPids.get(handle.pid);
-          if (children) {
-            children.delete(childHandle.pid);
-            if (children.size === 0) this._childPids.delete(handle.pid);
-          }
-          this._inheritStdinChildren.delete(childHandle.pid);
-          this._ttyChildren.delete(childHandle.pid);
+          this._removeChild(handle, childHandle);
           handle.releaseExit();
           handle.releaseShellDone();
         });
@@ -1677,137 +1659,54 @@ export class ProcessManager extends EventEmitter {
     });
 
     handle.on("spawn-sync", (msg: WorkerToMain_SpawnSync) => {
-      if (!this._syncBuffer) {
-        return;
-      }
-
-      const quoteShell = (a: string) =>
-        a === ""
-          ? "''"
-          : /^[a-zA-Z0-9_./:@%+=,-]+$/.test(a)
-            ? a
-            : `'${a.replace(/'/g, `'\\''`)}'`;
-      const fullCmd = msg.shellCommand ??
-        (msg.args.length
-          ? `${quoteShell(msg.command)} ${msg.args.map(quoteShell).join(" ")}`
-          : quoteShell(msg.command));
-      const signalError = (exitCode: number) => {
-        try {
-          new SyncResultWriter(this._syncBuffer!, msg.syncSlot, exitCode, "", "", SYNC_STATUS_ERROR).writeNext();
-        } catch {
-          // buffer unusable, worker will time out
-        }
+      if (!this._syncBuffer) return;
+      if (msg.catchesUp) handle.holdChanges();
+      const output = { stdout: [] as Uint8Array[], stderr: [] as Uint8Array[] };
+      const room = { stdout: msg.maxBuffer ?? Infinity, stderr: msg.maxBuffer ?? Infinity };
+      let error: string | undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const answer = (exitCode: number, signal?: string): void => {
+        clearTimeout(timer);
+        this._answer(msg.syncSlot, handle.pid, {
+          exitCode,
+          signal,
+          error,
+          stdout: concat(output.stdout),
+          stderr: concat(output.stderr),
+        });
       };
-
       try {
-        const childHandle = this.spawn({
-          command: msg.command,
-          args: msg.args,
-          cwd: msg.cwd,
-          env: childEnv(msg.env),
-          parentPid: handle.pid,
+        const child = this._startChild(handle, msg, {
+          output: (stream, data, mode) => {
+            // (the parent waits, so it can't show this itself)
+            if (mode === "inherit") handle.emit(stream, data);
+            if (mode !== "pipe" || room[stream] < 0) return;
+            const bytes = textToBytes(data);
+            // (what doesn't fit comes too: it has been read)
+            output[stream].push(bytes);
+            room[stream] -= bytes.length;
+            if (room[stream] >= 0) return;
+            error ??= "ENOBUFS";
+            child.signal(msg.killSignal ?? "SIGTERM");
+          },
+          exit: (exitCode, signal) => {
+            handle.releaseSync();
+            answer(exitCode, signal);
+          },
         });
-
-        // must track for Ctrl+C signal propagation via _killDescendants
-        if (!this._childPids.has(handle.pid)) {
-          this._childPids.set(handle.pid, new Set());
-        }
-        this._childPids.get(handle.pid)!.add(childHandle.pid);
-
-        // spawnSync defaults to 'inherit' when stdio is omitted (matches node,
-        // since it's usually used for interactive children like npm install
-        // under create-vite).
-        const stdinInherits = !msg.stdio || msg.stdio[0] === "inherit";
-        if (stdinInherits) this._inheritStdinChildren.add(childHandle.pid);
-        if (!msg.stdio || msg.stdio[1] === "inherit") this._shareTerminal(handle, childHandle);
-
-        handle.holdExit();
-        handle.holdShellDone();
-        handle.holdSync(); // parent is blocked on Atomics.wait — stdin has to bypass
-
-        const sendExec = () => {
-          childHandle.exec({
-            type: "exec",
-            filePath: "",
-            args: msg.args,
-            cwd: msg.cwd,
-            env: childEnv(msg.env),
-            isShell: true,
-            shellCommand: fullCmd,
-            // captured output (execSync's default) is a pipe, not a terminal
-            stdoutIsTTY: (!msg.stdio || msg.stdio[1] === "inherit") && handle.stdoutIsTTY,
-          });
-        };
-
-        if (childHandle.state === "running") {
-          sendExec();
-        } else {
-          childHandle.on("ready", sendExec);
-        }
-
-        // parent is blocked on Atomics.wait, can't process postMessage — emit
-        // directly. only streams the child shares with the parent show up in
-        // its output; piped ones are captured for the result (node: execSync
-        // captures stdout and passes stderr through, spawnSync captures both)
-        if (!msg.stdio || msg.stdio[1] === "inherit") {
-          childHandle.on("stdout", (data: string) => {
-            handle.emit("stdout", data);
+        // (so its input has to go around the parent too)
+        handle.holdSync();
+        if (msg.timeout) {
+          child.on("ready", () => {
+            timer = setTimeout(() => {
+              error ??= "ETIMEDOUT";
+              child.signal(msg.killSignal ?? "SIGTERM");
+            }, msg.timeout);
           });
         }
-        if (!msg.stdio || msg.stdio[2] === "inherit") {
-          childHandle.on("stderr", (data: string) => {
-            handle.emit("stderr", data);
-          });
-        }
-
-        childHandle.on("stdin-raw-status", (isRaw: boolean) => {
-          handle.emit("stdin-raw-status", isRaw);
-        });
-
-        childHandle.on("exit", (exitCode: number) => {
-          try {
-            // stdout and stderr, in as many chunks as they need: the worker
-            // asks for each further one with "sync-more"
-            const writer = new SyncResultWriter(
-              this._syncBuffer!,
-              msg.syncSlot,
-              exitCode,
-              childHandle.stdout,
-              childHandle.stderr,
-            );
-            if (writer.writeNext()) this._syncWriters.set(msg.syncSlot, { pid: handle.pid, writer });
-          } catch {
-            signalError(1);
-          }
-
-          const children = this._childPids.get(handle.pid);
-          if (children) {
-            children.delete(childHandle.pid);
-            if (children.size === 0) this._childPids.delete(handle.pid);
-          }
-          this._inheritStdinChildren.delete(childHandle.pid);
-          this._ttyChildren.delete(childHandle.pid);
-
-          handle.releaseSync();
-          handle.releaseExit();
-          handle.releaseShellDone();
-        });
-
-        childHandle.on("worker-error", () => {
-          signalError(1);
-          const children = this._childPids.get(handle.pid);
-          if (children) {
-            children.delete(childHandle.pid);
-            if (children.size === 0) this._childPids.delete(handle.pid);
-          }
-          this._inheritStdinChildren.delete(childHandle.pid);
-          this._ttyChildren.delete(childHandle.pid);
-          handle.releaseSync();
-          handle.releaseExit();
-          handle.releaseShellDone();
-        });
-      } catch {
-        signalError(1);
+      } catch (failure) {
+        error = (failure as { code?: string })?.code ?? "EAGAIN";
+        answer(1);
       }
     });
 

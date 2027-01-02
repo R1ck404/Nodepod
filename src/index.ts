@@ -165,7 +165,7 @@ export function createWorkspace(config?: WorkspaceConfig): {
       }
 
       return new Promise((resolve) => {
-        shell.exec(command, { cwd: runOpts?.cwd }, (error, stdout, stderr) => {
+        shell.shellExec(command, { cwd: runOpts?.cwd }, (error, stdout, stderr) => {
           if (hasStreaming) shell.clearStreamingCallbacks();
           resolve({
             stdout: String(stdout),
@@ -292,7 +292,7 @@ export { SyncChannelController, SyncChannelWorker } from "./threading/sync-chann
 export { SharedVFSController, SharedVFSReader, isSharedArrayBufferAvailable } from "./threading/shared-vfs.js";
 export type { SharedVFSStat } from "./threading/shared-vfs.js";
 export { createProcessContext, getActiveContext, setActiveContext } from "./threading/process-context.js";
-export type { ProcessContext, ProcessWriter, ProcessReader, OpenFileEntry } from "./threading/process-context.js";
+export type { ProcessContext, ProcessWriter, ProcessReader } from "./threading/process-context.js";
 export type {
   VFSBinarySnapshot,
   VFSSnapshotEntry,

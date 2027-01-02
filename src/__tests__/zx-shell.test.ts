@@ -37,6 +37,7 @@ describe("spawn's shell option", () => {
   afterEach(() => setSpawnChildCallback(null));
 
   it("runs the joined command line as `<shell> -c`, like node", async () => {
+    initShellExec(new MemoryVolume(), { cwd: "/" });
     const seen: Array<[string, string[]]> = [];
     setSpawnChildCallback(async (command, args) => {
       seen.push([command, args]);

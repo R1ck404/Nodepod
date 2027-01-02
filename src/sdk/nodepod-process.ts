@@ -1,6 +1,7 @@
 // Process handle returned by nodepod.spawn().
 // Emits 'output', 'error', 'exit'. Has write() and endStdin() for stdin and kill() to abort.
 
+import { shownText, TextPieces } from "../helpers/byte-text.js";
 import { EventEmitter } from "../polyfills/events.js";
 
 export class NodepodProcess extends EventEmitter {
@@ -12,6 +13,8 @@ export class NodepodProcess extends EventEmitter {
   }) => void;
   private _stdout = "";
   private _stderr = "";
+  private readonly _stdoutPieces = new TextPieces();
+  private readonly _stderrPieces = new TextPieces();
   private _exitCode: number | null = null;
   private _sendStdinFn: ((data: string) => void) | null = null;
   private _endStdinFn: (() => void) | null = null;
@@ -45,7 +48,9 @@ export class NodepodProcess extends EventEmitter {
     this._killFn = fn;
   }
 
-  _pushStdout(chunk: string): void {
+  _pushStdout(output: string): void {
+    const chunk = this._stdoutPieces.next(output);
+    if (!chunk) return;
     this._stdout += chunk;
     if (this._stdout.length > this._maxOutputBytes) {
       this._stdout = this._stdout.slice(-Math.floor(this._maxOutputBytes * 0.75));
@@ -53,7 +58,9 @@ export class NodepodProcess extends EventEmitter {
     this.emit("output", chunk);
   }
 
-  _pushStderr(chunk: string): void {
+  _pushStderr(output: string): void {
+    const chunk = this._stderrPieces.next(output);
+    if (!chunk) return;
     this._stderr += chunk;
     if (this._stderr.length > this._maxOutputBytes) {
       this._stderr = this._stderr.slice(-Math.floor(this._maxOutputBytes * 0.75));
@@ -65,11 +72,13 @@ export class NodepodProcess extends EventEmitter {
 
   // Worker exit messages carry the full buffered stdout/stderr. Streaming chunks
   // may be missing (e.g. output only flushed at process end), so merge any tail.
-  _mergeExitOutput(stdout?: string, stderr?: string): void {
-    if (stdout && stdout.length > this._stdout.length) {
+  _mergeExitOutput(stdout = "", stderr = ""): void {
+    stdout = shownText(stdout);
+    stderr = shownText(stderr);
+    if (stdout.length > this._stdout.length) {
       this._pushStdout(stdout.slice(this._stdout.length));
     }
-    if (stderr && stderr.length > this._stderr.length) {
+    if (stderr.length > this._stderr.length) {
       this._pushStderr(stderr.slice(this._stderr.length));
     }
   }

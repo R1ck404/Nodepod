@@ -1,6 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryVolume } from "../memory-volume";
 import { ProcessManager } from "../threading/process-manager";
+import { SyncChannelController, SyncChannelWorker } from "../threading/sync-channel";
 import { createBrowserHost, resetRuntimeHost, setRuntimeHost } from "../host";
 
 // stands in for a process worker: records what the main thread sends it
@@ -224,7 +225,7 @@ describe("fork IPC lifecycle", () => {
     const ownerWorker = FakeWorker.instances.at(-1)!;
     const exits: number[] = [];
     owner.on("exit", code => exits.push(code));
-    owner.emit("fork-request", { type: "fork-request", requestId: 1, modulePath: "/child.js", args: [], cwd: "/", env: {} });
+    owner.emit("spawn-request", { type: "spawn-request", requestId: 1, command: "node", args: ["/child.js"], cwd: "/", env: {}, stdio: "pipe", ipc: "json" });
     const childWorker = FakeWorker.instances.at(-1)!;
     childWorker.send({ type: "ready", pid: 2 });
     ownerWorker.send({ type: "exit", exitCode: 0 });
@@ -239,7 +240,7 @@ describe("fork IPC lifecycle", () => {
     const manager = new ProcessManager(new MemoryVolume());
     const owner = manager.spawn({ command: "node", args: ["parent.js"], cwd: "/", env: {} });
     const ownerWorker = FakeWorker.instances.at(-1)!;
-    owner.emit("fork-request", { type: "fork-request", requestId: 5, modulePath: "/child.js", args: [], cwd: "/", env: {} });
+    owner.emit("spawn-request", { type: "spawn-request", requestId: 5, command: "node", args: ["/child.js"], cwd: "/", env: {}, stdio: "pipe", ipc: "json" });
     const childWorker = FakeWorker.instances.at(-1)!;
     childWorker.send({ type: "ready", pid: 2 });
     ownerWorker.send({ type: "ipc-disconnect", targetRequestId: 5 });
@@ -248,15 +249,212 @@ describe("fork IPC lifecycle", () => {
     expect(ownerWorker.messages).toContainEqual({ type: "ipc-disconnect", targetRequestId: 5 });
   });
 
+  it("relays a disconnect that comes while the child starts", () => {
+    const manager = new ProcessManager(new MemoryVolume());
+    manager.spawn({ command: "node", args: ["parent.js"], cwd: "/", env: {} });
+    const ownerWorker = FakeWorker.instances.at(-1)!;
+    ownerWorker.send({ type: "spawn-request", requestId: 5, command: "node", args: ["/child.js"], cwd: "/", env: {}, stdio: "pipe", ipc: "json" });
+    const childWorker = FakeWorker.instances.at(-1)!;
+    ownerWorker.send({ type: "ipc-message", targetRequestId: 5, data: "last" });
+    ownerWorker.send({ type: "ipc-disconnect", targetRequestId: 5 });
+    childWorker.send({ type: "ready", pid: 2 });
+    expect(childWorker.messages.slice(-3).map(message => message.type)).toEqual(["ipc-message", "exec", "ipc-disconnect"]);
+  });
+
   it("delivers EOF after exec when the child only becomes ready after its parent exits", () => {
     const manager = new ProcessManager(new MemoryVolume());
     const owner = manager.spawn({ command: "node", args: ["parent.js"], cwd: "/", env: {} });
     const ownerWorker = FakeWorker.instances.at(-1)!;
-    owner.emit("fork-request", { type: "fork-request", requestId: 6, modulePath: "/child.js", args: [], cwd: "/", env: {} });
+    owner.emit("spawn-request", { type: "spawn-request", requestId: 6, command: "node", args: ["/child.js"], cwd: "/", env: {}, stdio: "pipe", ipc: "json" });
     const childWorker = FakeWorker.instances.at(-1)!;
     ownerWorker.send({ type: "exit", exitCode: 0 });
     expect(childWorker.messages.some(message => message.type === "ipc-disconnect")).toBe(false);
     childWorker.send({ type: "ready", pid: 2 });
     expect(childWorker.messages.slice(-2).map(message => message.type)).toEqual(["exec", "ipc-disconnect"]);
+  });
+});
+
+/** A program with a worker that runs, and a way to ask the main thread something it waits for. */
+function runProgram() {
+  const volume = new MemoryVolume();
+  const manager = new ProcessManager(volume);
+  const channel = new SyncChannelController();
+  manager.setSyncBuffer(channel.buffer);
+  const waiting = new SyncChannelWorker(channel.buffer);
+  const owner = manager.spawn({ command: "node", args: ["/parent.js"], cwd: "/", env: {} });
+  const worker = FakeWorker.instances.at(-1)!;
+  worker.send({ type: "ready", pid: owner.pid });
+  let requestId = 0;
+  return {
+    volume, manager, owner, worker,
+    start(request: object = {}) {
+      requestId++;
+      worker.send({ type: "spawn-request", requestId, command: "node", args: ["/child.js"], cwd: "/", env: {}, stdio: "pipe", ...request });
+      const child = FakeWorker.instances.at(-1)!;
+      child.send({ type: "ready", pid: 0 });
+      return { child, requestId };
+    },
+    /** What it answers. It has to come at once, as this thread is the one that waits. */
+    ask(message: object) {
+      const syncSlot = waiting.allocateSlot();
+      worker.send({ ...message, syncSlot });
+      return waiting.waitForResult(syncSlot, 1000);
+    },
+    /** Waits for a program; `play` plays its worker. */
+    runSync(request: object, play: (child: FakeWorker) => void) {
+      const syncSlot = waiting.allocateSlot();
+      worker.send({ type: "spawn-sync", requestId: ++requestId, command: "node", args: ["/child.js"], cwd: "/", env: {}, stdio: "pipe", stdin: [], stdinEnded: true, syncSlot, ...request });
+      play(FakeWorker.instances.at(-1)!);
+      return () => waiting.waitForResult(syncSlot, 1000);
+    },
+  };
+}
+const ofType = (worker: FakeWorker, type: string) => worker.messages.filter((message) => message?.type === type);
+
+describe("the place of a process", () => {
+  it("has the number that its parent gave it, and knows its parent", () => {
+    const { owner, start } = runProgram();
+    const { child } = start({ pid: 1234 });
+    const other = start({ pid: 1235, parentPid: 77, stdio: "inherit" }).child;
+    const [place, otherPlace] = [child, other].map((worker) => ofType(worker, "init")[0].place);
+    expect(place).toMatchObject({ pid: 1234, parentPid: owner.pid, hasWholeEnv: true, stdinIsPipe: true });
+    expect(otherPlace).toMatchObject({ pid: 1235, parentPid: 77 });
+    expect(place.firstChildPid).not.toBe(otherPlace.firstChildPid);
+  });
+
+  it("is shown by ps, with the shells inside it", () => {
+    const { owner, worker, start, ask } = runProgram();
+    start({ pid: 1234 });
+    worker.send({ type: "shell-announce", pid: 1300, command: "npm test" });
+    start({ pid: 1301, parentPid: 1300, command: "ls", args: ["-l"] });
+    const list = () => JSON.parse(ask({ type: "process-list" }).stdout).map(({ pid, parentPid, command }: any) => [pid, parentPid, command]);
+    expect(list()).toEqual([
+      [owner.pid, 0, "node /parent.js"],
+      [1234, owner.pid, "node /child.js"],
+      [1300, owner.pid, "/bin/sh -c npm test"],
+      [1301, 1300, "ls -l"],
+    ]);
+    worker.send({ type: "shell-announce", pid: 1300, command: null });
+    expect(list().map(([pid, parentPid]: number[]) => [pid, parentPid])).toEqual([[owner.pid, 0], [1234, owner.pid], [1301, 1]]);
+  });
+});
+
+describe("signals between programs", () => {
+  beforeEach(() => void vi.useFakeTimers());
+  afterEach(() => void vi.useRealTimers());
+
+  it("end one that doesn't listen, and leave one that does", () => {
+    const { worker, start } = runProgram();
+    const first = start({ pid: 1234 });
+    const second = start({ pid: 1235 });
+    second.child.send({ type: "signal-listeners", signals: ["SIGTERM"] });
+    for (const { requestId } of [first, second]) worker.send({ type: "child-signal", requestId, signal: "SIGTERM" });
+    for (const { child } of [first, second]) {
+      expect(ofType(child, "signal")).toEqual([{ type: "signal", signal: "SIGTERM", fromProgram: true }]);
+    }
+    vi.advanceTimersByTime(1000);
+    expect(ofType(worker, "child-exit")).toEqual([{ type: "child-exit", requestId: first.requestId, exitCode: 143, signal: "SIGTERM" }]);
+    worker.send({ type: "child-signal", requestId: second.requestId, signal: "SIGKILL" });
+    expect(ofType(worker, "child-exit")[1]).toMatchObject({ requestId: second.requestId, exitCode: 137, signal: "SIGKILL" });
+  });
+
+  it("can go to any process, and say whether there is one", () => {
+    const { worker, start, ask } = runProgram();
+    const { child } = start({ pid: 1234 });
+    const kill = (pid: number, signal: string | 0) => ask({ type: "process-kill", pid, signal }).exitCode;
+    expect([kill(1234, 0), kill(4321, 0), kill(4321, "SIGTERM")]).toEqual([0, 1, 1]);
+    expect(ofType(child, "signal")).toEqual([]);
+    expect(kill(1234, "SIGINT")).toBe(0);
+    expect(ofType(child, "signal")).toHaveLength(1);
+    worker.send({ type: "shell-announce", pid: 1300, command: "sleep 9" });
+    expect(kill(1300, "SIGTERM")).toBe(0);
+    expect(ofType(worker, "signal")).toEqual([{ type: "signal", signal: "SIGTERM", shellPid: 1300 }]);
+  });
+
+  it("reach a detached one with all that it started", () => {
+    const { start, ask } = runProgram();
+    const { child } = start({ pid: 1234, detached: true });
+    child.send({ type: "spawn-request", requestId: 1, pid: 1240, command: "node", args: ["/c.js"], cwd: "/", env: {}, stdio: "pipe" });
+    const grandchild = FakeWorker.instances.at(-1)!;
+    grandchild.send({ type: "ready", pid: 0 });
+    start({ pid: 1235 });
+    const kill = (pid: number) => ask({ type: "process-kill", pid, signal: "SIGTERM" }).exitCode;
+    // one that isn't detached has no group of its own
+    expect([kill(-1234), kill(-1235)]).toEqual([0, 1]);
+    expect([child, grandchild].map((worker) => ofType(worker, "signal").length)).toEqual([1, 1]);
+  });
+});
+
+describe("detached children", () => {
+  it("don't keep the process that started them", () => {
+    const { owner, worker, start } = runProgram();
+    const exits: number[] = [];
+    owner.on("exit", (code) => exits.push(code));
+    const { child } = start({ detached: true });
+    worker.send({ type: "exit", exitCode: 0 });
+    expect(exits).toEqual([0]);
+    expect(ofType(child, "signal")).toEqual([]);
+  });
+});
+
+describe("output of a child that goes to a file", () => {
+  it("is there when the child has ended, whatever the parent does", () => {
+    const { volume, worker, start } = runProgram();
+    volume.writeFileSync("/out.log", "before\n");
+    const { child } = start({ detached: true, files: { 1: "/out.log", 2: "/out.log" } });
+    child.send({ type: "stdout", data: "one\n" });
+    worker.send({ type: "exit", exitCode: 0 });
+    child.send({ type: "stderr", data: "two\n" });
+    child.send({ type: "exit", exitCode: 0 });
+    expect(volume.readFileSync("/out.log", "utf8")).toBe("before\none\ntwo\n");
+    expect(ofType(worker, "child-output")).toEqual([]);
+  });
+});
+
+describe("a process that waits for a child", () => {
+  it("gets its output and how it ended", () => {
+    const { runSync } = runProgram();
+    const result = runSync({}, (child) => {
+      child.send({ type: "ready", pid: 0 });
+      child.send({ type: "stdout", data: "out \udcff" });
+      child.send({ type: "stderr", data: "err" });
+      child.send({ type: "exit", exitCode: 3 });
+    });
+    expect(result()).toMatchObject({ exitCode: 3, stdout: "out \udcff", stderr: "err" });
+  });
+
+  it("stops one that says too much, or takes too long", () => {
+    vi.useFakeTimers();
+    try {
+      const { runSync } = runProgram();
+      const long = runSync({ maxBuffer: 4, killSignal: "SIGKILL" }, (child) => {
+        child.send({ type: "ready", pid: 0 });
+        child.send({ type: "stdout", data: "123456" });
+      });
+      expect(long()).toMatchObject({ error: "ENOBUFS", signal: "SIGKILL", stdout: "123456" });
+      const slow = runSync({ timeout: 50 }, (child) => child.send({ type: "ready", pid: 0 }));
+      vi.advanceTimersByTime(1000);
+      expect(slow()).toMatchObject({ error: "ETIMEDOUT", signal: "SIGTERM" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("asks for the files that changed meanwhile, and gets them once", () => {
+    const { owner, worker, runSync, ask } = runProgram();
+    const before = worker.messages.length;
+    const change = (path: string, content: ArrayBuffer | null, isDirectory = false) =>
+      owner.postMessage({ type: "vfs-sync", path, content, isDirectory } as any);
+    runSync({ catchesUp: true }, (child) => {
+      child.send({ type: "ready", pid: 0 });
+      change("/new", new ArrayBuffer(0), true);
+      change("/new/a.js", new ArrayBuffer(3));
+      change("/old.js", null);
+      child.send({ type: "exit", exitCode: 0 });
+    })();
+    expect(worker.messages.slice(before).filter(({ type }) => type.startsWith("vfs"))).toEqual([]);
+    expect(JSON.parse(ask({ type: "vfs-catch-up" }).stdout)).toEqual([["/new", "directory"], ["/new/a.js", "file"], ["/old.js", "gone"]]);
+    change("/later.js", new ArrayBuffer(1));
+    expect(ofType(worker, "vfs-sync").map(({ path }) => path)).toEqual(["/later.js"]);
   });
 });

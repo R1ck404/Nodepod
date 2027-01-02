@@ -76,7 +76,7 @@ export interface TcpSocket extends Duplex {
   unref(): this;
   destroy(err?: Error): this;
   _touch(): void;
-  _feedData(chunk: Buffer | string): void;
+  _feedData(chunk: Uint8Array | string): void;
   _feedEnd(): void;
 }
 
@@ -89,7 +89,12 @@ export interface TcpSocketConstructor {
 export const TcpSocket = function TcpSocket(this: any, cfg?: SocketConfig) {
   if (!(this instanceof (TcpSocket as any))) return new (TcpSocket as any)(cfg);
   // (it emits 'close' itself, with whether an error was the reason)
-  Duplex.call(this, { allowHalfOpen: !!cfg?.allowHalfOpen, emitClose: false });
+  Duplex.call(this, {
+    allowHalfOpen: !!cfg?.allowHalfOpen,
+    emitClose: false,
+    readable: cfg?.readable,
+    writable: cfg?.writable,
+  });
 
   this._isConnecting = false;
   this._isConnected = false;
@@ -228,7 +233,7 @@ TcpSocket.prototype._destroy = function _destroy(err: Error | null, callback: (e
   queueMicrotask(() => this.emit("close", !!err));
 };
 
-TcpSocket.prototype._feedData = function _feedData(chunk: Buffer | string): void {
+TcpSocket.prototype._feedData = function _feedData(chunk: Uint8Array | string): void {
   const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
   this._touch();
   this.push(buf);

@@ -160,8 +160,11 @@ describe("exit semantics - libuv-parity", () => {
       expect(native.stdout).toBe("got done\n");
 
       // the child runs in another worker: nothing in this process's loop waits for it
-      setSpawnChildCallback(() =>
-        new Promise((resolve) => nativeTimers.setTimeout(() => resolve({ pid: 2, exitCode: 0, stdout: "done\n", stderr: "" }), 200)),
+      setSpawnChildCallback((_command, _args, options) =>
+        new Promise((resolve) => nativeTimers.setTimeout(() => {
+          options?.onStdout?.("done\n");
+          resolve({ pid: 2, exitCode: 0, stdout: "", stderr: "" });
+        }, 200)),
       );
       const { ctx } = setup({ "/exec.js": source, "/child.js": "" });
       const r = await executeNodeBinary("/exec.js", [], ctx);

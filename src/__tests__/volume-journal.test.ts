@@ -198,7 +198,7 @@ describe("MemoryVolume mutation journal", () => {
       },
       ["node_modules"],
     );
-    vol.mkdirSync("/node_modules");
+    vol.mkdirSync("/node_modules", { recursive: true });
     const events = record(vol);
 
     expect(vol.readFileSync("/node_modules/dep/x.js", "utf8")).toBe("remote");
@@ -301,7 +301,7 @@ describe("MemoryVolume.toSnapshot", () => {
       },
       ["node_modules"],
     );
-    vol.mkdirSync("/node_modules");
+    vol.mkdirSync("/node_modules", { recursive: true });
     vol.readdirSync("/node_modules");
 
     const paths = vol.toSnapshot().entries.map((e) => e.path);

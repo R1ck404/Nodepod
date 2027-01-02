@@ -9,6 +9,8 @@ import {
   installNodeFetchClassParity,
 } from "../polyfills/fetch-response.js";
 import { installWasmWorkLifetime } from "../helpers/event-loop.js";
+import type { SpawnChildOperation, SpawnChildOptions } from "../helpers/process-host.js";
+import { endsProcess, signalExitCode, SignalReason } from "../helpers/signals.js";
 import { trackCryptoKeys } from "../polyfills/crypto-keys.js";
 import { allEnvironmentData, decodeTransfer, encodeTransfer } from "../polyfills/worker_threads.js";
 import { ScriptEngine, setChildProcessPolyfill } from "../script-engine.js";
@@ -38,14 +40,20 @@ import { installWasmMemoryClamp } from "../helpers/wasm-memory-clamp.js";
 import { attachWasmMessageMetadata, receiveWasmMessageMetadata } from "../helpers/wasm-message-metadata.js";
 import type {
   MainToWorkerMessage,
+  MainToWorker_ChildExit,
   MainToWorker_Init,
   MainToWorker_Exec,
+  MainToWorker_Signal,
+  MainToWorker_SpawnResult,
+  ProcessPlace,
+  VFSChange,
   VFSSnapshotEntry,
   WorkerToMainMessage,
   WorkerToMain_VFSBatch,
 } from "./worker-protocol.js";
 
 let _pid = 0;
+let _place: ProcessPlace | undefined;
 let _cwd = "/";
 let _env: Record<string, string> = {};
 let _shellOptions: import("../shell/shell-options.js").ShellOptions | undefined;
@@ -60,30 +68,23 @@ let _shellInitialized = false;
 let _shellMod: typeof import("../polyfills/child_process.js") | null = null;
 let _syncChannelWorker: SyncChannelWorker | null = null;
 let _sabEnabled = true;
-let _ipcMessageHandler: ((data: unknown) => void) | null = null;
-// Parent IPC may arrive immediately after a worker is spawned, before the
-// shell/child_process module has finished loading and installed its receiver.
-// Node buffers this traffic; preserve it here and replay after initialization.
-let _earlyIpcMessages: unknown[] = [];
-let _earlyIpcDisconnect = false;
+// What the parent sends can arrive before the child_process module has loaded.
+type ShellModule = typeof import("../polyfills/child_process.js");
+const _earlyFromParent: Array<(shell: ShellModule) => void> = [];
+function fromParent(event: (shell: ShellModule) => void): void {
+  if (_shellMod) event(_shellMod);
+  else _earlyFromParent.push(event);
+}
 let _cols = 80;
 let _rows = 24;
 
-const _spawnCallbacks = new Map<number, (result: any) => void>();
+const _spawnCallbacks = new Map<number, (result: MainToWorker_SpawnResult) => void>();
 const _childOutputCallbacks = new Map<number, (stream: string, data: string) => void>();
-const _childExitCallbacks = new Map<number, (exitCode: number, stdout: string, stderr: string) => void>();
+const _childExitCallbacks = new Map<number, (exit: MainToWorker_ChildExit) => void>();
 const _ipcCallbacks = new Map<number, (data: unknown) => void>();
 const _ipcDisconnectCallbacks = new Map<number, () => void>();
 let _nextRequestId = 1;
 let _nextHttpClientId = 1;
-const MAX_CHILD_CAPTURE_CHARS = 4 * 1024 * 1024;
-
-function appendCaptured(current: string, chunk: string): string {
-  const next = current + chunk;
-  return next.length > MAX_CHILD_CAPTURE_CHARS
-    ? next.slice(-Math.floor(MAX_CHILD_CAPTURE_CHARS * 0.75))
-    : next;
-}
 
 const SQLITE_SAB_PENDING = 0;
 const SQLITE_SAB_OK = 1;
@@ -174,7 +175,6 @@ const SETTLE_BEFORE = new Set<WorkerToMainMessage["type"]>([
   "exit",
   "shell-done",
   "spawn-request",
-  "fork-request",
   "workerthread-request",
   "wasiworker-request",
 ]);
@@ -236,8 +236,14 @@ function postStderr(data: string): void {
   post({ type: "stderr", data });
 }
 
-function postExit(exitCode: number, stdout: string, stderr: string): void {
-  post({ type: "exit", exitCode, stdout, stderr });
+let _hasPostedExit = false;
+// what ends this process, while its shell still stops
+let _endSignal: string | undefined;
+function postExit(exitCode: number, stdout: string, stderr: string, signal = _endSignal): void {
+  if (_hasPostedExit) return;
+  _hasPostedExit = true;
+  if (signal) exitCode = signalExitCode(signal);
+  post({ type: "exit", exitCode, stdout, stderr, ...(signal ? { signal } : {}) });
 }
 
 function postError(message: string, stack?: string): void {
@@ -336,7 +342,7 @@ self.addEventListener("message", (ev: MessageEvent) => {
       if (cb) {
         _childExitCallbacks.delete(msg.requestId);
         _childOutputCallbacks.delete(msg.requestId);
-        cb(msg.exitCode, msg.stdout, msg.stderr);
+        cb(msg);
       }
       break;
     }
@@ -351,8 +357,8 @@ self.addEventListener("message", (ev: MessageEvent) => {
         const ipcCb = _ipcCallbacks.get(ipcMsg.targetRequestId);
         if (ipcCb) ipcCb(data);
       } else {
-        // we're the forked child — emit on the process object
-        handleIPCMessage(data);
+        // we're the forked child
+        fromParent((shell) => shell.receiveFromParent(data));
       }
       break;
     }
@@ -361,8 +367,9 @@ self.addEventListener("message", (ev: MessageEvent) => {
         _ipcCallbacks.delete(msg.targetRequestId);
         _ipcDisconnectCallbacks.get(msg.targetRequestId)?.();
         _ipcDisconnectCallbacks.delete(msg.targetRequestId);
-      } else if (_shellMod) _shellMod.handleIPCDisconnect();
-      else _earlyIpcDisconnect = true;
+      } else {
+        fromParent((shell) => shell.endParentChannel());
+      }
       break;
     }
     case "http-request":
@@ -390,6 +397,7 @@ async function handleInit(msg: MainToWorker_Init): Promise<void> {
   // declare instead of their loader's fixed (often 1 GiB) reservation
   installWasmMemoryClamp();
   _pid = msg.pid;
+  _place = msg.place;
   _cwd = msg.cwd || "/";
   _env = msg.env || {};
   _shellOptions = msg.shell;
@@ -501,16 +509,17 @@ async function ensureShell(): Promise<typeof import("../polyfills/child_process.
     _shellMod = await import("../polyfills/child_process.js");
     // must be eager — sync require('child_process') needs this before any microtask fires
     setChildProcessPolyfill(_shellMod);
-    for (const early of _earlyStdin.splice(0)) handleStdin(early.data, early.end, early.forwarded);
+    for (const event of _earlyFromParent.splice(0)) event(_shellMod);
   }
   if (!_shellInitialized && _volume) {
-    _shellMod.initShellExec(_volume, { cwd: _cwd, env: _env, shell: _shellOptions, pid: _pid });
+    _shellMod.initShellExec(_volume, { cwd: _cwd, env: _env, shell: _shellOptions, place: _place });
+    _shellMod.setProcessControl(processControl);
+    for (const early of _earlyStdin.splice(0)) handleStdin(early.data, early.end, early.forwarded);
     if (_syncChannelWorker) {
       _shellMod.setSyncChannel(_syncChannelWorker);
     }
     _shellMod.setSabEnabled(_sabEnabled);
     _shellMod.setSpawnChildCallback(spawnChild);
-    _shellMod.setForkChildCallback(forkChild);
     const wtMod = await import("../polyfills/worker_threads.js");
     wtMod.setWorkerThreadForkCallback(workerThreadFork);
     const httpMod = await import("../polyfills/http.js");
@@ -591,7 +600,7 @@ async function handleShellExec(msg: MainToWorker_Exec): Promise<void> {
       getCols: () => _cols,
       getRows: () => _rows,
       onRawModeChange: postStdinRawStatus,
-      isTTY: msg.stdoutIsTTY !== false,
+      isTTY: msg.isTTY,
     });
 
     // shellExec(), NOT child_process.exec() — the latter spawns a new worker and recurses.
@@ -621,23 +630,6 @@ async function handleShellExec(msg: MainToWorker_Exec): Promise<void> {
   }
 }
 
-function handleIPCMessage(data: unknown): void {
-  if (_shellMod) {
-    _shellMod.handleIPCFromParent(data);
-  } else if (_ipcMessageHandler) {
-    _ipcMessageHandler(data);
-  } else {
-    _earlyIpcMessages.push(data);
-  }
-}
-
-function replayEarlyIPC(): void {
-  if (_earlyIpcMessages.length === 0) return;
-  const queued = _earlyIpcMessages;
-  _earlyIpcMessages = [];
-  for (const data of queued) handleIPCMessage(data);
-}
-
 // file execution (node script.js)
 async function handleFileExec(msg: MainToWorker_Exec): Promise<void> {
   const filePath = msg.filePath;
@@ -646,15 +638,14 @@ async function handleFileExec(msg: MainToWorker_Exec): Promise<void> {
   try {
     const shell = await ensureShell();
 
-    // enable IPC for forks — process.send() goes out as postMessage to main
-    if (msg.isFork && !msg.isWorkerThread) {
-      shell.setIPCSend((data: unknown) => {
-        post({ type: "ipc-message", data });
-      }, msg.serialization, () => post({ type: "ipc-disconnect" }));
-      if (_earlyIpcDisconnect) {
-        _earlyIpcDisconnect = false;
-        shell.handleIPCDisconnect();
-      }
+    if (msg.ipc) {
+      shell.setParentChannel({
+        transport: {
+          send: (data: unknown) => post({ type: "ipc-message", data }),
+          close: () => post({ type: "ipc-disconnect" }),
+        },
+        serialization: msg.ipc,
+      });
     }
 
     let workerThreadsOverride: {
@@ -699,12 +690,12 @@ async function handleFileExec(msg: MainToWorker_Exec): Promise<void> {
         post({ type: "ipc-message", data, ports: ports as unknown as MessagePort[] }, ports as unknown as Transferable[]);
       };
 
-      shell.setIPCReceiveHandler((data: unknown) => {
-        if (pp.listenerCount("message") === 0) {
-          pendingParentMessages.push(data);
-        } else {
-          pp.emit("message", data);
-        }
+      shell.setParentReceiver({
+        receive(data) {
+          if (pp.listenerCount("message") === 0) pendingParentMessages.push(data);
+          else pp.emit("message", data);
+        },
+        end() {},
       });
 
       workerThreadsOverride = {
@@ -715,10 +706,6 @@ async function handleFileExec(msg: MainToWorker_Exec): Promise<void> {
       };
     }
 
-    // Reaches child_process.handleIPCFromParent now that its own receiver (or
-    // queue) exists. This is required for eager Worker.postMessage callers.
-    replayEarlyIPC();
-
     shell.setStreamingCallbacks({
       onStdout: postStdout,
       onStderr: postStderr,
@@ -726,35 +713,34 @@ async function handleFileExec(msg: MainToWorker_Exec): Promise<void> {
       getCols: () => _cols,
       getRows: () => _rows,
       onRawModeChange: postStdinRawStatus,
-      isTTY: msg.stdoutIsTTY !== false,
+      isTTY: msg.isTTY,
     });
 
     const ctx = {
+      programs: shell.runningPrograms(),
       cwd: _cwd,
       env: _env,
       volume: _volume!,
       exec: async (cmd: string, opts?: { cwd?: string; env?: Record<string, string>; signal?: AbortSignal }) => {
         // needed for ShellContext type compat
         return new Promise<{ stdout: string; stderr: string; exitCode: number }>((resolve) => {
-          shell.exec(cmd, opts ?? {}, (error: any, stdout: any, stderr: any) => {
-            resolve({
-              stdout: String(stdout ?? ""),
-              stderr: String(stderr ?? ""),
-              exitCode: error ? (error.code ?? 1) : 0,
-            });
+          shell.shellExec(cmd, opts ?? {}, (error, stdout, stderr) => {
+            resolve({ stdout, stderr, exitCode: error ? ((error as any).code ?? 1) : 0 });
           });
         });
       },
     };
 
     const result = await shell.executeNodeBinary(filePath, args, ctx, {
-      isFork: !!msg.isFork,
       execArgv: msg.execArgv,
+      argv0: msg.argv0,
       workerThreadsOverride,
+      // (the main thread keeps what came while it ran)
+      isStreamed: true,
     });
 
     shell.clearStreamingCallbacks();
-    postExit(result.exitCode, result.stdout, result.stderr);
+    postExit(result.exitCode, "", "", result.signal);
   } catch (e: any) {
     // safety net — executeNodeBinary handles its own errors, but just in case
     const errMsg = e?.message || String(e);
@@ -795,10 +781,88 @@ function handleStdin(data: string, end = false, forwarded = false): void {
   }
 }
 
-function handleSignal(msg: { signal: string }): void {
-  if (msg.signal === "SIGINT" || msg.signal === "SIGTERM") {
-    if (_abortController) {
-      _abortController.abort();
+function handleSignal({ signal, fromProgram, shellPid }: MainToWorker_Signal): void {
+  if (shellPid !== undefined) {
+    _shellMod?.signalShell(shellPid, signal);
+  } else if (fromProgram) {
+    post({ type: "signal-received" });
+    if (_shellMod) _shellMod.receiveSignal(signal, endBySignal);
+    else if (endsProcess(signal)) endBySignal(signal);
+  } else if (signal === "SIGINT" || signal === "SIGTERM") {
+    // whoever runs all processes wants this one to end, but its program may
+    // clean up first
+    const abort = (): void => _abortController?.abort(new SignalReason(signal, true));
+    if (_shellMod?.tellPrograms(signal)) setTimeout(abort, _shellMod.SIGNAL_GRACE_MS);
+    else abort();
+  }
+}
+
+function endBySignal(signal: string): void {
+  _endSignal ??= signal;
+  _abortController?.abort(new SignalReason(signal));
+  // (what the shell still prints comes first)
+  setTimeout(() => postExit(0, "", ""), 0);
+}
+
+// What only the main thread knows of other processes. The answer comes through
+// shared memory, as process.kill() waits for it.
+function ask(question: (syncSlot: number) => WorkerToMainMessage): { exitCode: number; stdout: string } | null {
+  if (!_syncChannelWorker) return null;
+  const syncSlot = _syncChannelWorker.allocateSlot();
+  post(question(syncSlot));
+  return _syncChannelWorker.waitForResult(syncSlot, Infinity, () => post({ type: "sync-more", syncSlot }));
+}
+
+const processControl: import("../polyfills/child_process.js").ProcessControl = {
+  kill: (pid, signal) =>
+    ask((syncSlot) => ({ type: "process-kill", pid, signal, syncSlot }))?.exitCode === 0 ? true : null,
+  list: () => JSON.parse(ask((syncSlot) => ({ type: "process-list", syncSlot }))?.stdout ?? "[]"),
+  announceShell: (pid, command) => post({ type: "shell-announce", pid, command }),
+  listensTo: (signals) => post({ type: "signal-listeners", signals }),
+  get catchUp() {
+    return _volume?.canPull ? catchUp : null;
+  },
+};
+
+// What a program runs with execSync() may have changed files. This gets their
+// names; what is in them comes when something reads them.
+function catchUp(): void {
+  const answer = ask((syncSlot) => ({ type: "vfs-catch-up", syncSlot }));
+  const changes: VFSChange[] = JSON.parse(answer?.stdout ?? "[]");
+  if (!_volume || !changes.length) return;
+  // (who watches them hears of it later, as in Node)
+  const tell = _volume.quietly(() => {
+    for (const change of changes) applyChange(change);
+  });
+  setTimeout(() => {
+    _suppressVFSWatch = true;
+    try {
+      tell();
+    } finally {
+      _suppressVFSWatch = false;
+    }
+  }, 0);
+}
+
+function applyChange([path, kind, target]: VFSChange): void {
+  const volume = _volume!;
+  if (kind === "listing") {
+    volume.relistLazy([path]);
+  } else if (kind === "gone") {
+    handleVFSSync({ path, content: null, isDirectory: false });
+  } else {
+    const folder = kind === "directory" ? path : path.slice(0, path.lastIndexOf("/"));
+    if (folder) handleVFSSync({ path: folder, content: new ArrayBuffer(0), isDirectory: true });
+    if (kind === "file") volume.markLazyInvalidated(path, true);
+    if (kind !== "link") return;
+    handleVFSSync({ path, content: null, isDirectory: false });
+    _suppressVFSWatch = true;
+    try {
+      volume.symlinkSync(target!, path);
+    } catch {
+      // (something else is there by now)
+    } finally {
+      _suppressVFSWatch = false;
     }
   }
 }
@@ -1105,86 +1169,7 @@ function handleWsClose(msg: { uid: string; code: number }): void {
   _wsConnections.delete(msg.uid);
 }
 
-// forks a child process via main thread — returns IPC handles immediately, output and exit arrive via callbacks
-export function forkChild(
-  modulePath: string,
-  args: string[],
-  opts: {
-    cwd: string;
-    env: Record<string, string>;
-    serialization?: import("../helpers/ipc-serialization.js").IpcSerialization;
-    execArgv?: string[];
-    onStdout?: (data: string) => void;
-    onStderr?: (data: string) => void;
-    onIPC?: (data: unknown) => void;
-    onDisconnect?: () => void;
-    onExit?: (exitCode: number) => void;
-  },
-): { sendIPC: (data: unknown) => void; disconnect: () => void; kill: (signal?: string) => boolean; requestId: number } {
-  const requestId = _nextRequestId++;
-
-  if (opts.onIPC) {
-    _ipcCallbacks.set(requestId, opts.onIPC);
-  }
-  if (opts.onDisconnect) _ipcDisconnectCallbacks.set(requestId, opts.onDisconnect);
-
-  _spawnCallbacks.set(requestId, (result: any) => {
-    if (result.error) {
-      _ipcCallbacks.delete(requestId);
-      _ipcDisconnectCallbacks.delete(requestId);
-      opts.onStderr?.(`Fork error: ${result.error}\n`);
-      opts.onExit?.(1);
-      return;
-    }
-
-    _childOutputCallbacks.set(requestId, (stream: string, data: string) => {
-      if (stream === "stdout") {
-        opts.onStdout?.(data);
-      } else {
-        opts.onStderr?.(data);
-      }
-    });
-
-    _childExitCallbacks.set(requestId, (exitCode: number) => {
-      _ipcCallbacks.delete(requestId);
-      _ipcDisconnectCallbacks.delete(requestId);
-      opts.onExit?.(exitCode);
-    });
-  });
-
-  post({
-    type: "fork-request",
-    requestId,
-    modulePath,
-    args,
-    cwd: opts.cwd,
-    env: opts.env,
-    serialization: opts.serialization,
-    execArgv: opts.execArgv,
-  });
-
-  return {
-    requestId,
-    sendIPC: (data: unknown) => {
-      post({
-        type: "ipc-message",
-        targetRequestId: requestId,
-        data,
-      });
-    },
-    disconnect: () => {
-      _ipcCallbacks.delete(requestId);
-      _ipcDisconnectCallbacks.delete(requestId);
-      post({ type: "ipc-disconnect", targetRequestId: requestId });
-    },
-    kill: (signal = "SIGTERM") => {
-      post({ type: "child-signal", requestId, signal });
-      return true;
-    },
-  };
-}
-
-// like forkChild but for worker_threads — posts "workerthread-request" with workerData/threadId
+// starts a thread of worker_threads: posts "workerthread-request" with workerData/threadId
 function workerThreadFork(
   modulePath: string,
   opts: {
@@ -1243,7 +1228,7 @@ function workerThreadFork(
       }
     });
 
-    _childExitCallbacks.set(requestId, (exitCode: number) => {
+    _childExitCallbacks.set(requestId, ({ exitCode }) => {
       _ipcCallbacks.delete(requestId);
       opts.onExit(exitCode);
     });
@@ -1304,75 +1289,66 @@ function workerThreadFork(
   };
 }
 
-// spawns a child via main thread, resolves when child exits — onStdout/onStderr fire in real time as child-output messages arrive
-export function spawnChild(
-  command: string,
-  args: string[],
-  opts?: {
-    cwd?: string;
-    env?: Record<string, string>;
-    stdio?: "pipe" | "inherit" | Array<"pipe" | "inherit" | "ignore">;
-    input?: string;
-    onStdout?: (data: string) => void;
-    onStderr?: (data: string) => void;
-    execArgv?: string[];
-    background?: boolean;
-  },
-): import("../polyfills/child_process.js").SpawnChildOperation {
+/**
+ * Starts a child in a worker of its own. Output goes to onStdout and onStderr
+ * while it runs, or else it is in the result.
+ */
+export function spawnChild(command: string, args: string[], opts: SpawnChildOptions = {}): SpawnChildOperation {
   const requestId = _nextRequestId++;
-  const operation = new Promise<{ pid: number; exitCode: number; stdout: string; stderr: string }>((resolve, reject) => {
-    let stdout = "";
-    let stderr = "";
+  const { stdio = "pipe" } = opts;
+  const inheritsStdin = (typeof stdio === "string" ? stdio : stdio[0]) === "inherit";
 
-    _spawnCallbacks.set(requestId, (result: any) => {
-      if (result.error) {
-        _inheritStdinRequests.delete(requestId);
-        reject(new Error(result.error));
+  const operation = new Promise<Awaited<SpawnChildOperation>>((resolve, reject) => {
+    const kept = { stdout: "", stderr: "" };
+    if (opts.onMessage) _ipcCallbacks.set(requestId, opts.onMessage);
+    if (opts.onDisconnect) _ipcDisconnectCallbacks.set(requestId, opts.onDisconnect);
+    const ended = (): void => {
+      _inheritStdinRequests.delete(requestId);
+      _ipcCallbacks.delete(requestId);
+      _ipcDisconnectCallbacks.delete(requestId);
+    };
+    _spawnCallbacks.set(requestId, ({ pid, error, code }) => {
+      if (error) {
+        ended();
+        reject(Object.assign(new Error(error), code ? { code } : {}));
         return;
       }
-
-      _childOutputCallbacks.set(requestId, (stream: string, data: string) => {
-        if (stream === "stdout") {
-          stdout = appendCaptured(stdout, data);
-          opts?.onStdout?.(data);
-        } else {
-          stderr = appendCaptured(stderr, data);
-          opts?.onStderr?.(data);
-        }
+      _childOutputCallbacks.set(requestId, (stream, data) => {
+        const show = stream === "stdout" ? opts.onStdout : opts.onStderr;
+        if (show) show(data);
+        else kept[stream as "stdout" | "stderr"] += data;
       });
-
-      _childExitCallbacks.set(requestId, (exitCode: number, fullStdout: string, fullStderr: string) => {
-        _inheritStdinRequests.delete(requestId);
-        resolve({
-          pid: result.pid,
-          exitCode,
-          stdout: fullStdout || stdout,
-          stderr: fullStderr || stderr,
-        });
+      _childExitCallbacks.set(requestId, ({ exitCode, signal }) => {
+        ended();
+        resolve({ pid, exitCode, signal, ...kept });
       });
     });
 
-    const stdio = opts?.stdio || "pipe";
-    const inheritsStdin = stdio === "inherit" || (Array.isArray(stdio) && stdio[0] === "inherit");
-    // input typed before this child started goes with the request; a
-    // child reading a pipe gets the pipe's whole input, then its end
-    const kept = opts?.input !== undefined
+    // input typed before this child started goes with the request
+    const early = opts.input !== undefined
       ? { data: opts.input ? [opts.input] : [], ended: true }
       : inheritsStdin && _shellMod ? _shellMod.takeStdinBacklog() : { data: [], ended: false };
     if (inheritsStdin) _inheritStdinRequests.add(requestId);
+    const { pid, parentPid, execArgv, argv0, background, detached, ipc, files } = opts;
     post({
       type: "spawn-request",
       requestId,
       command,
       args,
-      cwd: opts?.cwd || _cwd,
-      env: opts?.env || _env,
+      cwd: opts.cwd || _cwd,
+      env: opts.env || _env,
       shell: _shellOptions,
       stdio,
-      ...(kept.data.length ? { stdin: kept.data } : {}),
-      ...(kept.ended ? { stdinEnded: true } : {}),
-      ...(opts?.execArgv ? { execArgv: opts.execArgv } : {}),
-      ...(opts?.background ? { background: true } : {}),
+      ...(early.data.length ? { stdin: early.data } : {}),
+      ...(early.ended ? { stdinEnded: true } : {}),
+      pid,
+      parentPid,
+      execArgv,
+      argv0,
+      background,
+      detached,
+      ipc,
+      files,
     });
   });
   return Object.assign(operation, {
@@ -1380,5 +1356,9 @@ export function spawnChild(
       post({ type: "child-signal", requestId, signal });
       return true;
     },
+    writeStdin: (data: string) => post({ type: "child-stdin", requestId, data }),
+    endStdin: () => post({ type: "child-stdin", requestId, data: "", end: true }),
+    send: (data: unknown) => post({ type: "ipc-message", targetRequestId: requestId, data }),
+    disconnect: () => post({ type: "ipc-disconnect", targetRequestId: requestId }),
   });
 }

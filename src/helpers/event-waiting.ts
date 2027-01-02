@@ -34,7 +34,8 @@ function listen(target: any, name: string | symbol, listener: Listener, once = f
 
 function unlisten(target: any, name: string | symbol, listener: Listener): void {
   if (typeof target.removeListener === "function") target.removeListener(name, listener);
-  else target.removeEventListener(name, listener);
+  // (something that only looks like an emitter may have neither)
+  else target.removeEventListener?.(name, listener);
 }
 
 export async function once(target: any, name: string | symbol, options: OnceOptions = {}): Promise<unknown[]> {

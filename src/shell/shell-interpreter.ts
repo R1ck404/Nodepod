@@ -35,7 +35,7 @@ import {
   setArray, syncArray, UnboundVariableError,
 } from "./bash-expansion.js";
 import type { BashExpansionContext } from "./bash-expansion.js";
-import type { ShellResult as StreamShellResult, WriteOutput } from "./shell-types.js";
+import type { RunningProgram, ShellResult as StreamShellResult, WriteOutput } from "./shell-types.js";
 import {
   isStreamableCommand,
   readStreamInput,
@@ -47,6 +47,10 @@ import {
 import { ShellCancellation, ShellPipe, streamToString } from "./shell-stream.js";
 import { yieldToEventLoop } from "./shell-helpers.js";
 import { BASH_BUILTIN_HELP, BASH_KEYWORDS } from "./bash-help.js";
+import { MOCK_OS } from "../constants/config.js";
+import { findProgram, PROGRAM_FILES, readsInput, type Program, type ProgramError } from "./shell-programs.js";
+import type { InputQueue } from "../helpers/input-queue.js";
+import { endsProcess, signalName, signalNumber } from "../helpers/signals.js";
 
 type ShellControl = { kind: "break" | "continue" | "return" | "exit"; code?: number; stdout?: string; stderr?: string };
 
@@ -74,6 +78,9 @@ export type SpawnChildCallback = (
   args: string[],
   opts?: { cwd?: string; env?: Record<string, string>; stdio?: "pipe" | "inherit" },
 ) => Promise<{ pid: number; exitCode: number; stdout: string; stderr: string }>;
+
+/** Gives a process a signal: null if there is no such process. */
+export type SendSignal = (pid: number, signal: string | 0) => boolean | null;
 
 /** Who sees a command's output while it runs, and how much of it they have. */
 class OutputSink {
@@ -116,6 +123,12 @@ const toTarget = (target: WriteOutput | null, captured: boolean): OutputRoute =>
 const aside = ({ captured, sink }: OutputRoute): OutputRoute => toTarget(sink && sink.target, captured);
 
 const JOB_PID_BASE = 32768;
+
+// commands that do all they do before they return (so none that gives a promise)
+export const RUNS_AT_ONCE = new Set([
+  "[", "basename", "cat", "chmod", "cp", "dirname", "echo", "false", "head", "hostname", "id", "ls", "mkdir", "mv",
+  "printf", "pwd", "readlink", "realpath", "rm", "rmdir", "stat", "tail", "test", "touch", "true", "uname", "wc", "which", "whoami",
+]);
 
 export class NodepodShell {
   private volume: MemoryVolume;
@@ -161,6 +174,7 @@ export class NodepodShell {
   private output = this.routes;
   // the pid of the process running this shell (`$$`), when it runs in one
   private readonly pid: number | undefined;
+  private parentPid: number | undefined;
   private functions = new Map<string, BashCommand>();
   private jobs = new Map<number, {
     id: number;
@@ -184,15 +198,22 @@ export class NodepodShell {
   private readonlyNames = new Set<string>();
   private localScopes: Array<Map<string, string | undefined>> = [];
   private signalCleanup: (() => void) | null = null;
+  private input: InputQueue | null = null;
+  // the programs it waits for, which get the signals meant for it
+  private programs = new Set<RunningProgram>();
+  // false for one that runs inside a process with something else
+  private isProcess = true;
+  private sendSignal: SendSignal | null = null;
   // set on the shell running a background job (`cmd &`), and on its clones
   private background = false;
 
   constructor(
     volume: MemoryVolume,
-    opts?: { cwd?: string; env?: Record<string, string>; shell?: ShellOptions; pid?: number },
+    opts?: { cwd?: string; env?: Record<string, string>; shell?: ShellOptions; pid?: number; parentPid?: number },
   ) {
     this.volume = volume;
     this.pid = opts?.pid;
+    this.parentPid = opts?.parentPid;
     this.cwd = opts?.cwd ?? "/";
     this.env = opts?.env ? { ...opts.env } : {};
     this.env.PWD = this.cwd;
@@ -252,23 +273,72 @@ export class NodepodShell {
     this.routes = this.output;
   }
 
-  /** Runs a command apart from this shell, which stays as it is and doesn't wait for it. */
+  /** How `kill` reaches other processes. */
+  setKill(send: SendSignal): void {
+    this.sendSignal = send;
+  }
+
+  /** The programs it waits for now. */
+  get runningPrograms(): Set<RunningProgram> {
+    return this.programs;
+  }
+
+  /** Input that isn't a terminal: commands that read it wait for it. */
+  setInput(input: InputQueue | null): void {
+    this.input = input;
+  }
+
+  /** Runs a command apart from this shell, as a process would that gets this line. */
   execApart(
     command: string,
     opts: {
-      cwd?: string;
-      env?: Record<string, string>;
-      signal?: AbortSignal;
+      cwd: string;
+      env: Record<string, string>;
+      pid: number;
+      signal: AbortSignal;
+      input?: InputQueue;
+      programs: Set<RunningProgram>;
       onStdout: WriteOutput;
       onStderr: WriteOutput;
     },
   ): Promise<ShellResult> {
-    const apart = this.createExecutionClone();
+    const apart = new NodepodShell(this.volume, { cwd: opts.cwd, env: opts.env, shell: this.shellOptions, pid: opts.pid });
+    apart.commands = this.commands;
+    apart.isProcess = false;
+    apart.sendSignal = this.sendSignal;
+    apart.input = opts.input ?? null;
+    apart.programs = opts.programs;
     apart.setOutput(opts.onStdout, opts.onStderr, false);
-    apart.setCancellationSignal(opts.signal ?? this.activeSignal);
-    if (opts.cwd) apart.setCwd(opts.cwd);
-    Object.assign(apart.env, opts.env);
+    apart.setCancellationSignal(opts.signal);
     return apart.showing(() => apart.execNested(command, "sh"));
+  }
+
+  /** What starting a program runs, or the name of the system's error. */
+  findProgram(file: string, cwd: string, path: string | undefined): Program | ProgramError {
+    return findProgram(this.volume, this.commands, file, cwd, path);
+  }
+
+  /** Runs a command that has nothing to wait for. Null if it isn't such a command. */
+  runNow(
+    [command, ...args]: string[],
+    cwd: string,
+    env: Record<string, string>,
+    isTerminal = false,
+  ): ShellResult | null {
+    const name = canonicalVirtualCommandName(command);
+    const isLookup = name === "command" && args[0] === "-v";
+    if (!isLookup && (!RUNS_AT_ONCE.has(name) || readsInput([name, ...args]))) return null;
+    const shell = new NodepodShell(this.volume, { cwd, env, shell: this.shellOptions, pid: this.pid });
+    shell.commands = this.commands;
+    shell.setOutput(null, null, isTerminal);
+    try {
+      if (isLookup) return shell.execCommandLookup(false, args.slice(1));
+      const command = builtins.get(name)!;
+      const result = (command.atOnce ?? command)(args, shell.buildContext());
+      return result instanceof Promise ? null : result;
+    } catch (error) {
+      return { stdout: "", stderr: `${name}: ${error instanceof Error ? error.message : String(error)}\n`, exitCode: 1 };
+    }
   }
 
   /**
@@ -652,6 +722,8 @@ export class NodepodShell {
         }
         const jobShell = this.createExecutionClone();
         jobShell.background = true;
+        jobShell.input = null;
+        jobShell.programs = new Set();
         const cancellation = new ShellCancellation();
         jobShell.setCancellationSignal(cancellation.signal);
         jobShell.routes = { stdout: aside(this.output.stdout), stderr: aside(this.output.stderr) };
@@ -1624,6 +1696,14 @@ export class NodepodShell {
         stdin = rest;
         if (args[0] === "mapfile" || args[0] === "readarray") shared.offset = shared.data.length;
       }
+    } else if (stdin === undefined && this.input && args.length > 0 && !command.redirects.some((r) => r.op.startsWith("<"))) {
+      if (!this.functions.has(args[0]) && readsInput(args)) {
+        // `cat` passes on what it gets when it gets it
+        if (args.length === 1 && canonicalVirtualCommandName(args[0]) === "cat" && !command.redirects.length) return this.passInput();
+        stdin = args[0] === "read"
+          ? (await this.input.readLine(this.activeSignal ?? undefined)) ?? ""
+          : await this.input.readAll(this.activeSignal ?? undefined);
+      }
     }
     if (args.length === 0) {
       const newNames = Object.keys(assignmentValues).filter((name) => !(name in this.env)).length;
@@ -1658,7 +1738,7 @@ export class NodepodShell {
     }
     if (args[0] === "bash" || args[0] === "sh") {
       const script = args[1];
-      if (!script) return { stdout: "", stderr: "", exitCode: 0 };
+      if (!script || script === "-s") return this.execInputLines(stdin, args[0]);
       return asShell(() => this.execScriptFile(script, args.slice(2), args[0]));
     }
     const scriptPath = this.resolvePath(args[0]);
@@ -1778,6 +1858,64 @@ export class NodepodShell {
     }
   }
 
+  private async passInput(): Promise<ShellResult> {
+    const write = this.routes.stdout.sink?.write;
+    let stdout = "";
+    for (let text; (text = await this.input!.read(this.activeSignal ?? undefined)) !== null; ) {
+      if (write) {
+        write(text);
+        continue;
+      }
+      stdout += text;
+      this.assertCollectedOutput(stdout, "");
+    }
+    return { stdout, stderr: "", exitCode: this.activeSignal?.aborted ? 130 : 0, ...(write ? { isShown: true } : {}) };
+  }
+
+  /** A shell without a script runs the lines of its input, each when it is there. */
+  private async execInputLines(stdin: string | undefined, label: string): Promise<ShellResult> {
+    const shell = this.createExecutionClone();
+    shell.setCancellationSignal(this.activeSignal);
+    if (stdin !== undefined || !shell.input) return shell.showing(() => shell.execNested(stdin ?? "", label));
+    const input = shell.input;
+    // (it can go on for long: what was shown isn't kept)
+    const isShown = !!shell.routes.stdout.sink && !!shell.routes.stderr.sink;
+    return shell.showing(() => shell.runAsShell("script", async () => {
+      let result: ShellResult = { stdout: "", stderr: "", exitCode: 0, ...(isShown ? { isShown } : {}) };
+      let pending = "";
+      for (;;) {
+        const line = await input.readLine(shell.activeSignal ?? undefined);
+        if (line === null && !pending) return result;
+        pending += line ?? "";
+        let list: BashList;
+        try {
+          list = parseBash(pending, shell.shellOptions.limits.maxRecursionDepth);
+        } catch (error) {
+          // (an `if` or a quote goes on on the next line)
+          if (line !== null) continue;
+          return { ...result, stderr: `${result.stderr}${label}: ${(error as Error).message}\n`, exitCode: 2 };
+        }
+        pending = "";
+        let next: ShellResult;
+        try {
+          next = await shell.showing(() => shell.execBashList(list));
+        } catch (control) {
+          throw withOutputBefore(control, result.stdout, result.stderr);
+        }
+        if (isShown) {
+          result.exitCode = next.exitCode;
+          continue;
+        }
+        result = {
+          stdout: result.stdout + next.stdout,
+          stderr: result.stderr + next.stderr,
+          exitCode: next.exitCode,
+        };
+        shell.assertCollectedOutput(result.stdout, result.stderr);
+      }
+    }));
+  }
+
   private async convertBashRedirects(
     bashRedirects: BashRedirect[],
     stdin: string | undefined,
@@ -1834,7 +1972,7 @@ export class NodepodShell {
       positional: this.positional,
       lastBackgroundPid: this.lastBackgroundPid,
       pid: this.shellPid(),
-      ppid: 1,
+      ppid: this.parentPid ?? 1,
       startedAt: this.startedAt,
       pipeStatuses: this.pipeStatuses,
       nounset: this.nounset,
@@ -2070,9 +2208,9 @@ export class NodepodShell {
       for (const job of this.jobs.values()) out += `[${job.id}] ${job.state}\t${job.command}\n`;
       return { stdout: out, stderr: "", exitCode: 0 };
     }
-    const idArgs = name === "kill" ? args.filter((arg) => !/^-[A-Za-z]+$/.test(arg)) : args;
-    const ids = idArgs.length
-      ? idArgs.map((arg) => {
+    if (name === "kill") return this.execKill(args);
+    const ids = args.length
+      ? args.map((arg) => {
         const n = parseInt(arg.replace(/^%/, ""), 10);
         return !arg.startsWith("%") && n > JOB_PID_BASE ? n - JOB_PID_BASE : n;
       }).filter(Number.isFinite)
@@ -2103,17 +2241,6 @@ export class NodepodShell {
       if (job.state === "stopped") job.state = "running";
       return { stdout: "", stderr: "", exitCode: 0 };
     }
-    if (name === "kill") {
-      let killed = 0;
-      for (const id of ids) {
-        const job = this.jobs.get(id);
-        if (!job) continue;
-        job.cancellation.cancel(new Error("shell: job terminated"));
-        job.state = "failed";
-        killed++;
-      }
-      return killed ? { stdout: "", stderr: "", exitCode: 0 } : { stdout: "", stderr: "kill: no such job\n", exitCode: 1 };
-    }
     if (name === "disown") {
       for (const id of ids) {
         const job = this.jobs.get(id);
@@ -2128,6 +2255,41 @@ export class NodepodShell {
       return { stdout: "", stderr: "", exitCode: 0 };
     }
     return { stdout: "", stderr: `${name}: job control is managed by the terminal\n`, exitCode: 0 };
+  }
+
+  private execKill(args: string[]): ShellResult {
+    const failed = (text: string, exitCode = 1): ShellResult => ({ stdout: "", stderr: `kill: ${text}\n`, exitCode });
+    if (args[0] === "-l" || args[0] === "-L") {
+      const asked = args.slice(1).map(Number);
+      const numbers = asked.length ? asked.map((number) => (number > 128 ? number - 128 : number)) : Array.from({ length: 31 }, (_, i) => i + 1);
+      return { stdout: numbers.map((number) => `${(signalName(number) ?? "").slice(3)}\n`).join(""), stderr: "", exitCode: 0 };
+    }
+    let signal: string | 0 = "SIGTERM";
+    const wanted = args[0] === "-s" || args[0] === "-n" ? args[1] : /^-./.test(args[0] ?? "") && args[0] !== "--" ? args[0].slice(1) : undefined;
+    const targets = args.slice(wanted === undefined ? 0 : args[0] === "-s" || args[0] === "-n" ? 2 : 1).filter((arg) => arg !== "--");
+    if (wanted !== undefined) {
+      const name = /^\d+$/.test(wanted) ? signalName(Number(wanted)) : `SIG${wanted.toUpperCase().replace(/^SIG/, "")}`;
+      if (wanted === "0") signal = 0;
+      else if (!name || !signalNumber(name)) return failed(`${wanted}: invalid signal specification`);
+      else signal = name;
+    }
+    if (!targets.length) return failed("usage: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]", 2);
+    let result: ShellResult = { stdout: "", stderr: "", exitCode: 0 };
+    for (const target of targets) {
+      const pid = Number.parseInt(target.replace(/^%/, ""), 10);
+      const job = this.jobs.get(!target.startsWith("%") && pid > JOB_PID_BASE ? pid - JOB_PID_BASE : pid);
+      if (job) {
+        if (signal !== 0 && endsProcess(signal)) {
+          job.cancellation.cancel(new Error("shell: job terminated"));
+          job.state = "failed";
+        }
+      } else if (target.startsWith("%") || Number.isNaN(pid)) {
+        result = failed(`${target}: ${target.startsWith("%") ? "no such job" : "arguments must be process or job IDs"}`);
+      } else if (!this.sendSignal?.(pid, signal)) {
+        result = failed(`(${pid}) - No such process`);
+      }
+    }
+    return result;
   }
 
   private createExecutionClone(): NodepodShell {
@@ -2157,6 +2319,11 @@ export class NodepodShell {
     clone.routes = this.routes;
     clone.output = this.output;
     clone.background = this.background;
+    clone.input = this.input;
+    clone.programs = this.programs;
+    clone.isProcess = this.isProcess;
+    clone.parentPid = this.parentPid;
+    clone.sendSignal = this.sendSignal;
     clone.setSpawnChildCallback(this._spawnChild);
     return clone;
   }
@@ -2216,6 +2383,9 @@ export class NodepodShell {
       writeStdout: this.routes.stdout.sink?.write,
       writeStderr: this.routes.stderr.sink?.write,
       ...(this.background ? { background: true } : {}),
+      ...(this.input ? { input: this.input } : {}),
+      programs: this.programs,
+      ...(this.isProcess ? {} : { shellPid: this.pid }),
       // Utility-launched commands have process-like isolation. Besides being
       // the correct cwd/environment behavior, this prevents a nested command
       // from waiting on the serialization slot held by its own parent.
@@ -2236,18 +2406,22 @@ export class NodepodShell {
         const path = `/dev/${device}`;
         if (!this.volume.existsSync(path)) this.volume.writeFileSync(path, "");
       }
-      // sh and bash are built in; executable entries let PATH lookups
-      // (`which bash`, zx picking its shell) find them where node would
-      this.volume.mkdirSync("/bin", { recursive: true, mode: 0o755 });
-      for (const shell of ["sh", "bash"]) {
-        const path = `/bin/${shell}`;
+      // (programs start others in it)
+      this.volume.mkdirSync(MOCK_OS.HOMEDIR, { recursive: true, mode: 0o755 });
+      for (const [path, content] of Object.entries(PROGRAM_FILES)) {
+        this.volume.mkdirSync(path.slice(0, path.lastIndexOf("/")), { recursive: true, mode: 0o755 });
         if (this.volume.existsSync(path)) continue;
-        this.volume.writeFileSync(path, "# built into the nodepod shell\n");
+        this.volume.writeFileSync(path, content);
         this.volume.chmodSync(path, 0o755);
       }
     } catch {
       // Read-only snapshots can still use the path-aware stream adapters.
     }
+  }
+
+  /** A path as it is from the folder the shell is in. */
+  resolve(path: string): string {
+    return this.resolvePath(path);
   }
 
   private resolvePath(p: string): string {
