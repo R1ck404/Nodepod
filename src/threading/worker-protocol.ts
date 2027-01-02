@@ -364,7 +364,6 @@ export interface WorkerToMain_VFSMeta {
 
 /** A process to start. */
 export interface ChildRequest {
-  requestId: number;
   // whoever starts it hands out its number
   pid?: number;
   // the process it is a child of, if that is a shell inside the one that asks
@@ -385,6 +384,8 @@ export interface ChildRequest {
 
 export interface WorkerToMain_SpawnRequest extends ChildRequest {
   type: "spawn-request";
+  // what goes to the child later, and comes from it, names this request
+  requestId: number;
   shell?: ShellOptions;
   // started by a background job (`cmd &`): the parent's shell line doesn't wait for it
   background?: boolean;

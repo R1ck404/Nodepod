@@ -24,6 +24,22 @@ afterEach(() => {
   setActiveContext(null);
 });
 
+it("names no request when it waits: the numbers of those belong to children that go on", () => {
+  const postMessage = vi.fn();
+  vi.stubGlobal("self", { postMessage });
+  const result = { exitCode: 3, stdout: "out", stderr: "" };
+  childProcessPolyfill.setSyncChannel({ allocateSlot: () => 0, waitForResult: () => result } as any);
+  try {
+    volume.writeFileSync("/app/a.js", "");
+    expect(spawnSync("node", ["a.js"], { encoding: "utf8" })).toMatchObject({ status: 3, stdout: "out" });
+    expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "spawn-sync", command: "node" }));
+    expect(postMessage.mock.calls[0][0]).not.toHaveProperty("requestId");
+  } finally {
+    childProcessPolyfill.setSyncChannel(null as any);
+    vi.unstubAllGlobals();
+  }
+});
+
 const code = (value: string) => expect.objectContaining({ code: value });
 const event = (target: any, name: string) => new Promise<any[]>((resolve) => target.once(name, (...args: any[]) => resolve(args)));
 const collected = (run: (done: (...args: any[]) => void) => void) =>

@@ -303,7 +303,7 @@ function runProgram() {
     /** Waits for a program; `play` plays its worker. */
     runSync(request: object, play: (child: FakeWorker) => void) {
       const syncSlot = waiting.allocateSlot();
-      worker.send({ type: "spawn-sync", requestId: ++requestId, command: "node", args: ["/child.js"], cwd: "/", env: {}, stdio: "pipe", stdin: [], stdinEnded: true, syncSlot, ...request });
+      worker.send({ type: "spawn-sync", command: "node", args: ["/child.js"], cwd: "/", env: {}, stdio: "pipe", stdin: [], stdinEnded: true, syncSlot, ...request });
       play(FakeWorker.instances.at(-1)!);
       return () => waiting.waitForResult(syncSlot, 1000);
     },
@@ -336,6 +336,21 @@ describe("the place of a process", () => {
     ]);
     worker.send({ type: "shell-announce", pid: 1300, command: null });
     expect(list().map(([pid, parentPid]: number[]) => [pid, parentPid])).toEqual([[owner.pid, 0], [1234, owner.pid], [1301, 1]]);
+  });
+});
+
+describe("a program that is waited for", () => {
+  it("leaves those alone that run already", () => {
+    const { worker, start, runSync } = runProgram();
+    const { child, requestId } = start({ ipc: "json" });
+    runSync({}, (waited) => {
+      waited.send({ type: "ready", pid: 0 });
+      waited.send({ type: "exit", exitCode: 0, stdout: "", stderr: "" });
+    })();
+    worker.send({ type: "ipc-message", targetRequestId: requestId, data: "hello" });
+    worker.send({ type: "child-stdin", requestId, data: "input" });
+    expect(ofType(child, "ipc-message")).toEqual([{ type: "ipc-message", data: "hello" }]);
+    expect(ofType(child, "stdin")).toHaveLength(1);
   });
 });
 

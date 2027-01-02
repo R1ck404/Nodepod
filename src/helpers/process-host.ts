@@ -139,8 +139,6 @@ interface Plan {
   cleanup?: () => void;
 }
 
-let nextRequestId = 1;
-
 export class WorkerHost implements ProcessHost {
   private pids = new PidRange(1000);
   private running = new Set<number>();
@@ -441,7 +439,6 @@ export class WorkerHost implements ProcessHost {
     volume?.settleWrites();
     const message: WorkerToMain_SpawnSync = {
       type: "spawn-sync",
-      requestId: nextRequestId++,
       pid,
       command: plan.command,
       args: plan.args,

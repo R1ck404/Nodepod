@@ -94,7 +94,7 @@ function concat(pieces: Uint8Array[]): Uint8Array {
 }
 
 /** How a process starts that another one asks for. */
-type ChildStart = ChildRequest & Partial<Pick<WorkerToMain_SpawnRequest, "shell" | "background" | "detached" | "ipc">>;
+type ChildStart = ChildRequest & Partial<Pick<WorkerToMain_SpawnRequest, "requestId" | "shell" | "background" | "detached" | "ipc">>;
 
 interface ChildEvents {
   output(stream: "stdout" | "stderr", data: string, mode: StreamMode): void;
@@ -1066,8 +1066,9 @@ export class ProcessManager extends EventEmitter {
       hasWholeEnv: true,
       stdinIsPipe: !isTTY.stdin,
     });
-    const key = `${parent.pid}:${request.requestId}`;
-    this._requested.set(key, child);
+    // (nothing reaches a child that its parent stands still for)
+    const key = request.requestId === undefined ? undefined : `${parent.pid}:${request.requestId}`;
+    if (key) this._requested.set(key, child);
     this._addChild(parent, child);
     if (stdin === "inherit") this._inheritStdinChildren.add(child.pid);
     if (stdout === "inherit" || stderr === "inherit") this._shareTerminal(parent, child);
@@ -1100,7 +1101,7 @@ export class ProcessManager extends EventEmitter {
     child.on("stdin-raw-status", (isRaw: boolean) => parent.emit("stdin-raw-status", isRaw));
     child.on("exit", (exitCode: number, _stdout: string, _stderr: string, signal?: string) => {
       parent.removeListener("worker-done", disconnect);
-      this._requested.delete(key);
+      if (key) this._requested.delete(key);
       this._removeChild(parent, child);
       events.exit(exitCode, signal);
       if (!request.detached) parent.releaseExit();
