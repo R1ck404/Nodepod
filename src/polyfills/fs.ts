@@ -10,6 +10,7 @@ import type {
 } from "../memory-volume.js";
 import { precompileWasm } from "../helpers/wasm-cache.js";
 import { nameClasses, withName } from "../helpers/class-names.js";
+import { ERRNO } from "../constants/errno.js";
 import { FS_CONSTANTS } from "../constants/system.js";
 import {
   invalidArgType,
@@ -40,6 +41,8 @@ import {
   type TransferOptions,
   type View,
 } from "../helpers/file-arguments.js";
+import { copyAsync, copySteps, copySync, toCopyOptions, type CopyFiles, type CopyOptions } from "../helpers/copy-files.js";
+import { describedError } from "../helpers/described-error.js";
 import { FileHandle, isIterable, stopIfAborted, type FileAccess } from "../helpers/file-handle.js";
 import {
   createFileStreams,
@@ -49,15 +52,16 @@ import {
   type WriteStream,
   type WriteStreamOptions,
 } from "../helpers/file-streams.js";
-import { isDevice, makeParent, OpenFiles, promiseWork, retryLater } from "../helpers/open-files.js";
+import { isDevice, OpenFiles, requireParent, promiseWork, retryLater } from "../helpers/open-files.js";
 import { nameResults } from "../helpers/promisify-results.js";
 import { BigIntStats, Stats } from "../helpers/stats.js";
-import { makeSystemError } from "../helpers/system-error.js";
+import { makeSystemError, type SystemError } from "../helpers/system-error.js";
 import {
   prefetchWasmFromCdn,
   resolveWasmAssetPath,
 } from "../helpers/wasm-cdn.js";
 import { Buffer } from "./buffer.js";
+import { posix } from "./path.js";
 import { getRegistry, isExitSentinel, type Handle } from "../helpers/event-loop.js";
 import { setImmediate as scheduleImmediate } from "./timers.js";
 import { settledResolve } from "../helpers/sync-scope.js";
@@ -398,16 +402,6 @@ type FsConstantsShape = typeof FS_CONSTANTS;
 type StatOptions = { bigint?: boolean; throwIfNoEntry?: boolean };
 type WriteFileOptions = FileOptions;
 type Callback<T extends unknown[] = []> = (error: Error | null, ...results: T) => void;
-type CpOptions = {
-  recursive?: boolean;
-  force?: boolean;
-  errorOnExist?: boolean;
-  filter?: (src: string, dest: string) => boolean;
-  dereference?: boolean;
-  preserveTimestamps?: boolean;
-  verbatimSymlinks?: boolean;
-  mode?: number;
-};
 type GlobOptions = {
   cwd?: string;
   exclude?: string[] | ((p: string) => boolean);
@@ -636,7 +630,7 @@ export interface FsBridge {
   createWriteStream(target: unknown, options?: WriteStreamOptions | string): WriteStream;
   ReadStream: new (path?: unknown, options?: ReadStreamOptions | string) => ReadStream;
   WriteStream: new (path?: unknown, options?: WriteStreamOptions | string) => WriteStream;
-  cpSync(src: unknown, dest: unknown, opts?: CpOptions): void;
+  cpSync(src: unknown, dest: unknown, opts?: Partial<CopyOptions>): void;
   cp(src: unknown, dest: unknown, optsOrCb?: unknown, cb?: (err: Error | null) => void): void;
   readvSync(fd: number, buffers: ArrayBufferView[], pos?: number | null): number;
   readv(fd: number, buffers: ArrayBufferView[], posOrCb?: unknown, cb?: unknown): void;
@@ -731,7 +725,12 @@ export function buildFileSystemBridge(
 ): FsBridge {
   // each bridge has its own open files, like a process
   const files = new OpenFiles(volume);
-  const abs = (target: unknown, name?: string) => resolvePath(target, getCwd, name);
+  const abs = (target: unknown, name?: string, syscall = "open"): string => {
+    // (it doesn't mean the current directory)
+    if (target === "") throw makeSystemError("ENOENT", syscall, "");
+    const path = resolvePath(target, getCwd, name);
+    return path.includes("..") ? volume.withoutDots(path) : path;
+  };
 
   const fsConst: FsConstantsShape = Object.assign(Object.create(null), FS_CONSTANTS);
 
@@ -805,7 +804,7 @@ export function buildFileSystemBridge(
     const permissions = parseFileMode(mode, "mode", DEFAULT_MODE);
     const flags = parseOpenFlags(flag || defaultFlag);
     if (flags === WRITE_ANEW && permissions === DEFAULT_MODE && !isDevice(path)) {
-      makeParent(volume, path);
+      requireParent(volume, path);
       // the volume keeps the bytes: those of a string are new, others belong to the program
       const isNew = typeof data === "string";
       volume.writeFileSync(path, isNew ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.length) : new Uint8Array(bytes));
@@ -1020,6 +1019,24 @@ export function buildFileSystemBridge(
     }
   }
 
+  /** The paths of something that takes two. */
+  function both(paths: Record<string, unknown>, syscall: string): string[] {
+    const given = Object.entries(paths);
+    for (const [name, path] of given) resolvePath(path, undefined, name);
+    return given.map(([name, path]) => abs(path, name, syscall));
+  }
+
+  function copying(src: unknown, dest: unknown, options: unknown) {
+    const how = toCopyOptions(options);
+    const from = resolvePath(src, undefined, "src");
+    return copySteps(bridge as unknown as CopyFiles, abs, from, resolvePath(dest, undefined, "dest"), how);
+  }
+
+  function realpath(target: unknown, options: unknown, syscall: string): string | Buffer {
+    const { encoding } = toFileOptions(options);
+    return encodeReaddirNames([volume.realpathSync(abs(target, undefined, syscall), syscall)], encoding ?? undefined)[0];
+  }
+
   const bridge = {
     __openFileHandleSync(target: PathArg): VolumeFileHandle {
       return volume.openFileHandleSync(abs(target));
@@ -1048,13 +1065,14 @@ export function buildFileSystemBridge(
     },
 
     accessSync(target: unknown, mode?: number | null): void {
-      const path = abs(target);
+      const path = abs(target, undefined, "access");
       if (mode != null) requireInteger(mode, "mode", 0, 7);
       volume.accessSync(path, mode ?? 0);
     },
 
     statSync(target: unknown, opts?: StatOptions): FileStat | undefined {
-      const p = abs(target);
+      if (target === "" && opts?.throwIfNoEntry === false) return undefined;
+      const p = abs(target, undefined, "stat");
       // probing callers (vite's tryStatSync, resolvers) mostly miss: answer
       // those without constructing and unwinding an ENOENT error
       if (opts?.throwIfNoEntry === false && !volume.existsSync(p)) return undefined;
@@ -1062,7 +1080,7 @@ export function buildFileSystemBridge(
     },
 
     lstatSync(target: unknown, opts?: StatOptions): FileStat | undefined {
-      return runStat(() => volume.lstatSync(abs(target)), opts);
+      return runStat(() => volume.lstatSync(abs(target, undefined, "lstat")), opts);
     },
 
     statfsSync(target: unknown, options?: { bigint?: boolean }): StatFs {
@@ -1076,13 +1094,13 @@ export function buildFileSystemBridge(
       target: unknown,
       opts?: { withFileTypes?: boolean; encoding?: string; recursive?: boolean } | string,
     ): string[] | Buffer[] | Dirent[] {
-      return readdirResult(abs(target), toFileOptions(opts) as { withFileTypes?: boolean; encoding?: string; recursive?: boolean });
+      return readdirResult(abs(target, undefined, "scandir"), toFileOptions(opts) as { withFileTypes?: boolean; encoding?: string; recursive?: boolean });
     },
 
     opendirSync(target: unknown, options?: unknown): Dir {
       const p = abs(target);
       toFileOptions(options);
-      return new Dir(p, toDirents(p, volume.readdirSync(p)));
+      return new Dir(p, toDirents(p, volume.readdirSync(p, "opendir")));
     },
 
     globSync(pattern: string | string[], opts?: GlobOptions): string[] | Dirent[] {
@@ -1091,7 +1109,7 @@ export function buildFileSystemBridge(
 
     mkdirSync(target: unknown, options?: { recursive?: boolean; mode?: number | string } | number | string): string | undefined {
       const { recursive, mode } = typeof options === "object" && options !== null ? options : { mode: options };
-      const path = abs(target);
+      const path = abs(target, undefined, "mkdir");
       if (recursive !== undefined) requireBoolean(recursive, "options.recursive");
       return volume.mkdirSync(path, {
         recursive,
@@ -1103,7 +1121,11 @@ export function buildFileSystemBridge(
       const { encoding } = toFileOptions(options);
       const p = abs(prefix, "prefix");
       const rand = Math.random().toString(36).slice(2, 8).padEnd(6, "0");
-      volume.mkdirSync(p + rand, { recursive: true });
+      try {
+        volume.mkdirSync(p + rand);
+      } catch (error) {
+        throw makeSystemError((error as SystemError).code, "mkdtemp", `${p}XXXXXX`);
+      }
       return encodeReaddirNames([(typeof prefix === "string" ? prefix : p) + rand], encoding ?? undefined)[0];
     },
 
@@ -1129,109 +1151,36 @@ export function buildFileSystemBridge(
       if (!stats.isDirectory()) volume.unlinkSync(p);
       else if (opts?.recursive) volume.removeTreeSync(p);
       else {
-        const error = makeSystemError("EISDIR", "rm", p);
-        error.code = "ERR_FS_EISDIR";
-        error.message = `Path is a directory: rm returned EISDIR (is a directory) ${p}`;
-        throw error;
+        const info = { code: "EISDIR", message: "is a directory", path: p, syscall: "rm", errno: ERRNO.EISDIR };
+        throw describedError("ERR_FS_EISDIR", "Path is a directory", info);
       }
     },
 
     unlinkSync(target: unknown): void {
-      volume.unlinkSync(abs(target));
+      volume.unlinkSync(abs(target, undefined, "unlink"));
     },
 
     renameSync(src: unknown, dest: unknown): void {
-      volume.renameSync(abs(src, "oldPath"), abs(dest, "newPath"));
+      const [from, to] = both({ oldPath: src, newPath: dest }, "rename");
+      volume.requireDirectoryOf(to, "rename", from);
+      volume.renameSync(from, to);
     },
 
     copyFileSync(src: unknown, dest: unknown, mode?: number | null): void {
-      const from = abs(src, "src");
-      const to = abs(dest, "dest");
+      const [from, to] = both({ src, dest }, "copyfile");
       if (mode != null) requireInteger(mode, "mode", 0, 7);
+      volume.requireDirectoryOf(to, "copyfile", from);
       volume.copyFileSync(from, to, mode ?? 0);
     },
 
-    cpSync(
-      src: unknown,
-      dest: unknown,
-      opts?: CpOptions,
-    ): void {
-      const srcPath = abs(src, "src");
-      const destPath = abs(dest, "dest");
-      if (opts?.filter && !opts.filter(srcPath, destPath)) return;
-
-      const dereference = opts?.dereference === true;
-      const lst = dereference ? volume.statSync(srcPath) : volume.lstatSync(srcPath);
-
-      if (lst.isSymbolicLink() && !dereference) {
-        let target = volume.readlinkSync(srcPath);
-        if (!opts?.verbatimSymlinks && !target.startsWith("/")) {
-          // keep relative target as-is (Node default for verbatimSymlinks false still
-          // stores the string; we preserve the readlink result)
-        }
-        const parent = destPath.substring(0, destPath.lastIndexOf("/")) || "/";
-        if (!volume.existsSync(parent)) volume.mkdirSync(parent, { recursive: true });
-        if (volume.existsSync(destPath)) {
-          if (opts?.errorOnExist) {
-            const err = new Error(
-              `EEXIST: file already exists, cp '${srcPath}' -> '${destPath}'`,
-            ) as Error & { code: string };
-            err.code = "EEXIST";
-            throw err;
-          }
-          if (opts?.force === false) return;
-          try { volume.unlinkSync(destPath); } catch { /* ignore */ }
-        }
-        volume.symlinkSync(target, destPath);
-        if (opts?.preserveTimestamps) {
-          volume.lutimesSync(destPath, lst.atime, lst.mtime);
-        }
-        return;
-      }
-
-      const st = dereference ? lst : volume.statSync(srcPath);
-      if (st.isDirectory()) {
-        if (!opts?.recursive) {
-          const err = new Error(
-            `EISDIR: illegal operation on a directory, cp '${srcPath}' -> '${destPath}'`,
-          ) as Error & { code: string };
-          err.code = "EISDIR";
-          throw err;
-        }
-        if (!volume.existsSync(destPath)) {
-          volume.mkdirSync(destPath, { recursive: true });
-        }
-        const children = volume.readdirSync(srcPath);
-        for (const child of children) {
-          const childSrc = srcPath.endsWith("/") ? srcPath + child : srcPath + "/" + child;
-          const childDest = destPath.endsWith("/") ? destPath + child : destPath + "/" + child;
-          bridge.cpSync(childSrc, childDest, opts);
-        }
-        if (opts?.preserveTimestamps) {
-          volume.utimesSync(destPath, st.atime, st.mtime);
-        }
-      } else {
-        if (opts?.errorOnExist && volume.existsSync(destPath)) {
-          const err = new Error(
-            `EEXIST: file already exists, cp '${srcPath}' -> '${destPath}'`,
-          ) as Error & { code: string };
-          err.code = "EEXIST";
-          throw err;
-        }
-        if (opts?.force === false && volume.existsSync(destPath)) return;
-        const parent = destPath.substring(0, destPath.lastIndexOf("/")) || "/";
-        if (!volume.existsSync(parent)) {
-          volume.mkdirSync(parent, { recursive: true });
-        }
-        volume.copyFileSync(srcPath, destPath, opts?.mode ?? 0);
-        if (opts?.preserveTimestamps) {
-          volume.utimesSync(destPath, st.atime, st.mtime);
-        }
-      }
+    cpSync(src: unknown, dest: unknown, options?: unknown): void {
+      copySync(copying(src, dest, options));
     },
 
     linkSync(existingPath: unknown, newPath: unknown): void {
-      volume.linkSync(abs(existingPath, "existingPath"), abs(newPath, "newPath"));
+      const [from, to] = both({ existingPath, newPath }, "link");
+      volume.requireDirectoryOf(to, "link", from);
+      volume.linkSync(from, to);
     },
 
     symlinkSync(target: unknown, path: unknown, type?: string): void {
@@ -1240,7 +1189,10 @@ export function buildFileSystemBridge(
         throw nodeError(Error, "ERR_FS_INVALID_SYMLINK_TYPE", message);
       }
       // (a relative target stays as it is)
-      volume.symlinkSync(resolvePath(target, undefined, "target"), abs(path), type ?? undefined);
+      const from = resolvePath(target, undefined, "target");
+      const to = abs(path, undefined, "symlink");
+      volume.requireDirectoryOf(to, "symlink", from);
+      volume.symlinkSync(from, to, type ?? undefined);
     },
 
     readlinkSync(target: unknown, options?: unknown): string | Buffer {
@@ -1249,8 +1201,7 @@ export function buildFileSystemBridge(
     },
 
     realpathSync(target: unknown, options?: unknown): string | Buffer {
-      const { encoding } = toFileOptions(options);
-      return encodeReaddirNames([volume.realpathSync(abs(target))], encoding ?? undefined)[0];
+      return realpath(target, options, "lstat");
     },
 
     chmodSync(target: unknown, mode: number | string): void {
@@ -1661,7 +1612,7 @@ export function buildFileSystemBridge(
   // fs.stat() and fs.promises.stat() do what fs.statSync() does
   const sync = { ...bridge } as unknown as Record<string, AnyFunction>;
   for (const name of [
-    "access", "chmod", "chown", "copyFile", "cp", "lchmod", "lchown", "link", "lstat", "lutimes", "mkdir", "mkdtemp",
+    "access", "chmod", "chown", "copyFile", "lchmod", "lchown", "link", "lstat", "lutimes", "mkdir", "mkdtemp",
     "opendir", "readdir", "readlink", "realpath", "rename", "rm", "rmdir", "stat", "statfs", "symlink", "truncate",
     "unlink", "utimes",
   ]) {
@@ -1677,10 +1628,23 @@ export function buildFileSystemBridge(
   ]) {
     addFunction(bridge, name, callbackForm(sync[`${name}Sync`]));
   }
+  // (one that has a filter waits for it)
+  const copyLater = (src: unknown, dest: unknown, options?: Partial<CopyOptions>): Promise<void> =>
+    options?.filter ? copyAsync(copying(src, dest, options)) : promised(() => bridge.cpSync(src, dest, options));
+  addFunction(promisesApi, "cp", async (src, dest, options) => copyLater(src, dest, options));
+  addFunction(bridge, "cp", (src, dest, options, callback = options) => {
+    requireFunction(callback, "cb");
+    // (a mistake in the arguments is for the caller)
+    const how = toCopyOptions(options === callback ? undefined : options);
+    for (const [name, path] of Object.entries({ src, dest })) resolvePath(path, undefined, name);
+    const finish = (error: unknown = null) => deferCallback(() => callback(error));
+    void copyLater(src, dest, how).then(() => finish(), finish);
+  });
   const close = callbackForm(sync.closeSync);
   addFunction(bridge, "close", (fd, callback = rethrow) => close(fd, callback));
-  addFunction(bridge.realpathSync, "native", (...args) => sync.realpathSync(...args));
-  addFunction(bridge.realpath, "native", callbackForm(sync.realpathSync));
+  const nativeRealpath = (target: unknown, options?: unknown): string | Buffer => realpath(target, options, "realpath");
+  addFunction(bridge.realpathSync, "native", nativeRealpath);
+  addFunction(bridge.realpath, "native", callbackForm(nativeRealpath));
 
   // what util.promisify() makes of those with more than one result
   nameResults(bridge.read, ["bytesRead", "buffer"]);
