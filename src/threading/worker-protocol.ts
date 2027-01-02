@@ -3,6 +3,30 @@
 
 import type { ShellOptions } from "../shell/shell-options.js";
 import type { FetchPolicy } from "../cross-origin.js";
+import type { IpcSerialization } from "../helpers/ipc-channel.js";
+
+/** Where a stream of a child goes: to the process that started it, or to where that one's own goes. */
+export type StreamMode = "pipe" | "inherit" | "ignore";
+
+/** Which streams of a process are a terminal. */
+export interface TerminalStreams {
+  stdin: boolean;
+  stdout: boolean;
+  stderr: boolean;
+}
+
+/** What a process is to the others. */
+export interface ProcessPlace {
+  /** The number its program sees: a thread has that of its process. */
+  pid: number;
+  parentPid?: number;
+  /** Where the numbers start that it gives to its children. */
+  firstChildPid: number;
+  /** Whoever started it gave it all of its environment, so nothing is added. */
+  hasWholeEnv: boolean;
+  /** Its stdin isn't a terminal: everything that comes is for whoever reads it. */
+  stdinIsPipe: boolean;
+}
 
 // --- VFS snapshot (binary transfer) ---
 
@@ -37,6 +61,7 @@ export interface VFSSnapshotEntry {
 export interface MainToWorker_Init {
   type: "init";
   pid: number;
+  place: ProcessPlace;
   cwd: string;
   env: Record<string, string>;
   shell?: ShellOptions;
@@ -75,17 +100,18 @@ export interface MainToWorker_Exec {
   env?: Record<string, string>;
   isShell?: boolean;
   shellCommand?: string;
-  isFork?: boolean;
-  serialization?: import("../helpers/ipc-serialization.js").IpcSerialization;
+  // there is a channel to the process that started it
+  ipc?: IpcSerialization;
   execArgv?: string[];
+  argv0?: string;
   // If true, worker sends "shell-done" instead of "exit" and stays alive
   persistent?: boolean;
   isWorkerThread?: boolean;
   workerData?: unknown;
   threadId?: number;
   environmentData?: Map<unknown, unknown>;
-  // false when the parent process reads this one's stdout through a pipe
-  stdoutIsTTY?: boolean;
+  // all of them, unless it says otherwise
+  isTTY?: TerminalStreams;
 }
 
 export interface MainToWorker_Stdin {
@@ -100,6 +126,11 @@ export interface MainToWorker_Stdin {
 export interface MainToWorker_Signal {
   type: "signal";
   signal: string;
+  // from another program: this one may listen to it and go on. Without that,
+  // whoever runs all processes wants it to end.
+  fromProgram?: boolean;
+  // for a shell inside this process, rather than for the process itself
+  shellPid?: number;
 }
 
 export interface MainToWorker_Resize {
@@ -148,6 +179,8 @@ export interface MainToWorker_SpawnResult {
   requestId: number;
   pid: number;
   error?: string;
+  // the system's name for it (EAGAIN), if it has one
+  code?: string;
 }
 
 export interface MainToWorker_ChildOutput {
@@ -161,8 +194,8 @@ export interface MainToWorker_ChildExit {
   type: "child-exit";
   requestId: number;
   exitCode: number;
-  stdout: string;
-  stderr: string;
+  // what ended it, if it didn't end itself
+  signal?: string;
 }
 
 export interface MainToWorker_HttpRequest {
@@ -277,6 +310,8 @@ export interface WorkerToMain_Stderr {
 export interface WorkerToMain_Exit {
   type: "exit";
   exitCode: number;
+  // what ended it, if it didn't end itself
+  signal?: string;
   stdout: string;
   stderr: string;
 }
@@ -327,24 +362,38 @@ export interface WorkerToMain_VFSMeta {
   mtimeMs?: number;
 }
 
-export interface WorkerToMain_SpawnRequest {
-  type: "spawn-request";
+/** A process to start. */
+export interface ChildRequest {
   requestId: number;
+  // whoever starts it hands out its number
+  pid?: number;
+  // the process it is a child of, if that is a shell inside the one that asks
+  parentPid?: number;
   command: string;
   args: string[];
   cwd: string;
   env: Record<string, string>;
-  shell?: ShellOptions;
-  // legacy single-string form or node's [stdin, stdout, stderr] array.
-  // main normalizes either shape via stdioInheritsStdin().
-  stdio: "pipe" | "inherit" | Array<"pipe" | "inherit" | "ignore">;
-  // input typed before the child started, for a child that inherits stdin
+  // for each stream, or one for all
+  stdio?: StreamMode | StreamMode[];
+  // input that is there already
   stdin?: string[];
   stdinEnded?: boolean;
   // node's own options, already parsed, for a child that runs a file
   execArgv?: string[];
+  argv0?: string;
+}
+
+export interface WorkerToMain_SpawnRequest extends ChildRequest {
+  type: "spawn-request";
+  shell?: ShellOptions;
   // started by a background job (`cmd &`): the parent's shell line doesn't wait for it
   background?: boolean;
+  // the process that starts it can end before it
+  detached?: boolean;
+  // a channel for messages between the two
+  ipc?: IpcSerialization;
+  // files that get its output, by stream
+  files?: Record<number, string>;
 }
 
 export interface WorkerToMain_ChildSignal {
@@ -353,22 +402,51 @@ export interface WorkerToMain_ChildSignal {
   signal: string;
 }
 
+/** A signal for a process that isn't a child. With a slot, the exit code there is 1 if it doesn't exist. */
+export interface WorkerToMain_ProcessKill {
+  type: "process-kill";
+  // a negative one is for all processes of a detached one
+  pid: number;
+  signal: string | 0;
+  syncSlot: number;
+}
+
+/** Asks for all programs that run: a ProgramInfo[] as JSON. */
+export interface WorkerToMain_ProcessList {
+  type: "process-list";
+  syncSlot: number;
+}
+
+export interface ProgramInfo {
+  pid: number;
+  parentPid: number;
+  command: string;
+  startedAt: number;
+}
+
+/** A shell that runs inside the process: `command` is null when it no longer does. */
+export interface WorkerToMain_ShellAnnounce {
+  type: "shell-announce";
+  pid: number;
+  command: string | null;
+}
+
+/** A program's signal has arrived: the process does with it what it has to. */
+export interface WorkerToMain_SignalReceived {
+  type: "signal-received";
+}
+
+/** The signals that the program has listeners for. Others end it. */
+export interface WorkerToMain_SignalListeners {
+  type: "signal-listeners";
+  signals: string[];
+}
+
 export interface WorkerToMain_ChildStdin {
   type: "child-stdin";
   requestId: number;
   data: string;
   end?: boolean;
-}
-
-export interface WorkerToMain_ForkRequest {
-  type: "fork-request";
-  requestId: number;
-  modulePath: string;
-  args: string[];
-  cwd: string;
-  env: Record<string, string>;
-  serialization?: import("../helpers/ipc-serialization.js").IpcSerialization;
-  execArgv?: string[];
 }
 
 export interface WorkerToMain_WorkerThreadRequest {
@@ -397,18 +475,27 @@ export interface WorkerToMain_WasiWorkerTerminate {
   requestId: number;
 }
 
-export interface WorkerToMain_SpawnSync {
+export interface WorkerToMain_SpawnSync extends ChildRequest {
   type: "spawn-sync";
-  requestId: number;
-  command: string;
-  args: string[];
-  cwd: string;
-  env: Record<string, string>;
   syncSlot: number; // index in the sync SAB for Atomics.wait/notify
-  shellCommand?: string;
-  // optional node-shape array, defaults to ["pipe","pipe","pipe"] if absent
-  stdio?: Array<"pipe" | "inherit" | "ignore">;
+  // what it may take, in ms, and how many bytes each stream may give
+  timeout?: number;
+  maxBuffer?: number;
+  // what it gets when it takes or gives more
+  killSignal?: string;
+  // the worker asks for the changed files itself once it has the result ("vfs-catch-up")
+  catchesUp?: boolean;
 }
+
+// A worker that waits gets no messages, so it asks what has changed in the
+// files meanwhile before it goes on: a VFSChange[] as JSON.
+export interface WorkerToMain_VFSCatchUp {
+  type: "vfs-catch-up";
+  syncSlot: number;
+}
+
+/** `listing`: something in that folder. */
+export type VFSChange = [path: string, kind: "file" | "directory" | "link" | "gone" | "listing", target?: string];
 
 // the worker read one chunk of a sync result and wants the next
 export interface WorkerToMain_SyncMore {
@@ -530,7 +617,12 @@ export type WorkerToMainMessage =
   | WorkerToMain_SpawnRequest
   | WorkerToMain_ChildSignal
   | WorkerToMain_ChildStdin
-  | WorkerToMain_ForkRequest
+  | WorkerToMain_ProcessKill
+  | WorkerToMain_ProcessList
+  | WorkerToMain_VFSCatchUp
+  | WorkerToMain_ShellAnnounce
+  | WorkerToMain_SignalReceived
+  | WorkerToMain_SignalListeners
   | WorkerToMain_WorkerThreadRequest
   | WorkerToMain_WasiWorkerRequest
   | WorkerToMain_WasiWorkerTerminate
@@ -568,6 +660,8 @@ export interface SpawnConfig {
   snapshot: VFSBinarySnapshot;
   syncBuffer?: SharedArrayBuffer;
   parentPid?: number;
+  place: ProcessPlace;
+  isThread?: boolean;
 }
 
 // --- Process info ---

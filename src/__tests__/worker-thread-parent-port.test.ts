@@ -2,25 +2,22 @@ import { describe, it, expect } from "vitest";
 import { MemoryVolume } from "../memory-volume";
 import {
   executeNodeBinary,
-  handleIPCFromParent,
   initShellExec,
-  setIPCReceiveHandler,
-  setIPCSend,
+  receiveFromParent,
+  setParentReceiver,
 } from "../polyfills/child_process";
 import { MessagePort } from "../polyfills/worker_threads";
 import type { ShellContext } from "../shell/shell-types";
 
-// the wiring process-worker-entry does for a worker_threads Worker (the main
-// thread starts those as forks flagged isWorkerThread): parent messages are
-// routed to the worker's parentPort before the script runs
+// the wiring process-worker-entry does for a worker_threads Worker: parent
+// messages are routed to the worker's parentPort before the script runs
 function runWorkerThread(code: string, onParentMessage: (data: unknown) => void) {
   const vol = new MemoryVolume();
   vol.writeFileSync("/worker.js", code);
   initShellExec(vol, { cwd: "/" });
   const pp = new MessagePort();
   pp.postMessage = onParentMessage;
-  setIPCSend(onParentMessage);
-  setIPCReceiveHandler((data: unknown) => pp.emit("message", data));
+  setParentReceiver({ receive: (data) => pp.emit("message", data), end() {} });
   const ctx: ShellContext = {
     cwd: "/",
     env: { HOME: "/home", PATH: "/usr/bin", PWD: "/" },
@@ -28,7 +25,6 @@ function runWorkerThread(code: string, onParentMessage: (data: unknown) => void)
     exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
   };
   return executeNodeBinary("/worker.js", [], ctx, {
-    isFork: true,
     workerThreadsOverride: { isMainThread: false, parentPort: pp, workerData: null, threadId: 1 },
   });
 }
@@ -50,7 +46,7 @@ describe("worker thread parentPort", () => {
       ].join("\n"),
       (data) => {
         received.push(data);
-        if (data === "ready") setTimeout(() => handleIPCFromParent("args"), 0);
+        if (data === "ready") setTimeout(() => receiveFromParent("args"), 0);
       },
     );
     expect(r.exitCode).toBe(0);

@@ -19,6 +19,10 @@ import { createFinalization, type Finalization } from "../helpers/finalization.j
 import { createWarnings } from "../helpers/process-warnings.js";
 import { createInputStream, createOutputStream, type ReadStream, type WriteStream } from "../helpers/terminal-streams.js";
 import { CRYPTO_CONSTANTS, FS_CONSTANTS } from "../constants/system.js";
+import { invalidArgType, nodeError } from "../helpers/argument-errors.js";
+import { signalName, signalNumber } from "../helpers/signals.js";
+import { makeCallError } from "../helpers/system-error.js";
+import { getSystemErrorName } from "./util.js";
 import { constants as osConstants } from "./os.js";
 
 // capture before engine wrapper overrides globalThis.console
@@ -80,6 +84,10 @@ export interface ProcessObject {
   };
   abort: () => never;
   kill: (pid: number, signal?: string | number) => boolean;
+  /** Gives the (negative) number of an error, or 0. */
+  _kill: (pid: number, signal: number) => number;
+  /** What a signal does that this process sends itself. */
+  _signalHook?: (signal: string) => void;
   umask: (mask?: number) => number;
   getuid: () => number;
   geteuid: () => number;
@@ -174,19 +182,34 @@ export function setProcessKillRouter(router: KillRouter | null): void {
   _killRouter = router;
 }
 
-function normalizeKillSignal(signal: string | number | undefined): string | 0 {
-  if (signal === undefined) return "SIGTERM";
-  if (signal === 0) return 0;
-  const signals = osConstants.signals as Record<string, number>;
-  if (typeof signal === "number") {
-    for (const name in signals) if (signals[name] === signal) return name;
-  } else if (typeof signal === "string" && signal in signals) {
-    return signal;
-  }
-  const err = new TypeError(`Unknown signal: ${String(signal)}`);
-  (err as any).code = "ERR_UNKNOWN_SIGNAL";
-  throw err;
-}
+const ESRCH = -3;
+const EINVAL = -22;
+
+// what programs find in process.env unless someone else has decided that
+const USUAL_ENV: ProcessEnvVars = {
+  NODE_ENV: DEFAULT_ENV.NODE_ENV,
+  PATH: DEFAULT_ENV.PATH,
+  HOME: DEFAULT_ENV.HOME,
+  SHELL: DEFAULT_ENV.SHELL,
+  TERM: DEFAULT_ENV.TERM,
+  COLORTERM: DEFAULT_ENV.COLORTERM,
+  npm_config_user_agent: DEFAULT_ENV.npm_config_user_agent,
+  npm_execpath: DEFAULT_ENV.npm_execpath,
+  npm_node_execpath: DEFAULT_ENV.npm_node_execpath,
+  NEXT_TELEMETRY_DISABLED: "1",
+  DO_NOT_TRACK: "1",
+};
+
+// what makes native packages work here
+const RUNTIME_ENV: ProcessEnvVars = {
+  REQUIRES_WASM: DEFAULT_ENV.REQUIRES_WASM,
+  NAPI_RS_FORCE_WASM: "1",
+  // Keep napi-rs async WASM work serialized in the browser runtime. The
+  // generated WASI loaders share memory across delegated workers, so their
+  // callbacks must not overtake one another through the tab broker.
+  NAPI_RS_ASYNC_WORK_POOL_SIZE: "1",
+  UV_THREADPOOL_SIZE: "1",
+};
 
 /** An object can have its own way to be (un)refed, under a symbol. */
 function callRefMethod(value: any, name: "ref" | "unref"): void {
@@ -197,6 +220,8 @@ function callRefMethod(value: any, name: "ref" | "unref"): void {
 export function buildProcessEnv(config?: {
   cwd?: string;
   env?: ProcessEnvVars;
+  /** `env` is all there is: nothing usual is added. */
+  hasWholeEnv?: boolean;
   onExit?: (code: number) => void;
   onStdout?: (text: string) => void;
   onStderr?: (text: string) => void;
@@ -208,27 +233,7 @@ export function buildProcessEnv(config?: {
   const bootTime = Date.now();
   const bus = new EventEmitter();
 
-  const envVars: ProcessEnvVars = {
-    NODE_ENV: DEFAULT_ENV.NODE_ENV,
-    PATH: DEFAULT_ENV.PATH,
-    HOME: DEFAULT_ENV.HOME,
-    SHELL: DEFAULT_ENV.SHELL,
-    TERM: DEFAULT_ENV.TERM,
-    COLORTERM: DEFAULT_ENV.COLORTERM,
-    REQUIRES_WASM: DEFAULT_ENV.REQUIRES_WASM,
-    npm_config_user_agent: DEFAULT_ENV.npm_config_user_agent,
-    npm_execpath: DEFAULT_ENV.npm_execpath,
-    npm_node_execpath: DEFAULT_ENV.npm_node_execpath,
-    NAPI_RS_FORCE_WASM: "1",
-    // Keep napi-rs async WASM work serialized in the browser runtime. The
-    // generated WASI loaders share memory across delegated workers, so their
-    // callbacks must not overtake one another through the tab broker.
-    NAPI_RS_ASYNC_WORK_POOL_SIZE: "1",
-    UV_THREADPOOL_SIZE: "1",
-    NEXT_TELEMETRY_DISABLED: "1",
-    DO_NOT_TRACK: "1",
-    ...config?.env,
-  };
+  const envVars: ProcessEnvVars = { ...(config?.hasWholeEnv ? {} : USUAL_ENV), ...RUNTIME_ENV, ...config?.env };
 
   const stdoutStream = createOutputStream(1, config?.onStdout ?? ((text) => _nativeConsole.log(text)));
   const stderrStream = createOutputStream(2, config?.onStderr ?? ((text) => _nativeConsole.error(text)));
@@ -393,34 +398,35 @@ export function buildProcessEnv(config?: {
     },
 
     abort() {
+      proc._signalHook?.("SIGABRT");
       throw new Error("process.abort() called");
     },
 
     kill(pid: number, signal?: string | number) {
-      const target = Number(pid);
-      if (typeof pid !== "number" && typeof pid !== "string" || !Number.isInteger(target)) {
-        const err = new TypeError(`The "pid" argument must be of type number. Received ${String(pid)}`);
-        (err as any).code = "ERR_INVALID_ARG_TYPE";
-        throw err;
+      // (as in Node: "12" is fine, 1.5 isn't)
+      if (pid != (pid | 0)) throw invalidArgType("pid", "of type number", pid);
+      let number = signal as number;
+      if (signal !== ((signal as number) | 0)) {
+        number = signalNumber(String(signal || "SIGTERM"));
+        if (!number) throw nodeError(TypeError, "ERR_UNKNOWN_SIGNAL", `Unknown signal: ${String(signal)}`);
       }
-      // 0 is the "does it exist" probe: checks only, delivers nothing
-      const sig = normalizeKillSignal(signal);
+      const error = proc._kill(pid, number);
+      if (error) throw makeCallError(getSystemErrorName(error), "kill");
+      return true;
+    },
+
+    _kill(pid: number, signal: number) {
+      // 0 only asks whether the process exists
+      const name = signal === 0 ? 0 : signalName(signal);
+      if (name === null) return EINVAL;
+      const target = Number(pid);
       const self = Number(proc.pid);
       if (target === self || target === 0 || target === -self) {
-        // Emit the signal on this process so listeners (e.g. nodemon) can
-        // react to SIGINT / SIGUSR2 etc. just like real Node.js.
-        if (sig !== 0) bus.emit(sig);
-        return true;
+        if (name && proc._signalHook) proc._signalHook(name);
+        else if (name) bus.emit(name, name, signal);
+        return 0;
       }
-      const routed = _killRouter?.(target, sig);
-      if (routed == null) {
-        const err = new Error(`kill ESRCH`) as Error & { code: string; errno: number; syscall: string };
-        err.code = "ESRCH";
-        err.errno = -3;
-        err.syscall = "kill";
-        throw err;
-      }
-      return routed;
+      return _killRouter?.(target, name) ? 0 : ESRCH;
     },
 
     umask(mask?: number) {

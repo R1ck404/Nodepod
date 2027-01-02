@@ -1,4 +1,4 @@
-import type { BuiltinFn } from "../shell-types.js";
+import type { BuiltinFn, Steps } from "../shell-types.js";
 import {
   ok,
   fail,
@@ -10,7 +10,7 @@ import {
   MONTHS_SHORT,
   RESET,
   BOLD_BLUE,
-  yieldToEventLoop,
+  inSteps,
 } from "../shell-helpers.js";
 import type { MemoryVolume } from "../../memory-volume.js";
 
@@ -97,7 +97,7 @@ interface LsEntry {
 
 // GNU ls: one name per line when the output isn't a terminal, columns when
 // it is; colors only on a terminal (or --color=always).
-const ls: BuiltinFn = async (args, ctx) => {
+const ls = inSteps(function* (args, ctx) {
   const flags = new Set<string>();
   const operands: string[] = [];
   let color: boolean | undefined;
@@ -154,10 +154,10 @@ const ls: BuiltinFn = async (args, ctx) => {
     if (out.length + text.length > outputLimit) throw new Error(`output exceeds ${outputLimit} bytes`);
     out += text;
   };
-  const visit = async (): Promise<void> => {
+  const visit = function* (): Steps<void> {
     if (ctx.signal?.aborted) throw new Error("command cancelled");
     if (++visited > entryLimit) throw new Error(`filesystem entry limit ${entryLimit} exceeded`);
-    if ((visited & 127) === 0) await yieldToEventLoop(ctx.signal);
+    if ((visited & 127) === 0) yield;
   };
 
   const executable = (stat: Stat) => !stat.isDirectory() && ((stat.mode ?? 0) & 0o111) !== 0;
@@ -262,8 +262,8 @@ const ls: BuiltinFn = async (args, ctx) => {
     return entry;
   };
 
-  const listDir = async (full: string, label: string, header: boolean, first: boolean): Promise<void> => {
-    await visit();
+  const listDir = function* (full: string, label: string, header: boolean, first: boolean): Steps<void> {
+    yield* visit();
     let names: string[];
     try { names = ctx.volume.readdirSync(full); }
     catch {
@@ -276,7 +276,7 @@ const ls: BuiltinFn = async (args, ctx) => {
     else names = names.filter((e) => !e.startsWith("."));
     const entries: LsEntry[] = [];
     for (const name of names) {
-      await visit();
+      yield* visit();
       const child = name === "." ? full : name === ".." ? (full === "/" ? "/" : full.slice(0, full.lastIndexOf("/")) || "/") : full === "/" ? `/${name}` : `${full}/${name}`;
       try { entries.push(entryFor(name, child)); }
       catch { /* vanished while listing */ }
@@ -288,7 +288,7 @@ const ls: BuiltinFn = async (args, ctx) => {
     for (const entry of entries) {
       if (entry.name === "." || entry.name === ".." || !entry.stat.isDirectory()) continue;
       const childLabel = label.endsWith("/") ? label + entry.name : `${label}/${entry.name}`;
-      await listDir(entry.full, childLabel, true, false);
+      yield* listDir(entry.full, childLabel, true, false);
     }
   };
 
@@ -318,13 +318,13 @@ const ls: BuiltinFn = async (args, ctx) => {
     if (files.length) print(files, false);
     const headers = typed.length > 1 || recursive;
     for (const [i, dir] of dirs.entries()) {
-      await listDir(dir.full, dir.name, headers, i === 0 && !files.length);
+      yield* listDir(dir.full, dir.name, headers, i === 0 && !files.length);
     }
   } catch (error) {
     return { stdout: out, stderr: stderr + `ls: ${error instanceof Error ? error.message : String(error)}\n`, exitCode: ctx.signal?.aborted ? 130 : 2 };
   }
   return { stdout: out, stderr, exitCode: status };
-};
+});
 
 const cd: BuiltinFn = (args, ctx) => {
   const target = args[0] || ctx.env.HOME || "/";
@@ -352,7 +352,12 @@ const cd: BuiltinFn = (args, ctx) => {
   }
 };
 
-const pwd: BuiltinFn = (_args, ctx) => {
+const pwd: BuiltinFn = (args, ctx) => {
+  for (const arg of args) {
+    if (arg === "--" || !arg.startsWith("-")) break;
+    const wrong = /[^LP]/.exec(arg.slice(1))?.[0];
+    if (wrong) return fail(`pwd: -${wrong}: invalid option\npwd: usage: pwd [-LP]\n`, 2);
+  }
   return ok(ctx.cwd + "\n");
 };
 

@@ -21,3 +21,9 @@ export function makeSystemError(code: string, syscall: string, path?: string, de
   if (dest !== undefined) error.dest = dest;
   return error;
 }
+
+/** `spawn nope ENOENT`: one that a call into the system gave, without a path in its text. */
+export function makeCallError(code: string, syscall: string): SystemError {
+  const [errno] = SYSTEM_ERRORS.find(([, [name]]) => name === code)!;
+  return Object.assign(new Error(`${syscall} ${code}`), { errno, code, syscall }) as SystemError;
+}

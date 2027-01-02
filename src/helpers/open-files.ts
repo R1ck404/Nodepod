@@ -82,7 +82,7 @@ class RegularFile extends OpenFile {
   #flags: number;
   #position = 0;
 
-  constructor(file: VolumeFileHandle, flags: number) {
+  constructor(file: VolumeFileHandle, flags: number, readonly path: string) {
     super();
     this.#file = file;
     this.#flags = flags;
@@ -321,7 +321,13 @@ export class OpenFiles {
       createMode: mayCreate ? mode & ~UMASK : undefined,
       truncate: mayWrite && (flags & O_TRUNC) !== 0,
     });
-    return new RegularFile(handle, flags);
+    return new RegularFile(handle, flags, path);
+  }
+
+  /** Where the file is that is open here, if it is one. */
+  pathOf(fd: number): string | undefined {
+    const file = this.#files.get(fd);
+    return file instanceof RegularFile ? file.path : undefined;
   }
 
   #get(fd: number, syscall: string): OpenFile {

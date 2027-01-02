@@ -358,6 +358,115 @@ describe("MemoryVolume lazy hydration", () => {
     expect(worker.existsSync("/project/node_modules/late-pkg")).toBe(true);
   });
 
+  it("quietly tells watchers of changes later, in order", () => {
+    const heard: string[] = [];
+    worker.onGlobalChange((path, event) => heard.push(`${event} ${path}`));
+    main.writeFileSync("/project/index.js", "updated");
+    main.writeFileSync("/project/new.js", "new");
+    const tell = worker.quietly(() => {
+      worker.markLazyInvalidated("/project/index.js", true);
+      worker.markLazyInvalidated("/project/new.js", true);
+      worker.mkdirSync("/project/dir");
+    });
+    expect(heard).toEqual([]);
+    expect(worker.readFileSync("/project/new.js", "utf8")).toBe("new");
+    tell();
+    expect(heard.slice(0, 2)).toEqual(["change /project/index.js", "add /project/new.js"]);
+    expect(heard.some((text) => text.endsWith(" /project/dir"))).toBe(true);
+    // without being asked to, it says nothing
+    heard.length = 0;
+    worker.markLazyInvalidated("/project/index.js");
+    expect(heard).toEqual([]);
+  });
+
+  it("changes files and directories nothing looked at before", () => {
+    const at = "/project/node_modules/tool";
+    const files = ["unlink", "rename", "chmod", "utimes", "truncate", "append", "link", "copy"];
+    // (a directory each: an operation must not profit from a listing made for another)
+    for (const name of [...files, "taken", "full"]) main.writeFileSync(`${at}/${name}/a.js`, "aaa");
+    main.mkdirSync(`${at}/empty`);
+    main.symlinkSync("a.js", `${at}/taken/l.js`);
+
+    worker.unlinkSync(`${at}/unlink/a.js`);
+    expect(worker.readdirSync(`${at}/unlink`)).toEqual([]);
+    worker.renameSync(`${at}/rename/a.js`, `${at}/rename/b.js`);
+    expect(worker.readdirSync(`${at}/rename`)).toEqual(["b.js"]);
+    worker.chmodSync(`${at}/chmod/a.js`, 0o755);
+    worker.utimesSync(`${at}/utimes/a.js`, 5, 5);
+    // still so when the content comes
+    expect(worker.readFileSync(`${at}/utimes/a.js`, "utf8")).toBe("aaa");
+    expect(worker.statSync(`${at}/utimes/a.js`).mtimeMs).toBe(5000);
+    expect(worker.statSync(`${at}/chmod/a.js`).mode & 0o777).toBe(0o755);
+    worker.truncateSync(`${at}/truncate/a.js`, 1);
+    expect(worker.readFileSync(`${at}/truncate/a.js`, "utf8")).toBe("a");
+    worker.appendFileSync(`${at}/append/a.js`, "b");
+    expect(worker.readFileSync(`${at}/append/a.js`, "utf8")).toBe("aaab");
+    worker.linkSync(`${at}/link/a.js`, `${at}/link/b.js`);
+    expect(worker.readFileSync(`${at}/link/b.js`, "utf8")).toBe("aaa");
+    worker.symlinkSync("a.js", `${at}/copy/s.js`);
+    expect(worker.readFileSync(`${at}/copy/s.js`, "utf8")).toBe("aaa");
+
+    expect(() => worker.mkdirSync(`${at}/taken`)).toThrow("EEXIST");
+    expect(() => worker.symlinkSync("x", `${at}/taken/a.js`)).toThrow("EEXIST");
+    expect(() => worker.linkSync("/project/index.js", `${at}/taken/a.js`)).toThrow("EEXIST");
+    expect(worker.readlinkSync(`${at}/taken/l.js`)).toBe("a.js");
+    expect(worker.realpathSync(`${at}/taken/l.js`)).toBe(`${at}/taken/a.js`);
+    expect(() => worker.realpathSync(`${at}/taken/none.js`)).toThrow("ENOENT");
+    expect(() => worker.rmdirSync(`${at}/full`)).toThrow("ENOTEMPTY");
+    worker.rmdirSync(`${at}/empty`);
+    expect(worker.existsSync(`${at}/empty`)).toBe(false);
+  });
+
+  it("a directory made here needs no listing", () => {
+    worker.mkdirSync("/project/node_modules/made");
+    handler.calls.readdir.length = 0;
+    worker.mkdirSync("/project/node_modules/made/lib");
+    expect(worker.existsSync("/project/node_modules/made/lib/a.js")).toBe(false);
+    expect(worker.readdirSync("/project/node_modules/made")).toEqual(["lib"]);
+    expect(handler.calls.readdir).toEqual([]);
+  });
+
+  it("what is removed here stays gone while the main thread hasn't heard of it", () => {
+    for (const name of ["a.js", "b.js", "c.js", "d.js"]) {
+      main.writeFileSync(`/project/${name}`, name);
+      worker.markLazyInvalidated(`/project/${name}`);
+    }
+    main.writeFileSync("/project/sub/x.js", "x");
+    worker.mkdirSync("/project/sub");
+    worker.markLazyInvalidated("/project/sub/x.js");
+    main.writeFileSync("/project/node_modules/tool/cache/old.js", "old");
+
+    // a process tells the main thread what its watcher hears (process-worker-entry.ts)
+    const told = new Map<string, string | null>();
+    worker.watch("/", { recursive: true }, (_event, path) => {
+      if (path) told.set(`/${path.replace(/^\//, "")}`, worker.kindSync(path));
+    });
+    worker.unlinkSync("/project/a.js");
+    worker.removeTreeSync("/project/b.js");
+    worker.renameSync("/project/c.js", "/project/c2.js");
+    worker.removeTreeSync("/project/sub");
+    expect(worker.readFileSync("/project/node_modules/tool/cache/old.js", "utf8")).toBe("old");
+    worker.renameSync("/project/node_modules/tool/cache", "/project/node_modules/tool/cache2");
+
+    const gone = [
+      "/project/a.js", "/project/b.js", "/project/c.js", "/project/sub", "/project/sub/x.js",
+      "/project/node_modules/tool/cache", "/project/node_modules/tool/cache/old.js",
+    ];
+    for (const path of gone) {
+      expect([path, told.get(path), worker.existsSync(path)]).toEqual([path, null, false]);
+    }
+    expect(worker.readFileSync("/project/c2.js", "utf8")).toBe("c.js");
+    expect(worker.readFileSync("/project/node_modules/tool/cache2/old.js", "utf8")).toBe("old");
+    expect(worker.readdirSync("/project").sort()).toEqual(
+      ["c2.js", "d.js", "index.js", "node_modules", "package.json"],
+    );
+
+    // until another process makes it again
+    main.writeFileSync("/project/a.js", "again");
+    worker.markLazyInvalidated("/project/a.js");
+    expect(worker.readFileSync("/project/a.js", "utf8")).toBe("again");
+  });
+
   it("markLazyInvalidated is a no-op without a miss handler (keeps stale copy)", () => {
     const plain = MemoryVolume.fromSnapshot({ entries: [{ path: "/a.txt", kind: "file", data: "" }] });
     plain.writeFileSync("/a.txt", "stale");

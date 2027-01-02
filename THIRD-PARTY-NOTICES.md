@@ -8,6 +8,7 @@ These files follow code of Node.js 22:
 | --- | --- | --- |
 | `src/polyfills/assert.ts` | the functions of `assert` | `lib/assert.js` |
 | `src/polyfills/buffer.ts` | `Buffer` and the rest of the module | `lib/buffer.js` |
+| `src/polyfills/child-process-api.ts` | the functions of `child_process` | `lib/child_process.js` |
 | `src/polyfills/crypto-cipher.ts` | ciphers, and encryption with RSA | `lib/internal/crypto/cipher.js` |
 | `src/polyfills/crypto-common.ts` | the streams that start when they're used | `lib/internal/streams/lazy_transform.js` |
 | `src/polyfills/crypto-dh.ts` | Diffie-Hellman and ECDH | `lib/internal/crypto/diffiehellman.js` |
@@ -36,6 +37,7 @@ These files follow code of Node.js 22:
 | `src/helpers/buffer-encodings.ts` | the encodings of `Buffer` | `src/string_bytes.cc` |
 | `src/helpers/buffer-numbers.ts` | the numbers of a `Buffer` | `lib/internal/buffer.js` |
 | `src/helpers/call-tracker.ts` | `assert.CallTracker` | `lib/internal/assert/calltracker.js` |
+| `src/helpers/child-process.ts` | `child_process.ChildProcess` | `lib/internal/child_process.js` |
 | `src/helpers/crypto/certificate-names.ts` | the names in a certificate as text | `src/crypto/crypto_x509.cc` |
 | `src/helpers/deep-equal.ts` | deep equality of `assert` and `util` | `lib/internal/util/comparisons.js` |
 | `src/helpers/env-file.ts` | `util.parseEnv` | `src/node_dotenv.cc` |
@@ -45,6 +47,7 @@ These files follow code of Node.js 22:
 | `src/helpers/file-streams.ts` | `fs.ReadStream` and `fs.WriteStream` | `lib/internal/fs/streams.js` |
 | `src/helpers/file-url.ts` | `url.fileURLToPath` and `url.pathToFileURL` | `lib/internal/url.js` |
 | `src/helpers/histogram.ts` | the histograms of `perf_hooks` | `lib/internal/histogram.js` |
+| `src/helpers/ipc-channel.ts` | messages between a process and its fork | `lib/internal/child_process.js` |
 | `src/helpers/mime-type.ts` | `util.MIMEType` and `util.MIMEParams` | `lib/internal/mime.js` |
 | `src/helpers/path-parts.ts` | what both kinds of paths share | `lib/path.js` |
 | `src/helpers/path-win32.ts` | Windows paths | `lib/path.js` |

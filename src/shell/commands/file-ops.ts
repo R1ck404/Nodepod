@@ -1,11 +1,11 @@
-import type { BuiltinFn, ShellContext, ShellResult } from "../shell-types.js";
+import type { BuiltinFn, ShellContext, ShellResult, Steps } from "../shell-types.js";
 import {
   ok,
   fail,
   resolvePath,
   parseArgs,
   pathModule,
-  yieldToEventLoop,
+  inSteps,
 } from "../shell-helpers.js";
 
 /* ------------------------------------------------------------------ */
@@ -57,22 +57,18 @@ interface TreeWalkState {
   entries: number;
 }
 
-function visitTreeEntry(ctx: ShellContext, state: TreeWalkState): void {
+function* visitTreeEntry(ctx: ShellContext, state: TreeWalkState): Steps<void> {
   if (ctx.signal?.aborted) throw new Error("shell: command cancelled");
   state.entries++;
   const limit = ctx.limits?.maxFilesystemEntries ?? 100_000;
   if (state.entries > limit) {
     throw new Error(`shell: filesystem entry limit ${limit} exceeded`);
   }
+  if ((state.entries & 127) === 0) yield;
 }
 
-async function yieldTreeWork(ctx: ShellContext, state: TreeWalkState): Promise<void> {
-  if ((state.entries & 127) === 0) await yieldToEventLoop(ctx.signal);
-}
-
-async function copyTree(ctx: ShellContext, src: string, dst: string, state: TreeWalkState): Promise<void> {
-  visitTreeEntry(ctx, state);
-  await yieldTreeWork(ctx, state);
+function* copyTree(ctx: ShellContext, src: string, dst: string, state: TreeWalkState): Steps<void> {
+  yield* visitTreeEntry(ctx, state);
   const stat = ctx.volume.lstatSync(src);
   if (stat.isSymbolicLink()) {
     const parent = pathModule.dirname(dst);
@@ -90,20 +86,19 @@ async function copyTree(ctx: ShellContext, src: string, dst: string, state: Tree
 
   ctx.volume.mkdirSync(dst, { recursive: true });
   for (const name of ctx.volume.readdirSync(src)) {
-    await copyTree(ctx, `${src}/${name}`, `${dst}/${name}`, state);
+    yield* copyTree(ctx, `${src}/${name}`, `${dst}/${name}`, state);
   }
 }
 
-async function removeTree(ctx: ShellContext, dir: string, state: TreeWalkState): Promise<void> {
-  visitTreeEntry(ctx, state);
-  await yieldTreeWork(ctx, state);
+function* removeTree(ctx: ShellContext, dir: string, state: TreeWalkState): Steps<void> {
+  yield* visitTreeEntry(ctx, state);
   const stat = ctx.volume.lstatSync(dir);
   if (!stat.isDirectory()) {
     ctx.volume.unlinkSync(dir);
     return;
   }
   for (const name of ctx.volume.readdirSync(dir)) {
-    await removeTree(ctx, `${dir}/${name}`, state);
+    yield* removeTree(ctx, `${dir}/${name}`, state);
   }
   ctx.volume.rmdirSync(dir);
 }
@@ -363,7 +358,7 @@ const touch: BuiltinFn = (args, ctx) => {
   return stderr ? fail(stderr) : ok();
 };
 
-const cpCmd: BuiltinFn = async (args, ctx) => {
+const cpCmd = inSteps(function* (args, ctx) {
   const { flags, positional } = parseArgs(args, ["r", "R", "f", "n", "v"]);
   const recursive = flags.has("r") || flags.has("R") || flags.has("recursive");
   const verbose = flags.has("v");
@@ -387,14 +382,14 @@ const cpCmd: BuiltinFn = async (args, ctx) => {
         if (ctx.volume.existsSync(dstPath) && ctx.volume.lstatSync(dstPath).isDirectory()) {
           destFinal = `${dstPath}/${pathModule.basename(srcPath)}`;
         }
-        await copyTree(ctx, srcPath, destFinal, walkState);
+        yield* copyTree(ctx, srcPath, destFinal, walkState);
         if (verbose) out += `'${src}' -> '${dest}'\n`;
       } else if (st.isSymbolicLink()) {
         let destFinal = dstPath;
         if (ctx.volume.existsSync(dstPath) && ctx.volume.lstatSync(dstPath).isDirectory()) {
           destFinal = `${dstPath}/${pathModule.basename(srcPath)}`;
         }
-        await copyTree(ctx, srcPath, destFinal, walkState);
+        yield* copyTree(ctx, srcPath, destFinal, walkState);
         if (verbose) out += `'${src}' -> '${dest}'\n`;
       } else {
         let destFinal = dstPath;
@@ -417,7 +412,7 @@ const cpCmd: BuiltinFn = async (args, ctx) => {
     }
   }
   return ok(out);
-};
+});
 
 const mv: BuiltinFn = (args, ctx) => {
   const { flags, positional } = parseArgs(args, ["f", "n", "v"]);
@@ -453,7 +448,7 @@ const mv: BuiltinFn = (args, ctx) => {
   return ok(out);
 };
 
-const rm: BuiltinFn = async (args, ctx) => {
+const rm = inSteps(function* (args, ctx) {
   const { flags, positional } = parseArgs(args, ["r", "R", "f", "v"]);
   const recursive = flags.has("r") || flags.has("R") || flags.has("recursive");
   const force = flags.has("f") || flags.has("force");
@@ -473,7 +468,7 @@ const rm: BuiltinFn = async (args, ctx) => {
     if (st.isDirectory()) {
       if (!recursive)
         return fail(`rm: cannot remove '${target}': Is a directory\n`);
-      await removeTree(ctx, p, walkState);
+      yield* removeTree(ctx, p, walkState);
       if (verbose) out += `removed directory '${target}'\n`;
     } else {
       ctx.volume.unlinkSync(p);
@@ -481,7 +476,7 @@ const rm: BuiltinFn = async (args, ctx) => {
     }
   }
   return ok(out);
-};
+});
 
 const mkdir_cmd: BuiltinFn = (args, ctx) => {
   const { flags, positional } = parseArgs(args, ["p", "v"]);
@@ -578,7 +573,7 @@ function applyMode(spec: string, current: number, isDirectory: boolean): number 
   return mode;
 }
 
-const chmod: BuiltinFn = async (args, ctx) => {
+const chmod = inSteps(function* (args, ctx) {
   let recursive = false;
   let verbose = false;
   let rest = args;
@@ -597,28 +592,27 @@ const chmod: BuiltinFn = async (args, ctx) => {
   let out = "";
   let stderr = "";
   const state: TreeWalkState = { entries: 0 };
-  const change = async (p: string, shown: string): Promise<void> => {
+  const change = function* (p: string, shown: string): Steps<void> {
     const stat = ctx.volume.statSync(p);
     const mode = applyMode(modeStr, stat.mode, stat.isDirectory())!;
     ctx.volume.chmodSync(p, mode);
     if (verbose) out += `mode of '${shown}' changed to ${mode.toString(8).padStart(4, "0")}\n`;
     if (recursive && stat.isDirectory()) {
       for (const name of ctx.volume.readdirSync(p)) {
-        visitTreeEntry(ctx, state);
-        await yieldTreeWork(ctx, state);
+        yield* visitTreeEntry(ctx, state);
         if (ctx.volume.lstatSync(`${p}/${name}`).isSymbolicLink()) continue;
-        await change(`${p}/${name}`, `${shown}/${name}`);
+        yield* change(`${p}/${name}`, `${shown}/${name}`);
       }
     }
   };
   for (const file of files) {
     const p = resolvePath(file, ctx.cwd);
     if (!ctx.volume.existsSync(p)) { stderr += `chmod: cannot access '${file}': No such file or directory\n`; continue; }
-    try { await change(p, file); }
+    try { yield* change(p, file); }
     catch (e: any) { stderr += `chmod: ${file}: ${e?.message || "failed"}\n`; }
   }
   return stderr ? { stdout: out, stderr, exitCode: 1 } : ok(out);
-};
+});
 
 // GNU wc's layout: each count is right-aligned to one width, separated by a
 // space. The width is the digits of the files' total size, or 7 when stdin

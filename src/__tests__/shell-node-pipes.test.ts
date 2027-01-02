@@ -36,7 +36,13 @@ function run(line: string, child: { out?: string; err?: string } = {}): Promise<
     const err = child.err ?? "";
     if (out) options?.onStdout?.(out);
     if (err) options?.onStderr?.(err);
-    return Promise.resolve({ pid: 2, exitCode: 0, stdout: out, stderr: err });
+    // (the result only has what wasn't written before)
+    return Promise.resolve({
+      pid: 2,
+      exitCode: 0,
+      stdout: options?.onStdout ? "" : out,
+      stderr: options?.onStderr ? "" : err,
+    });
   });
   const streamed = { stdout: "", stderr: "" };
   setStreamingCallbacks({
@@ -99,13 +105,12 @@ describe("node in pipes and redirects", () => {
     const result = await run("echo hi | node app.js");
     expect(result.spawns[0]?.input).toBe("hi\n");
     expect(result.spawns[0]?.stdio).toEqual(["pipe", "inherit", "inherit"]);
-    expect(result.stdout).toBe("HI\n");
+    expect(result.streamed.stdout).toBe("HI\n");
   });
 
   it("chains `node | node`", async () => {
     const result = await run("node app.js | node app.js", { out: "x\n" });
     expect(result.spawns[1]?.input).toBe("x\n");
-    expect(result.stdout).toBe("X\n");
     expect(result.streamed.stdout).toBe("X\n");
   });
 
@@ -124,6 +129,5 @@ describe("node in pipes and redirects", () => {
   it("shows what comes before and after node in order", async () => {
     const result = await run("echo one && node app.js && echo three; (node app.js; echo four)", { out: "two\n" });
     expect(result.streamed.stdout).toBe("one\ntwo\nthree\ntwo\nfour\n");
-    expect(result.stdout).toBe("one\ntwo\nthree\ntwo\nfour\n");
   });
 });

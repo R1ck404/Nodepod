@@ -41,10 +41,12 @@ describe("installPackageNames", () => {
 });
 
 describe("shellQuote / shellCommandFromArgv", () => {
+  beforeEach(() => initShellExec(new MemoryVolume(), { cwd: "/" }));
+
   it("returns failed capability probes from spawnSync while execSync still throws", () => {
     const result = spawnSync("missing-capability-probe", ["--version"]);
-    expect(result.status).toBe(127);
-    expect(result.stderr.toString()).toContain("not found");
+    expect(result.status).toBe(null);
+    expect(result.error).toMatchObject({ code: "ENOENT", syscall: "spawnSync missing-capability-probe" });
     expect(() => execSync("missing-capability-probe --version")).toThrow("Command failed");
   });
   it("quotes args with spaces and metacharacters", () => {
@@ -68,6 +70,7 @@ describe("spawn env inheritance", () => {
       (globalThis as any).process = { env: {} };
     }
     (globalThis as any).process.env = { ...prevEnv, NODEPOD_TEST_ENV: "1" };
+    initShellExec(new MemoryVolume(), { cwd: "/" });
   });
 
   afterEach(() => {
@@ -126,9 +129,12 @@ describe("spawn env inheritance", () => {
     await new Promise<void>((resolve) => child.once("exit", () => resolve()));
   });
 
-  it("shows a non-streaming child's output where it is inherited", async () => {
-    // `node --version` returns its output at exit instead of streaming it
-    setSpawnChildCallback(async () => ({ pid: 2, exitCode: 0, stdout: "v22.0.0\n", stderr: "warn\n" }));
+  it("shows a child's output where it is inherited", async () => {
+    setSpawnChildCallback(async (_command, _args, options) => {
+      options?.onStdout?.("v22.0.0\n");
+      options?.onStderr?.("warn\n");
+      return { pid: 2, exitCode: 0, stdout: "", stderr: "" };
+    });
     const stdout: string[] = [];
     const stderr: string[] = [];
     setStreamingCallbacks({
@@ -269,14 +275,13 @@ describe("child_process/promises", () => {
   });
 
   it("promises.spawn resolves on exit 0", async () => {
-    setSpawnChildCallback(async () => ({
-      pid: 2,
-      exitCode: 0,
-      stdout: "ok",
-      stderr: "",
-    }));
+    initShellExec(new MemoryVolume(), { cwd: "/" });
+    setSpawnChildCallback(async (_command, _args, options) => {
+      options?.onStdout?.("ok");
+      return { pid: 2, exitCode: 0, stdout: "", stderr: "" };
+    });
     const result = await cpPromises.spawn("echo", ["hi"]);
-    expect(result.stdout).toContain("ok");
+    expect(result.stdout).toBe("ok");
   });
 });
 

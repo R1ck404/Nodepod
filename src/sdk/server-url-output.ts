@@ -1,3 +1,5 @@
+import { TextPieces } from "../helpers/byte-text.js";
+
 /**
  * Rewrites loopback server URLs in terminal display text without changing
  * raw process output, the process environment, or the server itself.
@@ -191,6 +193,7 @@ export class TerminalServerUrlOutputStream {
   private partialTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingTimer: ReturnType<typeof setTimeout> | null = null;
   private ended = false;
+  private readonly pieces = new TextPieces();
 
   constructor(
     private readonly resolve: TerminalServerUrlResolver,
@@ -198,7 +201,8 @@ export class TerminalServerUrlOutputStream {
     private readonly enabled = true,
   ) {}
 
-  push(chunk: string): void {
+  push(output: string): void {
+    const chunk = this.pieces.next(output);
     if (this.ended || !chunk) return;
     if (!this.enabled) {
       this.emit(chunk);

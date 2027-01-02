@@ -281,8 +281,6 @@ describe("tab-realm WASI worker broker", () => {
       type: "child-exit",
       requestId: 10,
       exitCode: 1,
-      stdout: "",
-      stderr: "",
     });
   });
 

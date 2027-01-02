@@ -4,6 +4,7 @@
 
 import type { MemoryVolume } from "../memory-volume.js";
 import type { ReadStream } from "../polyfills/tty.js";
+import type { OpenFiles } from "../helpers/open-files.js";
 import { createHandleRegistry, type HandleRegistry } from "../helpers/event-loop.js";
 
 // --- I/O interfaces ---
@@ -37,15 +38,8 @@ export interface ProcessContext {
   termCols: (() => number) | null;
   termRows: (() => number) | null;
 
-  fdCounter: number;
-  openFiles: Map<number, OpenFileEntry>;
-}
-
-export interface OpenFileEntry {
-  filePath: string;
-  cursor: number;
-  mode: string;
-  data: Uint8Array;
+  /** What the program has open, for the children that get it. */
+  files: OpenFiles | null;
 }
 
 // --- Factory ---
@@ -75,8 +69,7 @@ export function createProcessContext(opts: {
     termCols: null,
     termRows: null,
 
-    fdCounter: 3,
-    openFiles: new Map(),
+    files: null,
   };
 }
 

@@ -67,9 +67,9 @@ describe("module export proxies", () => {
         [
           "const cp = __toESM(require('child_process'), 1);",
           "const cpp = __toESM(require('child_process/promises'), 1);",
-          "const d = Object.getOwnPropertyDescriptor(require('child_process'), 'ShellProcess');",
+          "const d = Object.getOwnPropertyDescriptor(require('child_process'), 'ChildProcess');",
           "module.exports = {",
-          "  spawn: typeof cp.spawn, shell: typeof cp.ShellProcess, dflt: cp.default === require('child_process'),",
+          "  spawn: typeof cp.spawn, child: typeof cp.ChildProcess, dflt: cp.default === require('child_process'),",
           "  exec: typeof cpp.exec, enumerable: d.enumerable,",
           "  keys: Object.keys(require('child_process')).includes('execSync'),",
           "};",
@@ -77,7 +77,7 @@ describe("module export proxies", () => {
       "/project/__entry.js",
     ).exports;
     expect(r).toEqual({
-      spawn: "function", shell: "function", dflt: true, exec: "function", enumerable: true, keys: true,
+      spawn: "function", child: "function", dflt: true, exec: "function", enumerable: true, keys: true,
     });
   });
 

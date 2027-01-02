@@ -1,6 +1,6 @@
 // Shared utilities for shell builtins: colors, arg parsing, path helpers, result builders.
 
-import type { ShellResult } from "./shell-types.js";
+import type { BuiltinFn, ShellResult, Steps } from "./shell-types.js";
 import * as pathModule from "../polyfills/path.js";
 
 /* ------------------------------------------------------------------ */
@@ -43,6 +43,31 @@ export async function yieldToEventLoop(signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) throw new Error("shell: command cancelled");
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
   if (signal?.aborted) throw new Error("shell: command cancelled");
+}
+
+/** A command that pauses now and then, unless a process waits for it. */
+export function inSteps(run: (...args: Parameters<BuiltinFn>) => Steps<ShellResult>): BuiltinFn {
+  const command = async (...args: Parameters<BuiltinFn>): Promise<ShellResult> => {
+    const steps = run(...args);
+    let step = steps.next();
+    while (!step.done) {
+      try {
+        await yieldToEventLoop(args[1].signal);
+      } catch (error) {
+        step = steps.throw(error);
+        continue;
+      }
+      step = steps.next();
+    }
+    return step.value;
+  };
+  const atOnce = (...args: Parameters<BuiltinFn>): ShellResult => {
+    const steps = run(...args);
+    let step = steps.next();
+    while (!step.done) step = steps.next();
+    return step.value;
+  };
+  return Object.assign(command, { atOnce });
 }
 
 const MAX_TIMER_DELAY_MS = 0x7fffffff;
@@ -114,6 +139,16 @@ export const DAYS_LONG = [
 /* ------------------------------------------------------------------ */
 /*  Path resolution                                                    */
 /* ------------------------------------------------------------------ */
+
+/** Quotes an argument for the shell. Plain words stay as they are. */
+export function shellQuote(arg: string): string {
+  if (/^[a-zA-Z0-9_./:@%+=,-]+$/.test(arg)) return arg;
+  return `'${arg.replace(/'/g, "'\\''")}'`;
+}
+
+/** A command line that gives a program exactly these arguments. */
+export const shellCommandFromArgv = (command: string, args: string[]): string =>
+  [command, ...args].map(shellQuote).join(" ");
 
 export function resolvePath(p: string, cwd: string): string {
   return pathModule.resolve("/", cwd, p);

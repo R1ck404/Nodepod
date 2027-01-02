@@ -2,16 +2,35 @@
 // Integrates with MemoryVolume directly.
 
 import { NodepodShell } from "../shell/shell-interpreter.js";
-import type { ShellResult, ShellContext } from "../shell/shell-types.js";
-import { EventEmitter } from "./events.js";
-import { Readable, Writable } from "./stream.js";
-import { Buffer } from "./buffer.js";
-import { serializeIpcMessage, type IpcSerialization } from "../helpers/ipc-serialization.js";
+import type { RunningProgram, ShellResult, ShellContext } from "../shell/shell-types.js";
+import childProcess, {
+  ChildProcess,
+  exec,
+  execFile,
+  execFileSync,
+  execSync,
+  fork,
+  promises,
+  spawn,
+  spawnSync,
+} from "./child-process-api.js";
+import { findChild, setProcessHost } from "../helpers/child-process.js";
+import { InputQueue } from "../helpers/input-queue.js";
+import { setupParentChannel, type IpcReceiver, type IpcSerialization, type IpcTransport } from "../helpers/ipc-channel.js";
+import {
+  getUnsupportedNativeExecutableMessage,
+  WorkerHost,
+  type SpawnChildCallback,
+  type SpawnChildOperation,
+} from "../helpers/process-host.js";
+import { textToBytes } from "../helpers/byte-text.js";
+import { endsProcess, signalExitCode, signalNumber, signalPrograms, SignalReason } from "../helpers/signals.js";
+import { parseAst } from "./rollup.js";
+import type { ProcessPlace, ProgramInfo, TerminalStreams } from "../threading/worker-protocol.js";
 import type { MemoryVolume } from "../memory-volume.js";
 import { ScriptEngine } from "../script-engine.js";
 import { getWorkerTransformCache } from "../threading/worker-transform-cache.js";
 import { prewarmEsbuild } from "../helpers/esbuild-engine.js";
-import { withName } from "../helpers/class-names.js";
 import type { PackageManifest } from "../types/manifest.js";
 import type { ReadStream } from "./tty.js";
 import {
@@ -24,14 +43,16 @@ import { createProcessContext, getActiveContext, setActiveContext } from "../thr
 import type { ProcessContext } from "../threading/process-context.js";
 import type { PmDeps, PkgManager } from "../shell/commands/pm-types.js";
 import type { ShellOptions } from "../shell/shell-options.js";
+import { shellCommandFromArgv, shellQuote } from "../shell/shell-helpers.js";
 import { createNpmCommand } from "../shell/commands/npm.js";
 import { createPnpmCommand } from "../shell/commands/pnpm.js";
 import { createYarnCommand } from "../shell/commands/yarn.js";
 import { createBunCommand, createBunxCommand } from "../shell/commands/bun.js";
 import { createNodeCommand, createNpxCommand } from "../shell/commands/node.js";
 import { createGitCommand } from "../shell/commands/git.js";
+import { createPsCommand } from "../shell/commands/ps.js";
 import { format as utilFormat, inspect, stripVTControlCharacters } from "./util.js";
-import { VERSIONS, NPM_REGISTRY_URL_SLASH, DEFAULT_ENV, MOCK_PID } from "../constants/config.js";
+import { DEFAULT_ENV, MOCK_PROCESS, VERSIONS } from "../constants/config.js";
 import { closeAllServers, getAllServers } from "./http.js";
 import { disposeAllTimers } from "./timers.js";
 import { setProcessKillRouter } from "./process.js";
@@ -71,9 +92,10 @@ let _sabEnabled = true;
 let _stdoutSink: ((text: string) => void) | null = null;
 let _stderrSink: ((text: string) => void) | null = null;
 let _haltSignal: AbortSignal | null = null;
-// a process whose parent pipes its output has no terminal: no spinners,
-// and process.stdout.isTTY stays false, as in node
-let _stdoutIsTTY = true;
+
+// which streams of this process are a terminal: those of a child are if it has its parent's
+const ALL_TERMINAL: TerminalStreams = { stdin: true, stdout: true, stderr: true };
+let _isTTY = ALL_TERMINAL;
 
 let _termCols: (() => number) | null = null;
 let _termRows: (() => number) | null = null;
@@ -157,10 +179,10 @@ export function setStreamingCallbacks(cfg: {
   getCols?: () => number;
   getRows?: () => number;
   onRawModeChange?: (isRaw: boolean) => void;
-  // false when the parent reads stdout through a pipe (not a terminal)
-  isTTY?: boolean;
+  // all of them, unless it says otherwise
+  isTTY?: TerminalStreams;
 }): void {
-  _stdoutIsTTY = cfg.isTTY ?? true;
+  _isTTY = cfg.isTTY ?? ALL_TERMINAL;
   _stdoutSink = cfg.onStdout ?? null;
   _stderrSink = cfg.onStderr ?? null;
   _haltSignal = cfg.signal ?? null;
@@ -168,7 +190,7 @@ export function setStreamingCallbacks(cfg: {
   _termRows = cfg.getRows ?? null;
   _rawModeChangeCb = cfg.onRawModeChange ?? null;
   _shell?.setCancellationSignal(cfg.signal ?? null);
-  _shell?.setOutput(cfg.onStdout ?? null, cfg.onStderr ?? null, _stdoutIsTTY);
+  _shell?.setOutput(cfg.onStdout ?? null, cfg.onStderr ?? null, _isTTY.stdout);
 
   // also update active ProcessContext if present
   const ctx = getActiveContext();
@@ -184,7 +206,7 @@ export function setStreamingCallbacks(cfg: {
 }
 
 export function clearStreamingCallbacks(): void {
-  _stdoutIsTTY = true;
+  _isTTY = ALL_TERMINAL;
   _stdoutSink = null;
   _stderrSink = null;
   _haltSignal = null;
@@ -213,101 +235,107 @@ export function setSabEnabled(enabled: boolean): void {
   _sabEnabled = enabled;
 }
 
-// onStdout/onStderr fire in real-time as output arrives; promise resolves on child exit
-export type SpawnChildOperation = Promise<{ pid: number; exitCode: number; stdout: string; stderr: string }> & {
-  kill?(signal?: string): boolean;
-};
-
-export type SpawnChildCallback = (
-  command: string,
-  args: string[],
-  opts?: {
-    cwd?: string;
-    env?: Record<string, string>;
-    stdio?: "pipe" | "inherit" | Array<"pipe" | "inherit" | "ignore">;
-    // the child's whole stdin, ended after it (a pipe or a `<` redirect)
-    input?: string;
-    onStdout?: (data: string) => void;
-    onStderr?: (data: string) => void;
-    // node's own options, already parsed, for a child that runs a file
-    execArgv?: string[];
-    // started by a background job: the shell's line doesn't wait for it
-    background?: boolean;
-  },
-) => SpawnChildOperation;
-
 let _spawnChildFn: SpawnChildCallback | null = null;
 
 export function setSpawnChildCallback(fn: SpawnChildCallback | null): void {
   _spawnChildFn = fn;
 }
+export type { SpawnChildCallback, SpawnChildOperation } from "../helpers/process-host.js";
 
-// returns ForkHandle immediately; onExit fires when the child exits
-export type ForkChildCallback = (
-  modulePath: string,
-  args: string[],
-  opts: {
-    cwd: string;
-    env: Record<string, string>;
-    serialization?: import("../helpers/ipc-serialization.js").IpcSerialization;
-    execArgv?: string[];
-    onStdout?: (data: string) => void;
-    onStderr?: (data: string) => void;
-    onIPC?: (data: unknown) => void;
-    onDisconnect?: () => void;
-    onExit?: (exitCode: number) => void;
+/** What only whoever runs all processes can do. */
+export interface ProcessControl {
+  /** Gives a process, or with a negative number a group of them, a signal. Null if there is none. */
+  kill(pid: number, signal: string | 0): boolean | null;
+  list(): ProgramInfo[];
+  /** Tells that a shell runs inside this process, or no longer does. */
+  announceShell(pid: number, command: string | null): void;
+  /** Tells for which signals the program has listeners. Others end it. */
+  listensTo(signals: string[]): void;
+  /** Gets the files that others changed while this process waited. Null if it always has to send for all of them. */
+  readonly catchUp: (() => void) | null;
+}
+
+let _processControl: ProcessControl | null = null;
+
+export function setProcessControl(control: ProcessControl | null): void {
+  _processControl = control;
+}
+
+/** What runs in this process now. */
+export const runningPrograms = (): Set<RunningProgram> => _shell!.runningPrograms;
+
+/** A signal from another program, for what runs here. `end` is called if that ends by it. */
+export function receiveSignal(signal: string, end: (signal: string) => void): void {
+  signalPrograms(runningPrograms(), signal, end);
+}
+
+/** A signal from whoever runs all processes: whether a program here listens to it, and so needs some time. */
+export function tellPrograms(signal: string): boolean {
+  const listening = [...runningPrograms()].filter((program) => program.listensTo?.(signal));
+  for (const program of listening) program.kill(signal);
+  return listening.length > 0;
+}
+
+/** A signal for a shell that runs inside this process. */
+export function signalShell(pid: number, signal: string): void {
+  (findChild(pid) as any)?._handle?.kill(signal);
+}
+
+const host = new WorkerHost({
+  get shell() {
+    return _shell;
   },
-) => {
-  sendIPC: (data: unknown) => void;
-  disconnect: () => void;
-  kill: (signal?: string) => boolean;
-  requestId: number;
-};
+  get volume() {
+    return _vol;
+  },
+  get spawnChild() {
+    return _spawnChildFn;
+  },
+  get syncChannel() {
+    return _syncChannel;
+  },
+  get catchUp() {
+    return _processControl?.catchUp ?? null;
+  },
+  get files() {
+    return getActiveContext()?.files ?? null;
+  },
+  get announceShell() {
+    return _processControl ? _processControl.announceShell : null;
+  },
+  write(fd, text) {
+    (fd === 1 ? getStdoutSink() : getStderrSink())?.(text);
+  },
+  stageCode,
+  unstageCode,
+});
 
-let _forkChildFn: ForkChildCallback | null = null;
+// The channel to the process that forked this one. Messages can come before
+// the program runs.
+interface ParentChannel {
+  transport: Pick<IpcTransport, "send" | "close">;
+  serialization: IpcSerialization;
+}
+let _parentChannel: ParentChannel | null = null;
+let _parentReceiver: IpcReceiver | null = null;
+let _parentEvents: Array<(receiver: IpcReceiver) => void> = [];
 
-export function setForkChildCallback(fn: ForkChildCallback): void {
-  _forkChildFn = fn;
+export function setParentChannel(channel: ParentChannel | null): void {
+  _parentChannel = channel;
 }
 
-// IPC plumbing for when this worker IS a forked child
-let _ipcSendFn: ((data: unknown) => void) | null = null;
-let _ipcReceiveHandler: ((data: unknown) => void) | null = null;
-let _ipcDisconnectSend: (() => void) | null = null;
-let _ipcDisconnectHandler: (() => void) | null = null;
-let _pendingIPCDisconnect = false;
-// messages that arrive before the handler is wired (parent sends before child's ENB sets up the handler)
-let _ipcQueue: unknown[] = [];
-
-export function setIPCSend(fn: (data: unknown) => void, serialization: IpcSerialization = "json", onDisconnect?: () => void): void {
-  _ipcSendFn = (message) => fn(serializeIpcMessage(message, serialization));
-  _ipcDisconnectSend = onDisconnect ?? null;
+function tellParentReceiver(event: (receiver: IpcReceiver) => void): void {
+  if (_parentReceiver) event(_parentReceiver);
+  else _parentEvents.push(event);
 }
 
-export function handleIPCDisconnect(): void {
-  if (_ipcDisconnectHandler) _ipcDisconnectHandler();
-  else _pendingIPCDisconnect = true;
+export function setParentReceiver(receiver: IpcReceiver | null): void {
+  _parentReceiver = receiver;
+  if (receiver) for (const event of _parentEvents.splice(0)) event(receiver);
 }
 
-export function setIPCReceiveHandler(fn: (data: unknown) => void): void {
-  _ipcReceiveHandler = fn;
-  // replay any messages that arrived before the handler was set
-  if (_ipcQueue.length > 0) {
-    const queued = _ipcQueue;
-    _ipcQueue = [];
-    for (const msg of queued) fn(msg);
-  }
-}
-
-// called by process-worker-entry when an IPC message arrives
-export function handleIPCFromParent(data: unknown): void {
-  if (_ipcReceiveHandler) {
-    _ipcReceiveHandler(data);
-  } else {
-    // handler not wired yet, queue for replay
-    _ipcQueue.push(data);
-  }
-}
+export const receiveFromParent = (message: unknown): void => tellParentReceiver((receiver) => receiver.receive(message));
+export const endParentChannel = (): void => tellParentReceiver((receiver) => receiver.end());
 
 export function getShellCwd(): string {
   return _shell?.getCwd() ?? "/";
@@ -359,31 +387,23 @@ export function isStdinRaw(): boolean {
 // oldest input is dropped, so a long-running program that never reads stdin
 // doesn't hand the next reader everything typed meanwhile.
 export const STDIN_BACKLOG_LIMIT = 4096;
-const _stdinBacklog: string[] = [];
-let _stdinBacklogLength = 0;
-let _stdinBacklogEnded = false;
+let _stdinQueue = new InputQueue(STDIN_BACKLOG_LIMIT);
 
-function _keepStdin(text: string): void {
-  if (text.length > STDIN_BACKLOG_LIMIT) text = text.slice(-STDIN_BACKLOG_LIMIT);
-  _stdinBacklog.push(text);
-  _stdinBacklogLength += text.length;
-  // drop whole pieces, oldest first, so a key's escape sequence is never cut
-  while (_stdinBacklogLength > STDIN_BACKLOG_LIMIT) {
-    _stdinBacklogLength -= _stdinBacklog.shift()!.length;
-  }
+/** The stdin of this process is a pipe: all that comes through it is for whoever reads it. */
+function useStdinPipe(): void {
+  const { data, ended } = takeStdinBacklog();
+  _stdinQueue = new InputQueue();
+  for (const text of data) _stdinQueue.push(text);
+  if (ended) _stdinQueue.end();
+  _stdinIsPipe = true;
+  _shell?.setInput(_stdinQueue);
 }
-
-function _takeStdinBacklogData(): string[] {
-  _stdinBacklogLength = 0;
-  return _stdinBacklog.splice(0);
-}
+let _stdinIsPipe = false;
 
 function _handOverStdinBacklog(stdin: ReadStream): void {
-  for (const text of _takeStdinBacklogData()) stdin._feedData(text);
-  if (_stdinBacklogEnded) {
-    _stdinBacklogEnded = false;
-    stdin._feedEnd();
-  }
+  const { data, ended } = takeStdinBacklog();
+  for (const text of data) stdin._feedData(textToBytes(text));
+  if (ended) stdin._feedEnd();
 }
 
 /** Whether a script in this worker is reading stdin now. */
@@ -393,32 +413,40 @@ export function hasLiveStdin(): boolean {
 
 /** Takes the input kept for the next reader, for a child that inherits stdin. */
 export function takeStdinBacklog(): { data: string[]; ended: boolean } {
-  const kept = { data: _takeStdinBacklogData(), ended: _stdinBacklogEnded };
-  _stdinBacklogEnded = false;
+  const kept = { data: _stdinQueue.take(), ended: _stdinQueue.ended };
+  // (after the end of a terminal's input comes more)
+  if (kept.ended && !_stdinIsPipe) _stdinQueue = new InputQueue(STDIN_BACKLOG_LIMIT);
   return kept;
 }
 
 export function sendStdin(text: string): void {
   const stdin = getLiveStdin();
-  if (!stdin) {
-    if (!_stdinBacklogEnded) _keepStdin(text);
-    return;
-  }
-  stdin._feedData(text);
+  if (stdin) stdin._feedData(textToBytes(text));
+  else _stdinQueue.push(text);
 }
 
 export function endStdin(): void {
   const stdin = getLiveStdin();
   if (stdin) stdin._feedEnd();
-  else _stdinBacklogEnded = true;
+  // (the next reader sees that too, if it is a pipe)
+  if (!stdin || _stdinIsPipe) _stdinQueue.end();
 }
 
-export function initShellExec(volume: MemoryVolume, opts?: { cwd?: string; env?: Record<string, string>; shell?: ShellOptions; pid?: number }): void {
+let _place: Partial<ProcessPlace> = {};
+
+export function initShellExec(
+  volume: MemoryVolume,
+  opts?: { cwd?: string; env?: Record<string, string>; shell?: ShellOptions; place?: ProcessPlace },
+): void {
   _vol = volume;
+  _place = opts?.place ?? {};
+  const { pid, parentPid, firstChildPid, hasWholeEnv } = _place;
+  if (firstChildPid !== undefined) host.setPids(firstChildPid);
+  if (_place.stdinIsPipe) useStdinPipe();
 
   _shell = new NodepodShell(volume, {
     cwd: opts?.cwd ?? "/",
-    env: {
+    env: hasWholeEnv ? opts?.env : {
       HOME: "/home/user",
       USER: "user",
       PATH: "/usr/local/bin:/usr/bin:/bin:/node_modules/.bin",
@@ -431,8 +459,11 @@ export function initShellExec(volume: MemoryVolume, opts?: { cwd?: string; env?:
       ...opts?.env,
     },
     shell: opts?.shell,
-    pid: opts?.pid,
+    pid,
+    parentPid,
   });
+  if (_stdinIsPipe) _shell.setInput(_stdinQueue);
+  _shell.setKill(killProcess);
 
   const pmDeps: PmDeps = {
     installPackages,
@@ -453,8 +484,14 @@ export function initShellExec(volume: MemoryVolume, opts?: { cwd?: string; env?:
     npmCacheClean: () => clearPmCaches(),
     npxExecute,
     executeNodeBinary: executeShellNodeBinary,
-    evalCode: (code, ctx, opts) => evalNodeCode(code, ctx, executeShellNodeBinary, opts),
-    printCode: (code, ctx, opts) => printNodeCode(code, ctx, executeShellNodeBinary, opts),
+    runCode: async (code, args, ctx, { prints, ...opts }) => {
+      const path = stageCode(code, prints);
+      try {
+        return await executeShellNodeBinary(path, args, ctx, opts);
+      } finally {
+        unstageCode(path);
+      }
+    },
     removeNodeModules: (cwd) => {
       const dir = `${cwd}/node_modules`.replace(/\/+/g, "/");
       if (_vol!.existsSync(dir)) removeDir(_vol!, dir);
@@ -474,6 +511,7 @@ export function initShellExec(volume: MemoryVolume, opts?: { cwd?: string; env?:
   _shell.registerCommand(createBunCommand(pmDeps));
   _shell.registerCommand(createBunxCommand(pmDeps));
   _shell.registerCommand(createGitCommand());
+  _shell.registerCommand(createPsCommand(() => _processControl?.list() ?? []));
 }
 
 // node -e / -p helpers (used by PmDeps)
@@ -492,12 +530,17 @@ async function executeShellNodeBinary(
   // only, so `node app.js > out.txt` and `node app.js | grep x` don't also
   // print it. Input from a pipe or a redirect is the child's whole stdin.
   const piped = ctx.stdin !== undefined;
+  // (the input of this process gets to those that inherit it)
+  const input = piped || ctx.input === _stdinQueue ? undefined : ctx.input;
   const stdio: Array<"pipe" | "inherit"> = [
-    piped ? "pipe" : "inherit",
+    piped || input ? "pipe" : "inherit",
     ctx.stdoutCaptured ? "pipe" : "inherit",
     ctx.stderrCaptured ? "pipe" : "inherit",
   ];
+  const pid = host.takePid();
   const operation = _spawnChildFn("node", [filePath, ...args], {
+    pid,
+    ...(ctx.shellPid !== undefined ? { parentPid: ctx.shellPid } : {}),
     cwd: ctx.cwd,
     env: ctx.env,
     // a background job writes to the terminal but doesn't read from it
@@ -511,25 +554,52 @@ async function executeShellNodeBinary(
     onStdout: ctx.writeStdout,
     onStderr: ctx.writeStderr,
   });
-  const onAbort = () => operation.kill?.("SIGKILL");
+  const program: RunningProgram = { kill: (signal) => operation.kill?.(signal) ?? false, ended: operation };
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  const onAbort = () => {
+    const { reason } = ctx.signal!;
+    // (a signal for all of them reached it already: it may do something with that)
+    if (reason instanceof SignalReason && reason.isForced) {
+      killTimer = _nativeSetTimeout(() => operation.kill?.("SIGKILL"), SIGNAL_GRACE_MS);
+    } else {
+      operation.kill?.("SIGKILL");
+    }
+  };
   if (ctx.signal?.aborted) onAbort();
   else ctx.signal?.addEventListener("abort", onAbort, { once: true });
+  ctx.programs?.add(program);
+  const stopInput = new AbortController();
+  if (input) void passInput(input, operation, stopInput.signal);
   try {
     const result = await operation;
-    return {
-      stdout: result.stdout,
-      stderr: result.stderr,
-      exitCode: ctx.signal?.aborted ? 130 : result.exitCode,
-    };
+    const exitCode = ctx.signal?.aborted ? abortedExitCode(ctx.signal) : result.exitCode;
+    // (without what it wrote already)
+    return { stdout: result.stdout, stderr: result.stderr, exitCode };
   } catch (error) {
     return {
       stdout: "",
       stderr: `node: ${error instanceof Error ? error.message : String(error)}\n`,
-      exitCode: ctx.signal?.aborted ? 130 : 1,
+      exitCode: ctx.signal?.aborted ? abortedExitCode(ctx.signal) : 1,
     };
   } finally {
+    clearTimeout(killTimer);
+    stopInput.abort();
+    ctx.programs?.delete(program);
+    host.release(pid);
     ctx.signal?.removeEventListener("abort", onAbort);
   }
+}
+
+/** How long a program that got a signal from outside has to end itself. */
+export const SIGNAL_GRACE_MS = 200;
+
+/** Ctrl-C and whoever runs the processes give 130, as it always was. */
+const abortedExitCode = ({ reason }: AbortSignal): number =>
+  reason instanceof SignalReason && !reason.isForced ? signalExitCode(reason.signal) : 130;
+
+async function passInput(input: InputQueue, operation: SpawnChildOperation, signal: AbortSignal): Promise<void> {
+  for (let text; (text = await input.read(signal)) !== null; ) operation.writeStdin?.(text);
+  if (!signal.aborted) operation.endStdin?.();
 }
 
 // `node -e` sources are staged as a root-level file so the child worker that
@@ -542,32 +612,30 @@ function isEvalScriptPath(path: string): boolean {
   return path.startsWith(EVAL_SCRIPT_PREFIX) && path.lastIndexOf("/") === 0;
 }
 
-function evalNodeCode(
-  code: string,
-  ctx: ShellContext,
-  executor: typeof executeNodeBinary = executeNodeBinary,
-  opts?: { execArgv?: string[] },
-): Promise<ShellResult> {
-  if (!_vol) return Promise.resolve({ stdout: "", stderr: "Volume unavailable\n", exitCode: 1 });
-  const evalPath = `${EVAL_SCRIPT_PREFIX}${Date.now()}-${Math.random().toString(36).slice(2)}>.js`;
-  _vol.writeFileSync(evalPath, code);
-  return executor(evalPath, [], ctx, opts).finally(() => {
-    try {
-      if (_vol!.existsSync(evalPath)) _vol!.unlinkSync(evalPath);
-    } catch {
-      /* ignore */
-    }
-  });
+function stageCode(code: string, prints: boolean): string {
+  const path = `${EVAL_SCRIPT_PREFIX}${Date.now()}-${Math.random().toString(36).slice(2)}>.js`;
+  _vol!.writeFileSync(path, prints ? printing(code) : code);
+  return path;
 }
 
-function printNodeCode(
-  code: string,
-  ctx: ShellContext,
-  executor: typeof executeNodeBinary = executeNodeBinary,
-  opts?: { execArgv?: string[] },
-): Promise<ShellResult> {
-  const wrapped = `const __nodepodPrintResult = (${code});\nif (typeof __nodepodPrintResult !== 'undefined') { process.stdout.write(String(__nodepodPrintResult) + '\\n'); }\n`;
-  return evalNodeCode(wrapped, ctx, executor, opts);
+function unstageCode(path: string): void {
+  try {
+    if (_vol!.existsSync(path)) _vol!.unlinkSync(path);
+  } catch {
+    /* ignore */
+  }
+}
+
+/** Code that prints what `code` gives. */
+function printing(code: string): string {
+  const expression = `(${code}\n)`;
+  try {
+    parseAst(expression);
+    return `console.log(${expression});\n`;
+  } catch {
+    // (statements: the last one counts)
+    return `console.log(eval(${JSON.stringify(code)}));\n`;
+  }
 }
 
 // npm helpers
@@ -900,48 +968,6 @@ const INSTALL_VALUE_FLAGS = new Set([
   "--workspace",
   "-C",
 ]);
-
-/** @internal exported for unit tests */
-export function shellQuote(arg: string): string {
-  if (arg === "") return "''";
-  // leave plain tokens unquoted so sync builtins (git/cat/ls) still match
-  if (/^[a-zA-Z0-9_./:@%+=,-]+$/.test(arg)) return arg;
-  return `'${arg.replace(/'/g, `'\\''`)}'`;
-}
-
-/** Build a shell command string that preserves argv (spaces/metachars). */
-export function shellCommandFromArgv(command: string, args: string[]): string {
-  if (!args.length) return shellQuote(command);
-  return `${shellQuote(command)} ${args.map(shellQuote).join(" ")}`;
-}
-
-// spawn's `shell` option, as node does it on POSIX: the command and its args
-// joined into one line that `<shell> -c` parses (zx runs every $`...` so)
-function applyShellOption(
-  command: string,
-  args: string[],
-  shell: SpawnConfig["shell"],
-): [string, string[]] {
-  if (!shell) return [command, args];
-  const line = [command, ...args].join(" ");
-  return [typeof shell === "string" ? shell : "/bin/sh", ["-c", line]];
-}
-
-/** Parent env for spawn when options.env is omitted (Node parity). */
-function resolveSpawnEnv(): Record<string, string> {
-  const fromProcess = (globalThis as any).process?.env;
-  if (fromProcess && typeof fromProcess === "object") {
-    return { ...(fromProcess as Record<string, string>) };
-  }
-  if (_shell) {
-    try {
-      return { ..._shell.getEnv() };
-    } catch {
-      /* ignore */
-    }
-  }
-  return {};
-}
 
 /** Package names from install argv, skipping flags and flag-values. */
 export function installPackageNames(args: string[]): string[] {
@@ -1435,10 +1461,13 @@ export async function executeNodeBinary(
   args: string[],
   ctx: ShellContext,
   opts?: {
-    isFork?: boolean;
     execArgv?: string[];
+    /** The name it was started by, if that isn't "node". */
+    argv0?: string;
     /** All of its stdin, when that is a pipe or a file. */
     input?: string;
+    /** Its output is only for those who see it while it runs. */
+    isStreamed?: boolean;
     workerThreadsOverride?: {
       isMainThread: boolean;
       parentPort: unknown;
@@ -1495,6 +1524,10 @@ export async function executeNodeBinary(
   let outputLimitExceeded = false;
 
   const pushOut = (s: string): boolean => {
+    if (opts?.isStreamed) {
+      showOut(s);
+      return true;
+    }
     if (out.length + err.length + s.length > outputLimit) {
       outputLimitExceeded = true;
       out = "";
@@ -1506,6 +1539,10 @@ export async function executeNodeBinary(
     return true;
   };
   const pushErr = (s: string): boolean => {
+    if (opts?.isStreamed) {
+      showErr(s);
+      return true;
+    }
     if (outputLimitExceeded) return false;
     if (out.length + err.length + s.length > outputLimit) {
       outputLimitExceeded = true;
@@ -1560,6 +1597,7 @@ export async function executeNodeBinary(
   const sandbox = new ScriptEngine(_vol, {
     cwd: ctx.cwd,
     env: ctx.env,
+    hasWholeEnv: _place.hasWholeEnv,
     enableSharedArrayBuffer: _sabEnabled,
     // shared per-realm LRU: bounds memory and lets repeat runs reuse transforms
     transformCache: getWorkerTransformCache() as unknown as Map<string, string>,
@@ -1624,50 +1662,87 @@ export async function executeNodeBinary(
     throw new ProcessExitSentinel(c);
   }) as (c?: number) => never;
 
-  proc.argv = ["node", resolved, ...args];
+  proc.argv = [MOCK_PROCESS.EXEC_PATH, ...(isEvalScriptPath(resolved) ? [] : [resolved]), ...args];
+  proc.argv0 = opts?.argv0 ?? "node";
   proc.execArgv = opts?.execArgv?.slice() ?? [];
+  if (_place.pid !== undefined) proc.pid = _place.pid;
+  if (_place.parentPid !== undefined) proc.ppid = _place.parentPid;
 
-  // wire IPC for forked children
-  if (_ipcSendFn) {
-    proc.send = ((msg: unknown, _cb?: (e: Error | null) => void): boolean => {
-      if (_ipcSendFn && proc.connected) {
-        _ipcSendFn(msg);
-        if (typeof _cb === "function") _cb(null);
-        return true;
-      }
-      return false;
-    }) as any;
-    proc.connected = true;
-    proc.disconnect = (() => {
-      if (!proc.connected) return;
-      proc.connected = false;
-      _ipcDisconnectSend?.();
-    }) as () => void;
-
-    // incoming IPC from parent → emit on process (also replays queued messages).
-    // a worker thread's parent messages belong to its parentPort, whose
-    // receiver the worker entry already installed: keep that one.
-    if (!opts?.workerThreadsOverride) {
-      const pendingMessages: unknown[] = [];
-      const flushMessages = () => {
-        if (proc.listenerCount("message") === 0) return;
-        for (const message of pendingMessages.splice(0)) proc.emit("message", message);
-      };
-      // The transport can deliver a parent's first message before the child
-      // has evaluated its entry module. Installing the internal receiver is
-      // not enough: preserve it until user code subscribes, as Node does.
-      proc.on("newListener", (event: unknown) => {
-        if (event === "message") queueMicrotask(flushMessages);
-      });
-      setIPCReceiveHandler((data: unknown) => {
-        pendingMessages.push(data);
-        flushMessages();
-      });
+  // A signal is for the program's listeners. Without any it ends the program,
+  // which then has no 'exit' event.
+  let endedBy: string | undefined;
+  const endBySignal = (signal: string): void => {
+    if (didExit || !endsProcess(signal)) return;
+    didExit = true;
+    code = signalExitCode(signal);
+    endedBy = signal;
+    exitResolve();
+  };
+  const receiveSignal = (signal: string): void => {
+    if (didExit) return;
+    if (signal === "SIGKILL" || proc.listenerCount(signal) === 0) {
+      endBySignal(signal);
+      return;
     }
+    try {
+      proc.emit(signal, signal, signalNumber(signal));
+    } catch (error) {
+      if (!isExitSentinel(error)) throw error;
+    }
+  };
+  proc._signalHook = (signal) => {
+    if (signal !== "SIGKILL" && proc.listenerCount(signal) > 0) {
+      // (they hear it later, as from any other process)
+      _nativeSetTimeout(() => receiveSignal(signal), 0);
+      return;
+    }
+    endBySignal(signal);
+    if (didExit) throw new ProcessExitSentinel(code);
+  };
+  if (!opts?.workerThreadsOverride) {
+    const heard = new Set<string>();
+    proc.on("newListener", (event: unknown) => {
+      if (typeof event !== "string" || !signalNumber(event) || heard.has(event)) return;
+      heard.add(event);
+      _processControl?.listensTo([...heard]);
+    });
+    proc.on("removeListener", (event: unknown) => {
+      if (typeof event !== "string" || !heard.has(event) || proc.listenerCount(event) > 0) return;
+      heard.delete(event);
+      _processControl?.listensTo([...heard]);
+    });
+  }
+  const program: RunningProgram = {
+    listensTo: (signal) => proc.listenerCount(signal) > 0,
+    kill: (signal = "SIGTERM") => {
+      receiveSignal(signal);
+      return true;
+    },
+  };
+  ctx.programs?.add(program);
+
+  // The channel to the process that forked this one keeps it alive while it
+  // listens to it. A thread's messages are for its parentPort instead.
+  const channel = opts?.workerThreadsOverride ? null : _parentChannel;
+  let receiver: IpcReceiver | null = null;
+  if (channel) {
+    let handle: Handle | null = getRegistry().register("IPCChannel", { refed: false });
+    const transport: IpcTransport = {
+      send: channel.transport.send,
+      close() {
+        handle?.close();
+        handle = null;
+        channel.transport.close();
+      },
+      ref: () => void handle?.ref(),
+      unref: () => void handle?.unref(),
+      fd: 3,
+    };
+    receiver = setupParentChannel(proc, transport, channel.serialization);
   }
 
   if (opts?.input !== undefined) {
-    if (opts.input) proc.stdin._feedData(opts.input);
+    if (opts.input) proc.stdin._feedData(textToBytes(opts.input));
     proc.stdin._feedEnd();
   }
 
@@ -1676,11 +1751,11 @@ export async function executeNodeBinary(
   // while this ENB's wait loop may still be running
   const myHaltSignal = getHaltSignal();
   if (myHaltSignal) {
-    // a parent reading this process's output through a pipe: no terminal
-    if (_stdoutIsTTY) {
-      proc.stdout.isTTY = true;
-      proc.stderr.isTTY = true;
-      proc.stdin.isTTY = true;
+    // (one that is a pipe to the parent or a file is no terminal)
+    proc.stdin.isTTY = _isTTY.stdin;
+    proc.stdout.isTTY = _isTTY.stdout;
+    proc.stderr.isTTY = _isTTY.stderr;
+    if (_isTTY.stdout || _isTTY.stderr) {
       // sync terminal dimensions for TUI libraries
       const cols = getTermCols();
       const rows = getTermRows();
@@ -1709,42 +1784,78 @@ export async function executeNodeBinary(
     _activeProcs.add(proc as any);
   }
 
-  // forked children hold an IPCChannel handle until disconnect or exit.
-  // "IPCChannel" matches what real node reports from
-  // process.getActiveResourcesInfo(). like node, the channel only keeps the
-  // child alive while it listens for 'message' or 'disconnect': a child
-  // that never does exits once its own work is done.
-  const isFork = !!opts?.isFork;
-  let ipcHandle: Handle | null = null;
-  if (isFork) {
-    ipcHandle = getRegistry().register("IPCChannel", { refed: false });
-    const isChannelEvent = (evt: unknown) => evt === "message" || evt === "disconnect";
-    // newListener fires before the listener is added
-    proc.on("newListener", (evt: unknown) => {
-      if (isChannelEvent(evt)) ipcHandle?.ref();
-    });
-    proc.on("removeListener", (evt: unknown) => {
-      if (isChannelEvent(evt) && proc.listenerCount("message") + proc.listenerCount("disconnect") === 0) {
-        ipcHandle?.unref();
-      }
-    });
-    const origDisconnect = proc.disconnect;
-    const closeChannel = (notifyParent: boolean) => {
-      if (!proc.connected) return;
-      if (notifyParent) origDisconnect?.call(proc);
-      else proc.connected = false;
-      ipcHandle?.close();
-      ipcHandle = null;
-      queueMicrotask(() => proc.emit("disconnect"));
-    };
-    proc.disconnect = (() => {
-      closeChannel(true);
-    }) as () => void;
-    _ipcDisconnectHandler = () => closeChannel(false);
-    if (_pendingIPCDisconnect) {
-      _pendingIPCDisconnect = false;
-      queueMicrotask(_ipcDisconnectHandler);
+  // avoid duplicate output when same error fires as both 'error' and 'unhandledrejection'
+  const handledErrors = new WeakSet<object>();
+
+  // node ends the process with code 1 on an unhandled rejection or uncaught
+  // exception nobody listens for. keep the one exception proc.exit() already
+  // makes: a live dev server keeps serving and only records the code, so a
+  // plugin's stray rejection doesn't take the preview down.
+  const fatalError = () => {
+    if (getAllServers().size > 0) {
+      if (typeof (proc as any).exitCode !== "number") proc.exitCode = 1;
+      return;
     }
+    if (didExit) return;
+    didExit = true;
+    code = 1;
+    try { proc.emit("exit", 1); } catch { /* ignore */ }
+    exitResolve();
+  };
+
+  const rejHandler = (ev: PromiseRejectionEvent) => {
+    ev.preventDefault();
+    const r = ev.reason;
+    if (isExitSentinel(r)) {
+      return;
+    }
+    // mark as handled so errHandler doesn't double-log
+    if (r != null && typeof r === "object") handledErrors.add(r);
+    try {
+      const hasHandler = proc.listenerCount
+        ? proc.listenerCount("unhandledRejection") > 0
+        : false;
+      proc.emit("unhandledRejection", r, ev.promise);
+      if (hasHandler) return;
+    } catch { /* ignore */ }
+    pushErr(formatUnhandledRejection(r));
+    fatalError();
+  };
+  const errHandler = (ev: ErrorEvent) => {
+    ev.preventDefault();
+    const e = ev.error ?? new Error(ev.message || "Unknown error");
+    if (isExitSentinel(e)) {
+      return;
+    }
+    // same error may fire on both unhandledrejection and error, dedupe.
+    if (e != null && typeof e === "object" && handledErrors.has(e)) return;
+    if (e != null && typeof e === "object") handledErrors.add(e);
+    // webpack and friends register uncaughtException handlers for graceful recovery
+    try {
+      const hasUncaught = proc.listenerCount
+        ? proc.listenerCount("uncaughtException") > 0
+        : false;
+      proc.emit("uncaughtException", e);
+      if (hasUncaught) return;
+    } catch { /* ignore */ }
+    // if there's an unhandledRejection listener, it'll handle this, don't double-log
+    try {
+      const hasRej = proc.listenerCount
+        ? proc.listenerCount("unhandledRejection") > 0
+        : false;
+      if (hasRej) return;
+    } catch { /* ignore */ }
+    pushErr(formatUncaught(e));
+    fatalError();
+  };
+  // browser and Worker globalThis has addEventListener, node-test doesn't.
+  // (from the start: what the program throws in its first callbacks counts too)
+  const hasGlobalEvents = typeof (globalThis as any).addEventListener === "function";
+  if (hasGlobalEvents) {
+    // (stays: an async function that called process.exit() rejects afterwards)
+    (globalThis as any).addEventListener("unhandledrejection", ignoreExitRejection);
+    (globalThis as any).addEventListener("unhandledrejection", rejHandler);
+    (globalThis as any).addEventListener("error", errHandler);
   }
 
   let tlaSettled = false;
@@ -1755,7 +1866,7 @@ export async function executeNodeBinary(
   sandbox
     .runFileTLA(
       resolved,
-      isEvalScriptPath(resolved) ? { resolveDir: ctx.cwd, sourceName: "[eval]" } : undefined,
+      isEvalScriptPath(resolved) ? { resolveDir: ctx.cwd, sourceName: "[eval]", hasBuiltins: true } : undefined,
     )
     .catch((e) => {
       if (isExitSentinel(e)) {
@@ -1771,15 +1882,23 @@ export async function executeNodeBinary(
       tlaSettled = true;
       tlaResolve();
     });
+  // (what the parent has done already comes now: the program had to run first, to listen to it)
+  if (receiver && !didExit) setParentReceiver(receiver);
 
   const cleanup = () => {
+    ctx.programs?.delete(program);
+    if (channel) setParentReceiver(null);
     if (savedProcess) (globalThis as any).process = savedProcess;
+    if (hasGlobalEvents) {
+      (globalThis as any).removeEventListener("unhandledrejection", rejHandler);
+      (globalThis as any).removeEventListener("error", errHandler);
+    }
   };
 
   // process.exit() called synchronously -- bail
   if (didExit) {
     cleanup();
-    return { stdout: outputLimitExceeded ? "" : out, stderr: err, exitCode: outputLimitExceeded ? 1 : code };
+    return { stdout: outputLimitExceeded ? "" : out, stderr: err, exitCode: outputLimitExceeded ? 1 : code, signal: endedBy };
   }
 
   // yield once before the first wait-loop decision. crossing a macrotask
@@ -1860,79 +1979,6 @@ export async function executeNodeBinary(
     }
     // a beforeExit handler revived the loop, fall through to the wait loop
     if (shouldStayAlive()) beforeExitEmitted = false;
-  }
-
-  // avoid duplicate output when same error fires as both 'error' and 'unhandledrejection'
-  const handledErrors = new WeakSet<object>();
-
-  // node ends the process with code 1 on an unhandled rejection or uncaught
-  // exception nobody listens for. keep the one exception proc.exit() already
-  // makes: a live dev server keeps serving and only records the code, so a
-  // plugin's stray rejection doesn't take the preview down.
-  const fatalError = () => {
-    if (getAllServers().size > 0) {
-      if (typeof (proc as any).exitCode !== "number") proc.exitCode = 1;
-      return;
-    }
-    if (didExit) return;
-    didExit = true;
-    code = 1;
-    try { proc.emit("exit", 1); } catch { /* ignore */ }
-    exitResolve();
-  };
-
-  const rejHandler = (ev: PromiseRejectionEvent) => {
-    ev.preventDefault();
-    const r = ev.reason;
-    if (isExitSentinel(r)) {
-      return;
-    }
-    // mark as handled so errHandler doesn't double-log
-    if (r != null && typeof r === "object") handledErrors.add(r);
-    try {
-      const hasHandler = proc.listenerCount
-        ? proc.listenerCount("unhandledRejection") > 0
-        : false;
-      proc.emit("unhandledRejection", r, ev.promise);
-      if (hasHandler) return;
-    } catch { /* ignore */ }
-    pushErr(formatUnhandledRejection(r));
-    fatalError();
-  };
-  const errHandler = (ev: ErrorEvent) => {
-    ev.preventDefault();
-    const e = ev.error ?? new Error(ev.message || "Unknown error");
-    if (isExitSentinel(e)) {
-      return;
-    }
-    // same error may fire on both unhandledrejection and error, dedupe.
-    if (e != null && typeof e === "object" && handledErrors.has(e)) return;
-    if (e != null && typeof e === "object") handledErrors.add(e);
-    // webpack and friends register uncaughtException handlers for graceful recovery
-    try {
-      const hasUncaught = proc.listenerCount
-        ? proc.listenerCount("uncaughtException") > 0
-        : false;
-      proc.emit("uncaughtException", e);
-      if (hasUncaught) return;
-    } catch { /* ignore */ }
-    // if there's an unhandledRejection listener, it'll handle this, don't double-log
-    try {
-      const hasRej = proc.listenerCount
-        ? proc.listenerCount("unhandledRejection") > 0
-        : false;
-      if (hasRej) return;
-    } catch { /* ignore */ }
-    pushErr(formatUncaught(e));
-    fatalError();
-  };
-  // browser and Worker globalThis has addEventListener, node-test doesn't.
-  const hasGlobalEvents = typeof (globalThis as any).addEventListener === "function";
-  if (hasGlobalEvents) {
-    // (stays: an async function that called process.exit() rejects afterwards)
-    (globalThis as any).addEventListener("unhandledrejection", ignoreExitRejection);
-    (globalThis as any).addEventListener("unhandledrejection", rejHandler);
-    (globalThis as any).addEventListener("error", errHandler);
   }
 
   try {
@@ -2018,15 +2064,12 @@ export async function executeNodeBinary(
       stdout: outputLimitExceeded ? "" : out,
       stderr: err,
       exitCode: executionSignal.aborted ? 130 : outputLimitExceeded ? 1 : finalCode,
+      signal: endedBy,
     };
   } finally {
     cleanup();
     // defuse proc.exit so floating promises don't throw unhandled rejections
     proc.exit = (() => {}) as unknown as (c?: number) => never;
-    if (hasGlobalEvents) {
-      (globalThis as any).removeEventListener("unhandledrejection", rejHandler);
-      (globalThis as any).removeEventListener("error", errHandler);
-    }
     _liveStdin = prevLiveStdin;
     const ctxRestore = getActiveContext();
     if (ctxRestore) ctxRestore.liveStdin = prevLiveStdin;
@@ -2220,1096 +2263,32 @@ function findBinary(
   return null;
 }
 
-export interface RunOptions {
-  cwd?: string;
-  env?: Record<string, string>;
-  encoding?: BufferEncoding | "buffer";
-  timeout?: number;
-  maxBuffer?: number;
-  shell?: string | boolean;
-  /** execSync / execFileSync only */
-  stdio?: "pipe" | "inherit" | "ignore" | Array<"pipe" | "inherit" | "ignore">;
+// What programs get
+
+setProcessHost(host);
+
+/** `process.kill` for other processes: null if there is no such process. */
+function killProcess(pid: number, signal: string | 0): boolean | null {
+  // (this doesn't count as child.kill())
+  const child: any = pid > 0 && findChild(pid);
+  if (child) return child._handle?.kill(signal) === null;
+  return _processControl ? _processControl.kill(pid, signal) : null;
 }
+setProcessKillRouter(killProcess);
 
-export type RunCallback = (
-  err: Error | null,
-  stdout: string | Buffer,
-  stderr: string | Buffer,
-) => void;
-
-export interface SpawnConfig {
-  cwd?: string;
-  env?: Record<string, string>;
-  shell?: boolean | string;
-  stdio?: "pipe" | "inherit" | "ignore" | Array<"pipe" | "inherit" | "ignore">;
-}
-
-export function exec(
-  command: string,
-  optsOrCb?: RunOptions | RunCallback,
-  cb?: RunCallback,
-): ShellProcess {
-  let options: RunOptions = {};
-  let done: RunCallback | undefined;
-  if (typeof optsOrCb === "function") {
-    done = optsOrCb;
-  } else if (optsOrCb) {
-    options = optsOrCb;
-    done = cb;
-  }
-
-  const child = new ShellProcess();
-
-  if (!_shell) {
-    const e = new Error("[Nodepod] exec requires shell. Call initShellExec() first.");
-    setTimeout(() => {
-      child.emit("error", e);
-      if (done) done(e, "", "");
-    }, 0);
-    return child;
-  }
-
-  const cwd = options.cwd ?? getShellCwd();
-  const env = (options.env as Record<string, string>) ?? undefined;
-
-  // run inline via NodepodShell -- only fork() gets a dedicated worker. A
-  // ChildProcess handle keeps the process alive until the callback has run,
-  // as in Node; without it a command that waits on I/O lost its callback.
-  const handle = getRegistry().register("ChildProcess");
-  let stdout = "";
-  let stderr = "";
-  child.once("close", (exitCode: number) => {
-    const error = exitCode === 0 ? null : Object.assign(new Error(`Command failed: ${command}`), { code: exitCode });
-    done?.(error, stdout, stderr);
-  });
-  _shell.execApart(command, {
-    cwd,
-    env,
-    onStdout: (text) => {
-      stdout += text;
-      child.stdout?.push(Buffer.from(text));
-    },
-    onStderr: (text) => {
-      stderr += text;
-      child.stderr?.push(Buffer.from(text));
-    },
-  }).then(
-    (result) => endChild(child, result.exitCode, handle),
-    (e) => {
-      handle.close();
-      child.emit("error", e instanceof Error ? e : new Error(String(e)));
-      if (done) done(e instanceof Error ? e : new Error(String(e)), "", "");
-    },
-  );
-
-  return child;
-}
-
-// node's execSync/execFileSync capture stdout and pass stderr through to
-// the parent. stdin stays shared with the terminal here: a piped stdin that
-// is never written would leave a child reading it waiting forever
-function execSyncStdio(stdio: unknown): Array<"pipe" | "inherit" | "ignore"> {
-  return stdio == null ? ["inherit", "pipe", "inherit"] : normalizeStdio(stdio as SpawnConfig["stdio"]);
-}
-
-function throwExecSyncFailed(cmd: string, status: number, stdout: string, stderr = ""): never {
-  const output = stderr || stdout;
-  const err: any = new Error(`Command failed: ${cmd}${output && "\n" + output}`);
-  err.status = status;
-  err.stderr = Buffer.from(stderr);
-  err.stdout = Buffer.from(stdout);
-  err.output = [null, err.stdout, err.stderr];
-  throw err;
-}
-
-export function execSync(cmd: string, opts?: RunOptions): string | Buffer {
-  const trimmed = cmd.trim();
-  const encoding = opts?.encoding;
-
-  // fast path: trivially synchronous commands (version checks, echo, pwd)
-  const result = handleSyncCommand(trimmed, opts);
-  if (result !== null) {
-    if (result.status !== 0) {
-      throwExecSyncFailed(trimmed, result.status, result.stdout, result.stderr ?? "");
-    }
-    if (encoding === "buffer") return Buffer.from(result.stdout);
-    return result.stdout;
-  }
-
-  // true blocking path via Atomics.wait()
-  if (!_syncChannel) {
-    throw new Error(
-      "[Nodepod] execSync needs SharedArrayBuffer + SyncChannel. " +
-      "enable COOP/COEP headers, or drop `enableSharedArrayBuffer: false` from NodepodOptions.",
-    );
-  }
-
-  const slot = _syncChannel.allocateSlot();
-  const cwd = opts?.cwd ?? (globalThis as any).process?.cwd?.() ?? "/";
-  const env = (opts?.env as Record<string, string>) ?? {};
-
-  // (the child may read what this process is still writing)
-  _vol?.settleWrites();
-  (self as any).postMessage({
-    type: "spawn-sync",
-    requestId: _nextSyncRequestId++,
-    command: trimmed.split(/\s+/)[0],
-    args: trimmed.split(/\s+/).slice(1),
-    cwd,
-    env,
-    syncSlot: slot,
-    shellCommand: trimmed,
-    stdio: execSyncStdio(opts?.stdio),
-  });
-
-  // blocks until main thread spawns child and child completes
-  const { exitCode, stdout, stderr } = _syncChannel.waitForResult(
-    slot,
-    120_000,
-    () => requestMoreSyncOutput(slot),
-  );
-
-  if (exitCode !== 0) throwExecSyncFailed(trimmed, exitCode, stdout, stderr);
-
-  if (encoding === "buffer") return Buffer.from(stdout);
-  return stdout;
-}
-
-let _nextSyncRequestId = 1;
-
-// a sync result bigger than one slot arrives in chunks; ask for the next one
-function requestMoreSyncOutput(syncSlot: number): void {
-  (self as any).postMessage({ type: "sync-more", syncSlot });
-}
-
-const KNOWN_BINS: Record<string, string> = {
-  node: "/usr/local/bin/node",
-  npm: "/usr/local/bin/npm",
-  npx: "/usr/local/bin/npx",
-  pnpm: "/usr/local/bin/pnpm",
-  yarn: "/usr/local/bin/yarn",
-  bun: "/usr/local/bin/bun",
-  bunx: "/usr/local/bin/bunx",
-  git: "/usr/bin/git",
-};
-
-/**
- * TypeScript 7's `tsc.js` is a launcher for a platform-native compiler. A
- * browser Nodepod process cannot execute that binary, so make the limitation
- * explicit instead of surfacing a misleading generic 127 / not-found error.
- */
-export function getUnsupportedNativeExecutableMessage(
-  command: string,
-): string | null {
-  const normalized = command.replace(/\\/g, "/");
-  const isTypeScriptNativeCompiler =
-    /\/node_modules\/typescript\/(?:lib\/)?tsc(?:\.exe)?$/i.test(normalized) ||
-    /\/node_modules\/@typescript\/typescript-[^/]+\/(?:bin|lib)\/tsc(?:\.exe)?$/i.test(
-      normalized,
-    );
-  if (!isTypeScriptNativeCompiler) return null;
-  return (
-    "[Nodepod] TypeScript 7+ requires a native compiler executable that " +
-    "cannot run in the browser. Pin `typescript` to 5.9.x (or use an " +
-    "explicitly browser-compatible compiler); Nodepod does not rewrite " +
-    "package versions automatically."
-  );
-}
-
-function isBinaryAvailable(name: string): string | null {
-  if (KNOWN_BINS[name]) return KNOWN_BINS[name];
-  if (_vol) {
-    const binPath = `/node_modules/.bin/${name}`;
-    if (_vol.existsSync(binPath)) return binPath;
-  }
-  return null;
-}
-
-function _findGitDir(cwd: string): { gitDir: string; workDir: string } | null {
-  if (!_vol) return null;
-  let dir = cwd;
-  while (true) {
-    const gitPath = dir + "/.git";
-    try { if (_vol.existsSync(gitPath)) return { gitDir: gitPath, workDir: dir }; } catch { /* */ }
-    const parent = dir.substring(0, dir.lastIndexOf("/")) || "/";
-    if (parent === dir) break;
-    dir = parent;
-  }
-  try { if (_vol.existsSync("/.git")) return { gitDir: "/.git", workDir: "/" }; } catch { /* */ }
-  return null;
-}
-
-function _readHeadBranch(gitDir: string): string {
-  try {
-    const head = (_vol!.readFileSync(gitDir + "/HEAD", "utf8" as any) as string).trim();
-    if (head.startsWith("ref: refs/heads/")) return head.slice(16);
-    return head.slice(0, 7);
-  } catch { return "main"; }
-}
-
-function _resolveHeadHash(gitDir: string): string | null {
-  try {
-    const head = (_vol!.readFileSync(gitDir + "/HEAD", "utf8" as any) as string).trim();
-    if (head.startsWith("ref: ")) {
-      const refPath = gitDir + "/" + head.slice(5);
-      return (_vol!.readFileSync(refPath, "utf8" as any) as string).trim();
-    }
-    return head;
-  } catch { return null; }
-}
-
-function _readGitConfigKey(gitDir: string, key: string): string | null {
-  try {
-    const config = _vol!.readFileSync(gitDir + "/config", "utf8" as any) as string;
-    const parts = key.split(".");
-    let sectionName: string, subSection: string | null = null, propName: string;
-    if (parts.length === 3) { sectionName = parts[0]; subSection = parts[1]; propName = parts[2]; }
-    else if (parts.length === 2) { sectionName = parts[0]; propName = parts[1]; }
-    else return null;
-    const lines = config.split("\n");
-    let inSection = false;
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (trimmed.startsWith("[")) {
-        inSection = subSection
-          ? trimmed === `[${sectionName} "${subSection}"]`
-          : trimmed === `[${sectionName}]`;
-        continue;
-      }
-      if (inSection) {
-        const m = trimmed.match(/^(\w+)\s*=\s*(.*)$/);
-        if (m && m[1] === propName) return m[2].trim();
-      }
-    }
-  } catch { /* */ }
-  return null;
-}
-
-interface SyncCommandResult {
-  stdout: string;
-  status: number;
-  stderr?: string;
-}
-
-function syncOk(stdout: string): SyncCommandResult {
-  return { stdout, status: 0 };
-}
-
-function syncFail(stderr: string, status = 1): SyncCommandResult {
-  return { stdout: "", status, stderr };
-}
-
-function handleSyncCommand(cmd: string, opts?: RunOptions): SyncCommandResult | null {
-  const firstToken = cmd.trim().split(/\s+/, 1)[0]?.replace(/^['"]|['"]$/g, "");
-  const unsupportedNativeMessage = firstToken
-    ? getUnsupportedNativeExecutableMessage(firstToken)
-    : null;
-  if (unsupportedNativeMessage) {
-    return syncFail(`${unsupportedNativeMessage}\n`, 127);
-  }
-
-  if (/^node\s+(--version|-v)\s*$/.test(cmd)) return syncOk(VERSIONS.NODE + "\n");
-  if (/^npm\s+(--version|-v)\s*$/.test(cmd)) return syncOk(VERSIONS.NPM + "\n");
-  if (/^pnpm\s+(--version|-v)\s*$/.test(cmd)) return syncOk(VERSIONS.PNPM + "\n");
-  if (/^yarn\s+(--version|-v)\s*$/.test(cmd)) return syncOk(VERSIONS.YARN + "\n");
-  if (/^bun\s+(--version|-v)\s*$/.test(cmd)) return syncOk(VERSIONS.BUN + "\n");
-
-  // which / command -v
-  const whichMatch = cmd.match(/^(?:which|command\s+-v)\s+(\S+)\s*$/);
-  if (whichMatch) {
-    const binName = whichMatch[1];
-    const binPath = isBinaryAvailable(binName);
-    if (binPath) return syncOk(binPath + "\n");
-    return syncFail(`/bin/sh: 1: ${binName}: not found\n`, 127);
-  }
-
-  // <binary> --version / -v
-  const versionMatch = cmd.match(/^(\S+)\s+(--version|-v)\s*$/);
-  if (versionMatch) {
-    const binName = versionMatch[1];
-    if (
-      binName === "node" ||
-      binName === "npm" ||
-      binName === "pnpm" ||
-      binName === "yarn" ||
-      binName === "bun"
-    )
-      return null; // handled above
-    if (!isBinaryAvailable(binName)) return syncFail(`/bin/sh: 1: ${binName}: not found\n`, 127);
-    // known binary but no version handler -- fall through to async
-  }
-
-  // registry queries (Next.js uses this to find npm registry)
-  if (/^(?:npm|yarn|pnpm)\s+config\s+get\s+registry\s*$/.test(cmd)) {
-    return syncOk(NPM_REGISTRY_URL_SLASH.replace(/\/$/, "") + "\n");
-  }
-
-  const echoMatch = cmd.match(/^echo\s+["']?(.*?)["']?\s*$/);
-  if (echoMatch) return syncOk(echoMatch[1] + "\n");
-  if (/^uname\s+-s\s*$/.test(cmd)) return syncOk("Linux\n");
-  if (/^uname\s+-m\s*$/.test(cmd)) return syncOk("x86_64\n");
-  if (/^uname\s+-a\s*$/.test(cmd))
-    return syncOk("Linux nodepod 5.10.0 #1 SMP x86_64 GNU/Linux\n");
-  // git fast-path for sync commands
-  if (/^git\s+(--version|-v)\s*$/.test(cmd) || cmd === "git --version") {
-    return syncOk("git version " + VERSIONS.GIT + "\n");
-  }
-  if (_vol) {
-    const gitRevParseMatch = cmd.match(/^git\s+rev-parse\s+(.+)$/);
-    if (gitRevParseMatch) {
-      const gitArgs = gitRevParseMatch[1].trim();
-      const cwd = opts?.cwd || "/";
-      const gd = _findGitDir(cwd);
-      if (gitArgs === "--show-toplevel") return syncOk(gd ? gd.workDir + "\n" : "");
-      if (gitArgs === "--is-inside-work-tree") return syncOk(gd ? "true\n" : "false\n");
-      if (gitArgs === "--git-dir") return syncOk(gd ? ".git\n" : "");
-      if (gitArgs === "--is-bare-repository") return syncOk("false\n");
-      if (gitArgs === "--abbrev-ref HEAD" && gd) return syncOk(_readHeadBranch(gd.gitDir) + "\n");
-      if ((gitArgs === "HEAD" || gitArgs === "--verify HEAD") && gd) {
-        const h = _resolveHeadHash(gd.gitDir);
-        return syncOk(h ? h + "\n" : "");
-      }
-      if (gitArgs === "--short HEAD" && gd) {
-        const h = _resolveHeadHash(gd.gitDir);
-        return syncOk(h ? h.slice(0, 7) + "\n" : "");
-      }
-    }
-    if (/^git\s+branch\s+--show-current\s*$/.test(cmd)) {
-      const cwd = opts?.cwd || "/";
-      const gd = _findGitDir(cwd);
-      if (gd) return syncOk(_readHeadBranch(gd.gitDir) + "\n");
-    }
-    const gitConfigGetMatch = cmd.match(/^git\s+config\s+(?:--get\s+)?(\S+)\s*$/);
-    if (gitConfigGetMatch) {
-      const cwd = opts?.cwd || "/";
-      const gd = _findGitDir(cwd);
-      if (gd) {
-        const val = _readGitConfigKey(gd.gitDir, gitConfigGetMatch[1]);
-        return syncOk(val !== null ? val + "\n" : "");
-      }
-      return syncOk("");
-    }
-  }
-  // catch-all for unmatched sync git — fail instead of empty success
-  if (/^git\s/.test(cmd)) {
-    const sub = cmd.replace(/^git\s+/, "").split(/\s+/)[0] || "";
-    return syncFail(`fatal: '${sub}' is not a sync-supported git command in Nodepod\n`, 1);
-  }
-  if (cmd === "true" || cmd === ":") return syncOk("");
-  if (cmd === "pwd") return syncOk((opts?.cwd || "/") + "\n");
-  if (cmd.startsWith("cat ") && _vol) {
-    const path = cmd.slice(4).trim().replace(/['"]/g, "");
-    try {
-      return syncOk(_vol.readFileSync(path, "utf8" as any));
-    } catch {
-      return syncFail(`cat: ${path}: No such file or directory\n`, 1);
-    }
-  }
-  if ((cmd === "ls" || cmd.startsWith("ls ")) && _vol) {
-    const dir =
-      cmd === "ls"
-        ? opts?.cwd || "/"
-        : cmd.slice(3).trim().replace(/['"]/g, "");
-    try {
-      return syncOk(_vol.readdirSync(dir).join("\n") + "\n");
-    } catch {
-      return syncFail(`ls: cannot access '${dir}': No such file or directory\n`, 1);
-    }
-  }
-  const testMatch = cmd.match(
-    /^(?:test|\[)\s+(-[fd])\s+["']?(.*?)["']?\s*\]?\s*$/,
-  );
-  if (testMatch && _vol) {
-    const flag = testMatch[1];
-    const path = testMatch[2];
-    try {
-      const st = _vol.statSync(path);
-      if (flag === "-f" && st.isFile()) return syncOk("");
-      if (flag === "-d" && st.isDirectory()) return syncOk("");
-    } catch {
-      /* */
-    }
-    return syncFail("", 1);
-  }
-  return null;
-}
-
-// stdio normalizer. accepts:
-//   'pipe'|'inherit'|'ignore'     expanded to [same, same, same]
-//   ['pipe','inherit','ignore']   kept as-is, padded to 3
-//   undefined                     'pipe' (node's default for spawn)
-function normalizeStdio(
-  stdio: SpawnConfig["stdio"] | undefined,
-): ["pipe" | "inherit" | "ignore", "pipe" | "inherit" | "ignore", "pipe" | "inherit" | "ignore"] {
-  const norm = (v: unknown): "pipe" | "inherit" | "ignore" => {
-    if (v === "inherit" || v === "ignore" || v === "pipe") return v;
-    // streams, fds, null/undefined: treat as pipe
-    return "pipe";
-  };
-  if (stdio == null) return ["pipe", "pipe", "pipe"];
-  if (typeof stdio === "string") {
-    const v = norm(stdio);
-    return [v, v, v];
-  }
-  if (Array.isArray(stdio)) {
-    return [norm(stdio[0]), norm(stdio[1]), norm(stdio[2])];
-  }
-  return ["pipe", "pipe", "pipe"];
-}
-
-export function spawn(
-  command: string,
-  argsOrOpts?: string[] | SpawnConfig,
-  opts?: SpawnConfig,
-): ShellProcess {
-  let spawnArgs: string[] = [];
-  let cfg: SpawnConfig = {};
-  if (Array.isArray(argsOrOpts)) {
-    spawnArgs = argsOrOpts;
-    cfg = opts ?? {};
-  } else if (argsOrOpts) cfg = argsOrOpts;
-  [command, spawnArgs] = applyShellOption(command, spawnArgs, cfg.shell);
-
-  const child = new ShellProcess();
-  const unsupportedNativeMessage = getUnsupportedNativeExecutableMessage(command);
-  if (unsupportedNativeMessage) {
-    queueMicrotask(() => {
-      child.emit("spawn");
-      child.stderr?.push(Buffer.from(`${unsupportedNativeMessage}\n`));
-      endChild(child, 127);
-    });
-    return child;
-  }
-
-  // normalize stdio, node parity: 'pipe' default, 'inherit' to share parent
-  // streams, 'ignore' to drop. The spawn request carries all three: the main
-  // thread forwards stdin and gives stdout a terminal only where inherited.
-  // stdout/stderr inherit also works through the streaming
-  // onStdout/onStderr callbacks, which route to getStdoutSink/getStderrSink.
-  const stdioArr = normalizeStdio(cfg.stdio);
-  const stdoutInherit = stdioArr[1] === "inherit";
-  const stderrInherit = stdioArr[2] === "inherit";
-
-  // spawn gets a dedicated worker (streaming output, long-lived). exec runs
-  // inline since it collects all output at the end.
-  if (_spawnChildFn) {
-    const cwd = cfg.cwd ?? getShellCwd();
-    // omitted env inherits parent (Node); explicit {} stays empty
-    const env =
-      cfg.env !== undefined
-        ? (cfg.env as Record<string, string>)
-        : resolveSpawnEnv();
-
-    // keep parent alive while child is running. stash the Handle on the
-    // ShellProcess so its .ref()/.unref() can forward to it.
-    const childHandle = getRegistry().register("ChildProcess");
-    (child as any)._elHandle = childHandle;
-
-    // builtins like ls don't stream, so track whether callbacks actually fired
-    let stdoutStreamed = false;
-    let stderrStreamed = false;
-
-    const operation = _spawnChildFn(command, spawnArgs, {
-      cwd,
-      env,
-      // per stream: the child gets a terminal only where it inherits one
-      stdio: stdioArr,
-      onStdout: (data: string) => {
-        stdoutStreamed = true;
-        // pipe: buffer for parent to read via child.stdout.on('data')
-        // ignore: drop entirely
-        if (stdioArr[1] === "pipe") child.stdout?.push(Buffer.from(data));
-        // inherit: also route through parent's stdout sink (terminal).
-        // we always route to the terminal sink for compatibility, this is
-        // what pre-stdio-normalization behavior did.
-        if (stdoutInherit) {
-          const sink = getStdoutSink();
-          if (sink) sink(data);
-        }
-      },
-      onStderr: (data: string) => {
-        stderrStreamed = true;
-        if (stdioArr[2] === "pipe") child.stderr?.push(Buffer.from(data));
-        if (stderrInherit) {
-          const sink = getStderrSink();
-          if (sink) sink(data);
-        }
-      },
-    });
-    child.kill = (signal = "SIGTERM") => {
-      if (child.exitCode !== null || child.killed) return false;
-      child.killed = true;
-      child.signalCode = signal;
-      return operation.kill?.(signal) ?? false;
-    };
-    operation.then(({ pid, exitCode, stdout, stderr }) => {
-      child.pid = pid;
-      // For commands that don't stream (builtins), push the buffered output,
-      // and show it where it is inherited (tsx --version runs node --version)
-      if (!stdoutStreamed && stdout) {
-        child.stdout?.push(Buffer.from(stdout));
-        if (stdoutInherit) getStdoutSink()?.(stdout);
-      }
-      if (!stderrStreamed && stderr) {
-        child.stderr?.push(Buffer.from(stderr));
-        if (stderrInherit) getStderrSink()?.(stderr);
-      }
-      endChild(child, exitCode, childHandle);
-    }).catch((e) => {
-      childHandle.close();
-      child.emit("error", e instanceof Error ? e : new Error(String(e)));
-    });
-  } else if (_shell) {
-    // without process workers: in this shell
-    const cwd = cfg.cwd ?? getShellCwd();
-    const env =
-      cfg.env !== undefined
-        ? (cfg.env as Record<string, string>)
-        : resolveSpawnEnv();
-    const fullCmd = shellCommandFromArgv(command, spawnArgs);
-
-    const stdio = normalizeStdio(cfg.stdio);
-    _shell.execApart(fullCmd, {
-      cwd,
-      env,
-      onStdout: (text) => {
-        child.stdout?.push(Buffer.from(text));
-        if (stdio[1] === "inherit") getStdoutSink()?.(text);
-      },
-      onStderr: (text) => {
-        child.stderr?.push(Buffer.from(text));
-        if (stdio[2] === "inherit") getStderrSink()?.(text);
-      },
-    }).then(
-      ({ exitCode }) => endChild(child, exitCode),
-      (e) => {
-        child.emit("error", e instanceof Error ? e : new Error(String(e)));
-      },
-    );
-  } else {
-    setTimeout(() => {
-      child.emit("error", new Error("[Nodepod] spawn requires shell or worker mode."));
-    }, 0);
-  }
-
-  // real Node emits this on next tick so listeners can attach first
-  queueMicrotask(() => child.emit("spawn"));
-
-  return child;
-}
-
-export function spawnSync(
-  cmd: string,
-  args?: string[] | SpawnConfig,
-  opts?: SpawnConfig,
-): {
-  stdout: Buffer;
-  stderr: Buffer;
-  status: number;
-  signal: null;
-  pid: number;
-  output: [null, Buffer, Buffer];
-  error?: Error;
-} {
-  let spawnArgs: string[] = [];
-  let cfg: SpawnConfig = {};
-  if (Array.isArray(args)) {
-    spawnArgs = args;
-    cfg = opts ?? {};
-  } else if (args) {
-    cfg = args;
-  }
-
-  // Keep argv intact for sync builtins and the Atomics path — never join/split
-  // on whitespace (that destroys args that contain spaces). With `shell` the
-  // joined line is what the shell parses (node), so it goes as is.
-  const shellCommand = cfg.shell
-    ? [cmd, ...spawnArgs].join(" ")
-    : shellCommandFromArgv(cmd, spawnArgs);
-  const syncResult = handleSyncCommand(shellCommand, {
-    cwd: cfg.cwd,
-    env: cfg.env,
-  });
-
-  if (syncResult !== null) {
-    const stdout = Buffer.from(syncResult.stdout);
-    const stderr = Buffer.from(syncResult.stderr ?? "");
-    // inherited streams are the parent's, as on the Atomics path: without
-    // this, e.g. the TypeScript 7 native-compiler notice never shows
-    const stdio = normalizeStdio(cfg.stdio);
-    if (stdio[1] === "inherit" && syncResult.stdout) getStdoutSink()?.(syncResult.stdout);
-    if (stdio[2] === "inherit" && syncResult.stderr) getStderrSink()?.(syncResult.stderr);
-    return {
-      stdout,
-      stderr,
-      status: syncResult.status,
-      signal: null,
-      pid: MOCK_PID.BASE + Math.floor(Math.random() * MOCK_PID.RANGE),
-      output: [null, stdout, stderr],
-    };
-  }
-
-  // true blocking path via Atomics.wait()
-  if (!_syncChannel) {
-    throw new Error(
-      "[Nodepod] spawnSync needs SharedArrayBuffer + SyncChannel. " +
-      "enable COOP/COEP headers, or drop `enableSharedArrayBuffer: false` from NodepodOptions.",
-    );
-  }
-
-  const slot = _syncChannel.allocateSlot();
-  const cwd = cfg.cwd ?? (globalThis as any).process?.cwd?.() ?? "/";
-  const env =
-    cfg.env !== undefined
-      ? (cfg.env as Record<string, string>)
-      : resolveSpawnEnv();
-  // carry stdio to the main thread so it knows whether terminal stdin should
-  // be forwarded to the child (inherit) vs ignored (pipe). see the spawn-sync
-  // handler in process-manager.ts.
-  const stdioArr = normalizeStdio(cfg.stdio);
-
-  _vol?.settleWrites();
-  (self as any).postMessage({
-    type: "spawn-sync",
-    requestId: _nextSyncRequestId++,
-    command: cmd,
-    args: spawnArgs,
-    cwd,
-    env,
-    syncSlot: slot,
-    shellCommand,
-    stdio: stdioArr,
-  });
-
-  // blocks until main thread spawns child and child completes
-  try {
-    const { exitCode, stdout: stdoutStr, stderr: stderrStr } = _syncChannel.waitForResult(
-      slot,
-      120_000,
-      () => requestMoreSyncOutput(slot),
-    );
-    const stdout = Buffer.from(stdoutStr);
-    const stderr = Buffer.from(stderrStr);
-    return {
-      stdout,
-      stderr,
-      status: exitCode,
-      signal: null,
-      pid: MOCK_PID.BASE + Math.floor(Math.random() * MOCK_PID.RANGE),
-      output: [null, stdout, stderr],
-    };
-  } catch (e: any) {
-    const stdout = Buffer.from(e?.stdout ?? "");
-    const stderr = Buffer.from(e?.stderr || e?.message || "");
-    return {
-      stdout,
-      stderr,
-      status: e?.status ?? 1,
-      signal: null,
-      pid: MOCK_PID.BASE + Math.floor(Math.random() * MOCK_PID.RANGE),
-      output: [null, stdout, stderr],
-      error: e instanceof Error ? e : new Error(String(e)),
-    };
-  }
-}
-
-export function execFileSync(
-  file: string,
-  args?: string[],
-  opts?: RunOptions,
-): string | Buffer {
-  const fileArgs = args ?? [];
-  const encoding = opts?.encoding;
-  const result = spawnSync(file, fileArgs, {
-    cwd: opts?.cwd,
-    env: opts?.env as Record<string, string> | undefined,
-    stdio: execSyncStdio(opts?.stdio) as SpawnConfig["stdio"],
-  });
-  if (result.status !== 0 || result.error) {
-    throwExecSyncFailed(
-      shellCommandFromArgv(file, fileArgs),
-      result.status ?? 1,
-      result.stdout?.toString() ?? "",
-      result.stderr?.toString() ?? "",
-    );
-  }
-  if (encoding === "buffer") return result.stdout;
-  return result.stdout.toString(encoding as BufferEncoding | undefined);
-}
-
-export function execFile(
-  file: string,
-  argsOrOpts?: string[] | RunOptions | RunCallback,
-  optsOrCb?: RunOptions | RunCallback,
-  cb?: RunCallback,
-): ShellProcess {
-  let fileArgs: string[] = [];
-  let options: RunOptions = {};
-  let done: RunCallback | undefined;
-
-  if (Array.isArray(argsOrOpts)) {
-    fileArgs = argsOrOpts;
-    if (typeof optsOrCb === "function") done = optsOrCb;
-    else if (optsOrCb) {
-      options = optsOrCb;
-      done = cb;
-    }
-  } else if (typeof argsOrOpts === "function") {
-    done = argsOrOpts;
-  } else if (argsOrOpts) {
-    options = argsOrOpts;
-    done = optsOrCb as RunCallback;
-  }
-
-  // Node execFile does not use a shell — keep argv intact via spawn.
-  const child = spawn(file, fileArgs, {
-    cwd: options.cwd,
-    env: options.env as Record<string, string> | undefined,
-  });
-
-  if (done) {
-    let stdout = "";
-    let stderr = "";
-    child.stdout?.on("data", (chunk: unknown) => {
-      stdout += typeof chunk === "string" ? chunk : Buffer.from(chunk as any).toString();
-    });
-    child.stderr?.on("data", (chunk: unknown) => {
-      stderr += typeof chunk === "string" ? chunk : Buffer.from(chunk as any).toString();
-    });
-    child.once("error", (err: Error) => {
-      done!(err, stdout, stderr);
-    });
-    child.once("close", (code: number | null) => {
-      if (code !== 0 && code !== null) {
-        const e = new Error(`Command failed: ${shellCommandFromArgv(file, fileArgs)}`);
-        (e as any).code = code;
-        done!(e, stdout, stderr);
-      } else {
-        done!(null, stdout, stderr);
-      }
-    });
-  }
-
-  return child;
-}
-
-/** Promisified child_process API (node:child_process/promises). */
-export const promises = {
-  exec(
-    command: string,
-    opts?: RunOptions,
-  ): Promise<{ stdout: string | Buffer; stderr: string | Buffer }> {
-    return new Promise((resolve, reject) => {
-      exec(command, opts ?? {}, (err, stdout, stderr) => {
-        if (err) {
-          (err as any).stdout = stdout;
-          (err as any).stderr = stderr;
-          reject(err);
-        } else {
-          resolve({ stdout, stderr });
-        }
-      });
-    });
-  },
-
-  execFile(
-    file: string,
-    args?: string[] | RunOptions,
-    opts?: RunOptions,
-  ): Promise<{ stdout: string | Buffer; stderr: string | Buffer }> {
-    const fileArgs = Array.isArray(args) ? args : [];
-    const options = (Array.isArray(args) ? opts : args) ?? {};
-    return new Promise((resolve, reject) => {
-      execFile(file, fileArgs, options, (err, stdout, stderr) => {
-        if (err) {
-          (err as any).stdout = stdout;
-          (err as any).stderr = stderr;
-          reject(err);
-        } else {
-          resolve({ stdout, stderr });
-        }
-      });
-    });
-  },
-
-  spawn(
-    command: string,
-    args?: string[] | SpawnConfig,
-    opts?: SpawnConfig,
-  ): Promise<{ stdout: string; stderr: string }> & ShellProcess {
-    const child = spawn(command, args as any, opts);
-    const settled = new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
-      let stdout = "";
-      let stderr = "";
-      child.stdout?.on("data", (chunk: unknown) => {
-        stdout += typeof chunk === "string" ? chunk : Buffer.from(chunk as any).toString();
-      });
-      child.stderr?.on("data", (chunk: unknown) => {
-        stderr += typeof chunk === "string" ? chunk : Buffer.from(chunk as any).toString();
-      });
-      child.once("error", reject);
-      child.once("close", (code: number | null) => {
-        if (code !== 0 && code !== null) {
-          const err: any = new Error(
-            `Command failed: ${command}`,
-          );
-          err.code = code;
-          err.stdout = stdout;
-          err.stderr = stderr;
-          reject(err);
-        } else {
-          resolve({ stdout, stderr });
-        }
-      });
-    });
-    // Node returns a ChildProcess that is also thenable via the promises API's
-    // AbortSignal path in newer versions; we expose Promise methods on the child.
-    return Object.assign(child, {
-      then: settled.then.bind(settled),
-      catch: settled.catch.bind(settled),
-      finally: settled.finally.bind(settled),
-    }) as Promise<{ stdout: string; stderr: string }> & ShellProcess;
-  },
-};
-
-// util.promisify(exec)/(execFile) resolve with { stdout, stderr }, like Node
-(exec as any)[Symbol.for("nodejs.util.promisify.custom")] = promises.exec;
-(execFile as any)[Symbol.for("nodejs.util.promisify.custom")] = promises.execFile;
-
-export function fork(
-  modulePath: string,
-  argsOrOpts?: string[] | Record<string, unknown>,
-  opts?: Record<string, unknown>,
-): ShellProcess {
-  let args: string[] = [];
-  let cfg: Record<string, unknown> = {};
-  if (Array.isArray(argsOrOpts)) {
-    args = argsOrOpts;
-    cfg = opts ?? {};
-  } else if (argsOrOpts) cfg = argsOrOpts;
-
-  const serialization = (cfg.serialization ?? "json") as IpcSerialization;
-  if (serialization !== "json" && serialization !== "advanced") {
-    throw new TypeError("serialization must be 'json' or 'advanced'");
-  }
-
-  const cwd = (cfg.cwd as string) || getShellCwd();
-  const execArgv = (cfg.execArgv as string[] | undefined) ??
-    (globalThis as any).process?.execArgv ?? [];
-  const env = (cfg.env as Record<string, string>) ||
-    (_shell?.getEnv() ?? {});
-
-  const resolved = modulePath.startsWith("/")
-    ? modulePath
-    : `${cwd}/${modulePath}`.replace(/\/+/g, "/");
-
-  const child = new ShellProcess();
-  child.connected = true;
-  child.spawnargs = ["node", resolved, ...args];
-  child.spawnargs.splice(1, 0, ...execArgv);
-  child.spawnfile = "node";
-
-  if (!_forkChildFn) {
-    setTimeout(() => {
-      child.emit("error", new Error("[Nodepod] fork requires worker mode. No forkChild callback set."));
-    }, 0);
-    return child;
-  }
-
-  // keep parent alive while the forked child runs. stash on ShellProcess
-  // so .ref()/.unref() forward to it.
-  const childHandle = getRegistry().register("ChildProcess");
-  (child as any)._elHandle = childHandle;
-  const handle = _forkChildFn(resolved, args, {
-    cwd,
-    env,
-    serialization,
-    execArgv: execArgv.slice(),
-    onStdout: (data: string) => {
-      child.stdout?.emit("data", data);
-      // also route through parent's stdout sink (fork inherits stdio by default)
-      const sink = getStdoutSink();
-      if (sink) sink(data);
-    },
-    onStderr: (data: string) => {
-      child.stderr?.emit("data", data);
-      const sink = getStderrSink();
-      if (sink) sink(data);
-    },
-    onIPC: (data: unknown) => {
-      child.emit("message", data);
-    },
-    onDisconnect: () => {
-      if (!child.connected) return;
-      child.connected = false;
-      child.emit("disconnect");
-    },
-    onExit: (exitCode: number) => {
-      child.connected = false;
-      endChild(child, exitCode, childHandle);
-    },
-  });
-
-  // parent→child IPC
-  child.send = (msg: unknown, cb?: (e: Error | null) => void): boolean => {
-    if (!child.connected) return false;
-    handle.sendIPC(serializeIpcMessage(msg, serialization));
-    if (typeof cb === "function") queueMicrotask(() => cb(null));
-    return true;
-  };
-
-  child.kill = (sig?: string): boolean => {
-    if (child.killed || child.exitCode !== null) return false;
-    child.killed = true;
-    child.connected = false;
-    return handle.kill(sig ?? "SIGTERM");
-  };
-
-  child.disconnect = (): void => {
-    child.connected = false;
-    handle.disconnect();
-    child.emit("disconnect");
-  };
-
-  return child;
-}
-
-/**
- * The child exited. Its output ends with it (Vitest 5's forks pool waits for
- * that), and 'close' comes once that was read, as in Node.
- */
-function endChild(child: ShellProcess, exitCode: number, handle?: Handle): void {
-  const outputs = [child.stdout, child.stderr].filter((stream) => stream && !stream.closed) as Readable[];
-  let open = outputs.length;
-  const onClose = () => {
-    if (--open === 0) child.emit("close", exitCode, null);
-  };
-  for (const stream of outputs) {
-    stream.once("close", onClose);
-    stream.push(null);
-  }
-  child.exitCode = exitCode;
-  child.emit("exit", exitCode, null);
-  if (open === 0) child.emit("close", exitCode, null);
-  // what nobody reads wouldn't end
-  queueMicrotask(() => outputs.forEach((stream) => stream.resume()));
-  // (the process stays until all of that has happened)
-  if (handle) _nativeSetTimeout(() => handle.close(), 0);
-}
-
-export interface ShellProcess extends EventEmitter {
-  pid: number;
-  connected: boolean;
-  killed: boolean;
-  exitCode: number | null;
-  signalCode: string | null;
-  spawnargs: string[];
-  spawnfile: string;
-  stdin: Writable | null;
-  stdout: Readable | null;
-  stderr: Readable | null;
-  kill(sig?: string): boolean;
-  disconnect(): void;
-  send(msg: unknown, cb?: (e: Error | null) => void): boolean;
-  ref(): this;
-  unref(): this;
-}
-
-interface ShellProcessConstructor {
-  new (): ShellProcess;
-  (this: any): void;
-  prototype: any;
-}
-
-// children this process spawned that are still running, by the pid their
-// ChildProcess reports, so process.kill(child.pid, sig) reaches them
-const _liveChildren = new Map<number, ShellProcess>();
-setProcessKillRouter((pid, signal) => {
-  const child = _liveChildren.get(pid);
-  if (!child || child.exitCode !== null) return null;
-  if (signal === 0) return true;
-  return child.kill(signal);
-});
-
-export const ShellProcess = function ShellProcess(this: any) {
-  if (!this) return;
-  EventEmitter.call(this);
-  this.pid = MOCK_PID.BASE + Math.floor(Math.random() * MOCK_PID.RANGE);
-  const registeredPid = this.pid;
-  _liveChildren.set(registeredPid, this);
-  const forget = () => {
-    if (_liveChildren.get(registeredPid) === this) _liveChildren.delete(registeredPid);
-  };
-  this.once("exit", forget);
-  this.once("close", forget);
-  this.connected = false;
-  this.killed = false;
-  this.exitCode = null;
-  this.signalCode = null;
-  this.spawnargs = [];
-  this.spawnfile = "";
-  this.stdin = new Writable();
-  this.stdout = new Readable();
-  this.stderr = new Readable();
-} as unknown as ShellProcessConstructor;
-
-withName("ChildProcess", ShellProcess);
-
-/** The class of what `spawn` and the others return, under Node's name. */
-export const ChildProcess = ShellProcess;
-
-Object.setPrototypeOf(ShellProcess.prototype, EventEmitter.prototype);
-
-ShellProcess.prototype.kill = function kill(this: any, sig?: string): boolean {
-  this.killed = true;
-  this.emit("exit", null, sig ?? "SIGTERM");
-  return true;
-};
-
-ShellProcess.prototype.disconnect = function disconnect(this: any): void {
-  this.connected = false;
-};
-
-ShellProcess.prototype.send = function send(this: any, msg: unknown, cb?: (e: Error | null) => void): boolean {
-  if (cb) cb(new Error("IPC unavailable"));
-  return false;
-};
-
-ShellProcess.prototype.ref = function ref(this: any): any {
-  const h = this._elHandle as Handle | undefined;
-  if (h) h.ref();
-  return this;
-};
-
-ShellProcess.prototype.unref = function unref(this: any): any {
-  const h = this._elHandle as Handle | undefined;
-  if (h) h.unref();
-  return this;
-};
-
-export default {
+export {
+  ChildProcess,
   exec,
-  execSync,
   execFile,
   execFileSync,
+  execSync,
+  fork,
+  getUnsupportedNativeExecutableMessage,
+  promises,
+  shellCommandFromArgv,
+  shellQuote,
   spawn,
   spawnSync,
-  fork,
-  promises,
-  ChildProcess,
-  ShellProcess,
-  initShellExec,
-  shellExec,
-  setStreamingCallbacks,
-  clearStreamingCallbacks,
-  sendStdin,
-  setSyncChannel,
-  setSabEnabled,
-  setSpawnChildCallback,
-  setForkChildCallback,
-  setIPCSend,
-  setIPCReceiveHandler,
-  handleIPCFromParent,
-  executeNodeBinary,
-  notifyTerminalResize,
 };
+
+export default childProcess;

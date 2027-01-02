@@ -21,7 +21,13 @@ Cross-Origin-Embedder-Policy: require-corp
 You can use `Cross-Origin-Embedder-Policy: credentialless` instead when that
 better fits the host's third-party assets.
 
-Without isolation, set `enableSharedArrayBuffer: false` or let feature detection choose the reduced path. `execSync()` and `spawnSync()` throw, lean worker snapshots fall back to full snapshots, and threaded packages such as native-style bundler toolchains may refuse to load.
+Without isolation, set `enableSharedArrayBuffer: false` or let feature detection choose the reduced path. `execSync()` and `spawnSync()` only run simple commands such as `echo` and `cat` and throw for others, lean worker snapshots fall back to full snapshots, and threaded packages such as native-style bundler toolchains may refuse to load.
+
+## Child processes
+
+Programs started with `child_process` run in workers of their own, or in the shell. Input, output, exit codes, signals, time limits, `detached`, and messages between a process and its fork work as in Node.js.
+
+A browser cannot start native programs (`spawn` gives `ENOEXEC`), run a child as another user, pass sockets to a child, or connect more pipes to it than stdin, stdout, stderr, and the message channel.
 
 ## Package compatibility
 

@@ -1694,7 +1694,7 @@ export function buildFileSystemBridge(
   // for the main thread's fs proxy (helpers/napi-wasm-worker handleFsProxy):
   // answers it copies straight into the shared reply buffer
   Object.defineProperty(bridge, FS_PROXY_INTERNALS, {
-    value: { readStoredBytes },
+    value: { readStoredBytes, files },
     enumerable: false,
   });
   nameClasses(bridge);

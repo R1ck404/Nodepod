@@ -2,6 +2,9 @@
 // worker allocates a slot, posts spawn-sync, blocks on Atomics.wait()
 // main thread runs the child, writes result to the slot, calls Atomics.notify()
 
+import { ERRNO } from "../constants/errno.js";
+import { bytesToText, textToBytes } from "../helpers/byte-text.js";
+import { signalName, signalNumber } from "../helpers/signals.js";
 import { isSharedArrayBufferAvailable } from "./shared-vfs.js";
 
 // shared memory layout
@@ -12,7 +15,9 @@ import { isSharedArrayBufferAvailable } from "./shared-vfs.js";
 //   [3] total stderr byte length
 //   [4] offset of this chunk in stdout+stderr
 //   [5] byte length of this chunk
-//   [6..4095] chunk data
+//   [6] number of the signal that ended the child, or 0
+//   [7] number of the system error that kept it from starting or stopped it, or 0
+//   [8..4095] chunk data
 // a result bigger than one slot arrives in chunks: after reading one the
 // worker marks the slot pending again and asks for the next ("sync-more").
 // metadata after all slots (shared free-list + generations — no %64 reuse):
@@ -25,7 +30,7 @@ const STATUS_PENDING = 0;
 const STATUS_COMPLETE = 1;
 const STATUS_ERROR = 2;
 
-const HEADER_INTS = 6;
+const HEADER_INTS = 8;
 const CHUNK_BYTES = (SLOT_SIZE - HEADER_INTS) * 4;
 
 const FREE_HEAD_INDEX = MAX_SLOTS * SLOT_SIZE;
@@ -75,6 +80,20 @@ function releaseSlot(int32: Int32Array, slot: number): void {
   }
 }
 
+export interface SyncResult {
+  exitCode: number;
+  stdout: string | Uint8Array;
+  stderr: string | Uint8Array;
+  /** What ended the child, if it didn't end itself. */
+  signal?: string | null;
+  /** The name of a system error. */
+  error?: string;
+}
+
+const errorName = (number: number): string | undefined => Object.keys(ERRNO).find((name) => ERRNO[name] === number);
+
+const toBytes = (output: string | Uint8Array): Uint8Array => (typeof output === "string" ? textToBytes(output) : output);
+
 /**
  * Main-thread writer for one sync result: stdout and stderr go out as one
  * byte stream, a slot-sized chunk per writeNext(). Returns false from
@@ -91,16 +110,13 @@ export class SyncResultWriter {
   constructor(
     buffer: SharedArrayBuffer,
     private readonly _syncSlot: number,
-    private readonly _exitCode: number,
-    stdout: string,
-    stderr: string,
+    private readonly _result: SyncResult,
     private readonly _status: number = STATUS_COMPLETE,
   ) {
     this._int32 = new Int32Array(buffer);
     this._uint8 = new Uint8Array(buffer);
-    const encoder = new TextEncoder();
-    const out = encoder.encode(stdout);
-    const err = encoder.encode(stderr);
+    const out = toBytes(_result.stdout);
+    const err = toBytes(_result.stderr);
     this._stdoutLen = out.byteLength;
     this._stderrLen = err.byteLength;
     this._bytes = new Uint8Array(out.byteLength + err.byteLength);
@@ -117,11 +133,14 @@ export class SyncResultWriter {
 
     const base = slot * SLOT_SIZE;
     const len = Math.min(CHUNK_BYTES, this._bytes.byteLength - this._offset);
-    Atomics.store(this._int32, base + 1, this._exitCode);
+    const { exitCode, signal, error } = this._result;
+    Atomics.store(this._int32, base + 1, exitCode);
     Atomics.store(this._int32, base + 2, this._stdoutLen);
     Atomics.store(this._int32, base + 3, this._stderrLen);
     Atomics.store(this._int32, base + 4, this._offset);
     Atomics.store(this._int32, base + 5, len);
+    Atomics.store(this._int32, base + 6, signal ? signalNumber(signal) : 0);
+    Atomics.store(this._int32, base + 7, error ? ERRNO[error] ?? ERRNO.EIO : 0);
     this._uint8.set(
       this._bytes.subarray(this._offset, this._offset + len),
       (base + HEADER_INTS) * 4,
@@ -156,17 +175,14 @@ export class SyncChannelController {
 
   /** Write a result; returns a writer to send further chunks, or null if it fit. */
   writeResult(syncSlot: number, exitCode: number, stdout: string, stderr = ""): SyncResultWriter | null {
-    const writer = new SyncResultWriter(this._buffer, syncSlot, exitCode, stdout, stderr);
+    const writer = new SyncResultWriter(this._buffer, syncSlot, { exitCode, stdout, stderr });
     return writer.writeNext() ? writer : null;
   }
 
   writeError(syncSlot: number, exitCode: number, errorMessage: string): void {
-    new SyncResultWriter(this._buffer, syncSlot, exitCode, errorMessage, "", STATUS_ERROR).writeNext();
+    new SyncResultWriter(this._buffer, syncSlot, { exitCode, stdout: errorMessage, stderr: "" }, STATUS_ERROR).writeNext();
   }
 }
-
-/** Status used by main for a result it could not produce (spawn failed). */
-export const SYNC_STATUS_ERROR = STATUS_ERROR;
 
 // worker thread side
 export class SyncChannelWorker {
@@ -207,7 +223,7 @@ export class SyncChannelWorker {
     syncSlot: number,
     timeoutMs: number = 120_000,
     requestMore?: () => void,
-  ): { exitCode: number; stdout: string; stderr: string } {
+  ): { exitCode: number; stdout: string; stderr: string; signal?: string; error?: string } {
     const { slot, generation } = decodeSyncSlot(syncSlot);
     if (slot < 0 || slot >= MAX_SLOTS) {
       throw new Error("SyncChannel: invalid slot handle");
@@ -264,10 +280,11 @@ export class SyncChannelWorker {
         requestMore();
       }
 
-      const decoder = new TextDecoder();
       const all = bytes ?? new Uint8Array(0);
-      const stdout = decoder.decode(all.subarray(0, Math.min(stdoutLen, received)));
-      const stderr = received > stdoutLen ? decoder.decode(all.subarray(stdoutLen, received)) : "";
+      const stdout = bytesToText(all.subarray(0, Math.min(stdoutLen, received)));
+      const stderr = received > stdoutLen ? bytesToText(all.subarray(stdoutLen, received)) : "";
+      const signal = signalName(Atomics.load(this._int32, base + 6));
+      const error = errorName(Atomics.load(this._int32, base + 7));
 
       if (status === STATUS_ERROR) {
         const err = new Error(`Command failed with exit code ${exitCode}\n${stdout}`);
@@ -277,7 +294,7 @@ export class SyncChannelWorker {
         throw err;
       }
 
-      return { exitCode, stdout, stderr };
+      return { exitCode, stdout, stderr, ...(signal ? { signal } : {}), ...(error ? { error } : {}) };
     } finally {
       if (shouldRelease) releaseSlot(this._int32, slot);
     }

@@ -1,13 +1,15 @@
 import type { ShellCommand } from "../shell-types.js";
 import type { PmDeps } from "./pm-types.js";
 import { VERSIONS } from "../../constants/config.js";
-import { NAME_PATTERN_OPTION, parseNamePatterns } from "../../helpers/test-name-pattern.js";
+import { parseNamePatterns } from "../../helpers/test-name-pattern.js";
 import { parseAst } from "../../polyfills/rollup.js";
 import { isTypeScriptFile, stripTypeScript } from "../../strip-typescript.js";
 import { resolvePath } from "../shell-helpers.js";
+import { parseNodeArguments } from "./node-arguments.js";
 
 const A_RESET = "\x1b[0m";
 const A_BOLD = "\x1b[1m";
+const USAGE = `${A_BOLD}Usage:${A_RESET} node`;
 
 export function createNodeCommand(deps: PmDeps): ShellCommand {
   return {
@@ -16,101 +18,36 @@ export function createNodeCommand(deps: PmDeps): ShellCommand {
       if (!deps.hasFile("/"))
         return { stdout: "", stderr: "Volume unavailable\n", exitCode: 1 };
 
-      let target: string | null = null;
-      let evalCode: string | null = null;
-      let printCode: string | null = null;
-      let checkOnly = false;
-      let testMode = false;
-      const testFiles: string[] = [];
-      const scriptArgs: string[] = [];
-      const execArgv: string[] = [];
-      let collectingArgs = false;
-
-      for (let i = 0; i < params.length; i++) {
-        if (collectingArgs) {
-          scriptArgs.push(params[i]);
-          continue;
-        }
-        if (params[i] === "-e" || params[i] === "--eval") {
-          evalCode = params[++i] ?? "";
-        } else if (params[i] === "-p" || params[i] === "--print") {
-          printCode = params[++i] ?? "";
-        } else if (params[i] === "--test") {
-          testMode = true;
-        } else if (
-          // Node reads no options after the first file, so a pattern there filters nothing.
-          testFiles.length === 0 &&
-          (params[i] === NAME_PATTERN_OPTION || params[i].startsWith(`${NAME_PATTERN_OPTION}=`))
-        ) {
-          const option = params[i];
-          execArgv.push(option);
-          if (option === NAME_PATTERN_OPTION) {
-            const value = params[++i];
-            if (value === undefined || value.startsWith("-")) return missingArgument(option);
-            execArgv.push(value);
-          } else if (option === `${NAME_PATTERN_OPTION}=`) {
-            return missingArgument(option);
-          }
-        } else if (testMode && params[i].startsWith("--test-")) {
-          // The other --test-* options are accepted and ignored. Only those that take a value skip the
-          // next word; switches such as --test-only leave it, so a file after them still runs.
-          if (TEST_VALUE_OPTIONS.has(params[i]) && i + 1 < params.length) i++;
-        } else if (testMode && !params[i].startsWith("-")) {
-          testFiles.push(params[i]);
-        } else if (params[i] === "--check" || params[i] === "-c") {
-          checkOnly = true;
-        } else if (params[i] === "--version" || params[i] === "-v") {
-          return { stdout: VERSIONS.NODE + "\n", stderr: "", exitCode: 0 };
-        } else if (params[i] === "--help" || params[i] === "-h") {
-          return {
-            stdout: `${A_BOLD}Usage:${A_RESET} node [options] [script.js] [arguments]\n`,
-            stderr: "",
-            exitCode: 0,
-          };
-        } else if (params[i] === "--conditions" || params[i] === "-C" || params[i] === "--disable-warning") {
-          execArgv.push(params[i], params[++i] ?? "");
-        } else if (
-          params[i] === "-r" ||
-          params[i] === "--require" ||
-          params[i] === "--experimental-specifier-resolution" ||
-          params[i] === "--loader" ||
-          params[i] === "--import"
-        ) {
-          i++;
-        } else if (params[i].startsWith("-")) {
-          // skip unknown flags (--harmony, --inspect, etc.)
-          execArgv.push(params[i]);
-        } else {
-          target = params[i];
-          collectingArgs = true;
-        }
-      }
-
-      if (evalCode !== null) {
-        return deps.evalCode(evalCode, ctx, { execArgv });
-      }
-
-      if (testMode) {
+      const parsed = parseNodeArguments(params);
+      const { args: scriptArgs, execArgv } = parsed;
+      if (parsed.incomplete) return missingArgument(parsed.incomplete);
+      if (parsed.mode === "version") return { stdout: VERSIONS.NODE + "\n", stderr: "", exitCode: 0 };
+      if (parsed.mode === "help") return { stdout: `${USAGE} [options] [script.js] [arguments]\n`, stderr: "", exitCode: 0 };
+      if (parsed.mode === "test") {
         try {
           parseNamePatterns(execArgv);
         } catch (err) {
           const { name, code, message } = err as Error & { code?: string };
           return { stdout: "", stderr: `${name} [${code}]: ${message}\n`, exitCode: 1 };
         }
-        return runTestFiles(deps, ctx, testFiles, execArgv);
+        return runTestFiles(deps, ctx, parsed.testFiles, execArgv);
       }
-      if (printCode !== null) {
-        return deps.printCode(printCode, ctx, { execArgv });
+      const { file: target, prints } = parsed;
+      if (parsed.code !== undefined) return deps.runCode(parsed.code, scriptArgs, ctx, { execArgv, prints });
+      if (!target && !execArgv.includes("-i") && !execArgv.includes("--interactive")) {
+        // its input is the program
+        const code = ctx.stdin ?? (await ctx.input?.readAll(ctx.signal));
+        if (code !== undefined) return deps.runCode(code, scriptArgs, { ...ctx, stdin: "" }, { execArgv, prints });
       }
 
       if (!target)
         return {
           stdout: "",
-          stderr: `${A_BOLD}Usage:${A_RESET} node <file> [args...]\n`,
+          stderr: `${USAGE} <file> [args...]\n`,
           exitCode: 1,
         };
 
-      if (checkOnly) {
+      if (parsed.mode === "check") {
         const fullPath = resolvePath(target, ctx.cwd);
         let source: string;
         try {
@@ -154,22 +91,6 @@ export function createNodeCommand(deps: PmDeps): ShellCommand {
 function missingArgument(option: string): { stdout: string; stderr: string; exitCode: number } {
   return { stdout: "", stderr: `node: ${option} requires an argument\n`, exitCode: 9 };
 }
-
-/** The `--test-*` options that take a value (`--name value` or `--name=value`), as in Node 22. */
-const TEST_VALUE_OPTIONS = new Set([
-  "--test-concurrency",
-  "--test-coverage-branches",
-  "--test-coverage-exclude",
-  "--test-coverage-functions",
-  "--test-coverage-include",
-  "--test-coverage-lines",
-  "--test-name-pattern",
-  "--test-reporter",
-  "--test-reporter-destination",
-  "--test-shard",
-  "--test-skip-pattern",
-  "--test-timeout",
-]);
 
 /** Node's default test-file patterns: test.js, test-*.js, *.test.js, *-test.js, *_test.js and test/ folders. */
 const TEST_FILE = /(^|\/)(test|test-.+|.+[.\-_]test)\.(c|m)?js$/;

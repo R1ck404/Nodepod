@@ -1,6 +1,8 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { MemoryVolume } from "../memory-volume";
-import { executeNodeBinary, initShellExec } from "../polyfills/child_process";
+import {
+  endParentChannel, executeNodeBinary, initShellExec, receiveFromParent, setParentChannel,
+} from "../polyfills/child_process";
 import type { ShellContext } from "../shell/shell-types";
 
 function runForked(code: string) {
@@ -13,7 +15,8 @@ function runForked(code: string) {
     volume: vol,
     exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
   };
-  return executeNodeBinary("/child.js", [], ctx, { isFork: true });
+  setParentChannel({ transport: { send() {}, close() {} }, serialization: "json" });
+  return executeNodeBinary("/child.js", [], ctx).finally(() => setParentChannel(null));
 }
 
 describe("forked child IPC channel", () => {
@@ -33,5 +36,28 @@ describe("forked child IPC channel", () => {
     );
     expect(r.exitCode).toBe(0);
     expect(r.stdout.trim()).toBe("still here");
+  }, 10_000);
+
+  it("gets what the parent did before it ran, also where no program has run yet", async () => {
+    const { process } = globalThis;
+    // (a worker in a browser has no process of its own)
+    vi.stubGlobal("process", undefined);
+    try {
+      receiveFromParent("early");
+      endParentChannel();
+      const r = await runForked(
+        [
+          "process.on('message', (message) => console.log('message', message));",
+          "process.on('disconnect', () => { console.log('disconnect', process.connected); process.exit(4); });",
+          "setInterval(() => {}, 1000);",
+        ].join("\n"),
+      );
+      expect(r.stderr).toBe("");
+      expect(r.stdout).toBe("message early\ndisconnect false\n");
+      expect(r.exitCode).toBe(4);
+    } finally {
+      vi.unstubAllGlobals();
+      globalThis.process = process;
+    }
   }, 10_000);
 });
