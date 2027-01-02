@@ -9,6 +9,7 @@ import {
   installNodeFetchClassParity,
 } from "../polyfills/fetch-response.js";
 import { installWasmWorkLifetime } from "../helpers/event-loop.js";
+import { trackCryptoKeys } from "../polyfills/crypto-keys.js";
 import { allEnvironmentData, decodeTransfer, encodeTransfer } from "../polyfills/worker_threads.js";
 import { ScriptEngine, setChildProcessPolyfill } from "../script-engine.js";
 import {
@@ -28,6 +29,7 @@ installNodeFetchClassParity();
 installBodyReadLifetime();
 // before the memory clamp (handleInit) wraps these, so its paths are held too
 installWasmWorkLifetime();
+if (globalThis.crypto?.subtle) trackCryptoKeys(globalThis.crypto.subtle);
 // Node has none, and packages take it for the sign of a browser (sqlite.ts keeps its own)
 delete (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest;
 import { SyncChannelWorker } from "./sync-channel.js";

@@ -3,7 +3,7 @@
 import { isModuleNamespace } from "../helpers/module-namespace.js";
 import { isA, kindOf, typedArrayName } from "../helpers/value-kinds.js";
 import { Buffer } from "./buffer.js";
-import { KeyObject } from "./crypto.js";
+import { isKeyObject } from "./crypto-keys.js";
 
 type Check = (value: unknown) => boolean;
 
@@ -82,6 +82,6 @@ export const types = {
   isBigUint64Array: typedArray("BigUint64Array"),
   isBuffer: (value: unknown): boolean => Buffer.isBuffer(value),
 
-  isKeyObject: (value: unknown): boolean => value instanceof (KeyObject as unknown as Function),
+  isKeyObject,
   isCryptoKey: (value: unknown): boolean => typeof CryptoKey !== "undefined" && value instanceof CryptoKey,
 };

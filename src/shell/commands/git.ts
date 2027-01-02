@@ -7,7 +7,8 @@ import { ok, fail, RESET, DIM, GREEN, BOLD_RED, CYAN, yieldToEventLoop } from ".
 import { VERSIONS } from "../../constants/config.js";
 import { proxiedFetch } from "../../cross-origin.js";
 import * as pathModule from "../../polyfills/path.js";
-import { createHash } from "../../polyfills/crypto.js";
+import { sha1 } from "@noble/hashes/sha1";
+import { bytesToHex } from "../../helpers/byte-encoding.js";
 
 /* ------------------------------------------------------------------ */
 /*  ANSI helpers                                                       */
@@ -283,7 +284,7 @@ class GitRepo {
 
   hashContent(type: string, content: string): string {
     const header = `${type} ${content.length}\0`;
-    return createHash("sha1").update(header + content).digest("hex") as string;
+    return bytesToHex(sha1(header + content));
   }
 
   writeObject(type: string, content: string): string {

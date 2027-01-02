@@ -9,7 +9,7 @@ import * as path from "../polyfills/path";
 import { format, formatWithOptions } from "../polyfills/util";
 import { isBuiltin } from "../polyfills/module";
 import { setTimeout as nodeSetTimeout, clearTimeout as nodeClearTimeout } from "../polyfills/timers";
-import { createHash, createHmac } from "../polyfills/crypto";
+import crypto from "../polyfills/crypto";
 import { MemoryVolume } from "../memory-volume";
 import { LRUCache } from "../memory-handler";
 import { isInternalVfsPath } from "../constants/internal-vfs-paths";
@@ -160,6 +160,8 @@ describe("timers", () => {
 });
 
 describe("crypto", () => {
+  const { createHash, createHmac } = crypto;
+
   it("MD5 and HMAC stream through noble with node's results", () => {
     expect(createHash("md5").update("hello").digest("hex")).toBe("5d41402abc4b2a76b9719d911017c592");
     expect(createHash("md5").update("hel").update("lo").digest("hex")).toBe("5d41402abc4b2a76b9719d911017c592");

@@ -3,6 +3,7 @@
 import type { VolumeSnapshot, VolumeEntry } from './engine-types.js';
 import { bytesToBase64, base64ToBytes } from './helpers/byte-encoding.js';
 import { MOCK_IDS, MOCK_FS } from './constants/config.js';
+import { withName } from './helpers/class-names.js';
 import { GrowingBytes } from './helpers/growing-bytes.js';
 import { Stats } from './helpers/stats.js';
 import { makeSystemError, type SystemError } from './helpers/system-error.js';
@@ -431,6 +432,7 @@ class FSWatcher implements FileWatchHandle {
     return true;
   }
 }
+withName('FSWatcher', FSWatcher);
 
 interface ActiveWatcher {
   callback: WatchCallback;

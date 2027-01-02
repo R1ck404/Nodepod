@@ -2,6 +2,7 @@
 // more or less often than expected.
 
 import { nodeError, requireInteger } from "./argument-errors.js";
+import { withName } from "./class-names.js";
 import { inspect } from "../polyfills/inspect.js";
 
 export interface Call {
@@ -25,7 +26,7 @@ export interface CallReport {
 }
 
 export function makeCallTracker(AssertionError: new (info: { message: string; details: CallReport[] }) => Error) {
-  return class CallTracker {
+  class CallTracker {
     #all: Tracked[] = [];
     #byFunction = new WeakMap<object, Tracked>();
 
@@ -85,5 +86,6 @@ export function makeCallTracker(AssertionError: new (info: { message: string; de
         details: reports,
       });
     }
-  };
+  }
+  return withName("CallTracker", CallTracker);
 }

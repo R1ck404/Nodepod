@@ -34,11 +34,6 @@ const LEFT_OUT: Record<string, string> = {
   "path/posix": "matchesGlob",
   "path/win32": "matchesGlob",
   worker_threads: "postMessageToThread threadName",
-  // no implementation yet
-  crypto:
-    "Certificate Cipher Cipheriv Decipher Decipheriv DiffieHellman DiffieHellmanGroup ECDH Sign Verify X509Certificate " +
-    "createDiffieHellmanGroup diffieHellman fips generateKey generateKeyPair getCipherInfo privateDecrypt " +
-    "privateEncrypt prng pseudoRandomBytes publicDecrypt publicEncrypt rng setEngine subtle",
 };
 // what only Windows has, and Zstandard
 const LEFT_OUT_ANYWHERE = /^WSA|^SIGBREAK$|zstd/i;

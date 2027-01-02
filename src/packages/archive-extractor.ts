@@ -8,10 +8,11 @@ import { takePrefetchedTarball } from "./tarball-prefetch.js";
 import * as path from "../polyfills/path.js";
 import { offload, profiledOffload, taskId, TaskPriority } from "../threading/offload.js";
 import type { ExtractResult } from "../threading/offload-types.js";
-import { base64ToBytes } from "../helpers/byte-encoding.js";
+import { base64ToBytes, bytesToBase64 } from "../helpers/byte-encoding.js";
 import { precompileWasm } from "../helpers/wasm-cache.js";
 import { getTarballCache, shouldRefreshTarball } from "../persistence/tarball-cache.js";
-import { digestSync } from "../polyfills/sync-digest.js";
+import { sha256 } from "@noble/hashes/sha256";
+import { sha384, sha512 } from "@noble/hashes/sha512";
 import type { NodepodProfilerImpl } from "../profiling/profiler.js";
 
 // skip round-tripping very large tarballs back from the worker just to cache
@@ -75,16 +76,10 @@ function verifySri(bytes: ArrayBuffer, integrity: string, url: string): void {
   if (!m) {
     throw new Error(`Unsupported integrity algorithm for ${url}: ${integrity}`);
   }
-  const alg = `SHA-${m[1]}` as "SHA-256" | "SHA-384" | "SHA-512";
-  const expectedB64 = m[2];
-  const digest = digestSync(alg, new Uint8Array(bytes));
-  let binary = "";
-  for (let i = 0; i < digest.length; i++) binary += String.fromCharCode(digest[i]!);
-  const actualB64 = btoa(binary);
-  if (actualB64 !== expectedB64) {
-    throw new Error(
-      `Integrity check failed for ${url}: expected ${integrity}, got ${alg.toLowerCase().replace("-", "")}-${actualB64}`,
-    );
+  const digest = { 256: sha256, 384: sha384, 512: sha512 }[m[1] as "256" | "384" | "512"];
+  const actualB64 = bytesToBase64(digest(new Uint8Array(bytes)));
+  if (actualB64 !== m[2]) {
+    throw new Error(`Integrity check failed for ${url}: expected ${integrity}, got sha${m[1]}-${actualB64}`);
   }
 }
 

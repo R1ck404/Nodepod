@@ -123,6 +123,7 @@
     "prepublishOnly": "pnpm run build:publish"
   },
   "dependencies": {
+    "@noble/curves": "1.9.7",
     "@noble/hashes": "npm:@r1ck404/fast-noble-hashes@1.8.2",
     "acorn": "npm:@r1ck404/fast-acorn@8.18.2",
     "acorn-jsx": "npm:@r1ck404/fast-acorn-jsx@5.3.4",

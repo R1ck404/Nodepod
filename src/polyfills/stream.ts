@@ -1062,26 +1062,33 @@ function finishWriting(stream: any, state: WritableState): void {
   if (!stream.writableEnded || state.finalCalled || state.writing || state.bufferedRequestCount > 0) return;
   if (stream._constructing || stream.destroyed) return;
   state.finalCalled = true;
-  queueMicrotask(() => {
-    if (stream.destroyed) return;
-    let called = false;
-    stream._final((error: Error | null | undefined) => {
-      if (called) return;
-      called = true;
-      if (error) {
-        for (const callback of state.onFinished.splice(0)) callback(error);
-        failWriting(stream, error);
-        return;
-      }
-      if (stream.errored) return;
-      stream.emit("prefinish");
+  let called = false;
+  const done = (error?: Error | null): void => {
+    if (called) return;
+    called = true;
+    if (error) {
+      for (const callback of state.onFinished.splice(0)) callback(error);
+      failWriting(stream, error);
+      return;
+    }
+    if (stream.errored || stream.destroyed) return;
+    stream.emit("prefinish");
+    queueMicrotask(() => {
+      if (stream.errored || stream.destroyed) return;
       stream.writableFinished = true;
       for (const callback of state.onFinished.splice(0)) callback(null);
       stream.emit("finish");
       const reads = stream._readableState;
       if (state.autoDestroy && (!reads || stream._endEmitted || !reads.readable)) stream.destroy();
     });
-  });
+  };
+  // (right away, so that a Transform can be read from after end(), like a Hash)
+  try {
+    stream._final(done);
+  } catch (error) {
+    if (isExitSentinel(error)) throw error;
+    done(error as Error);
+  }
 }
 
 function failWriting(stream: any, error: Error): void {

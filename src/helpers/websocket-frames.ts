@@ -1,5 +1,10 @@
-// RFC 6455 Sec-WebSocket-Accept GUID (shared with ws polyfill)
-export const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+import { sha1 } from "@noble/hashes/sha1";
+import { bytesToBase64 } from "./byte-encoding.js";
+
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/** The Sec-WebSocket-Accept that goes with a Sec-WebSocket-Key (RFC 6455). */
+export const acceptKey = (key: string): string => bytesToBase64(sha1(key + WS_GUID));
 
 // WebSocket frame codec
 

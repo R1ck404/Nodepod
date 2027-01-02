@@ -47,7 +47,7 @@ import * as qsPolyfill from "./polyfills/querystring.js";
 import * as helpersPolyfill from "./polyfills/util.js";
 import * as ttyPolyfill from "./polyfills/tty.js";
 import * as osPolyfill from "./polyfills/os.js";
-import * as hashingPolyfill from "./polyfills/crypto.js";
+import cryptoPolyfill from "./polyfills/crypto.js";
 import zlibPolyfill, { preloadBrotli } from "./polyfills/zlib.js";
 import * as dnsPolyfill from "./polyfills/dns.js";
 import bufferPolyfill, { Buffer as NodeBuffer } from "./polyfills/buffer.js";
@@ -1953,7 +1953,7 @@ const CORE_MODULES: Record<string, unknown> = {
   util: helpersPolyfill,
   tty: ttyPolyfill,
   os: osPolyfill,
-  crypto: shallowCopy(hashingPolyfill as unknown as Record<string, unknown>),
+  crypto: cryptoPolyfill,
   zlib: zlibPolyfill,
   dns: dnsPolyfill,
   child_process: shellExecProxy,

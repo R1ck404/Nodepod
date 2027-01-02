@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Buffer } from "../polyfills/buffer";
-import { createHash } from "../polyfills/crypto";
+import crypto from "../polyfills/crypto";
 
 // expected values produced by Node 24
 describe("Buffer base64 decoding matches node's leniency", () => {
@@ -26,7 +26,7 @@ describe("Buffer base64 decoding matches node's leniency", () => {
 
 describe("Hash after digest", () => {
   it("throws node's error when updated after digest", () => {
-    const h = createHash("sha256");
+    const h = crypto.createHash("sha256");
     h.update("abc");
     expect(h.digest("hex")).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     let code: string | undefined;

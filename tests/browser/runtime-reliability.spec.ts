@@ -104,7 +104,8 @@ test.describe("runtime", () => {
 
     expectClean(results["class-names"]);
     expect(results["class-names"].stdout).toBe(
-      "EventEmitter Socket Server ReadStream Dirent Promise Promise Response Request Buffer TextDecoder Timeout\n",
+      "EventEmitter Socket Server ReadStream Dirent Promise Promise Response Request Buffer TextDecoder Timeout " +
+        "Hash Hmac SecretKeyObject PublicKeyObject\n",
     );
 
     expectClean(results["inspect"]);
