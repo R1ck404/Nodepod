@@ -2,13 +2,16 @@
 // on a SAB + Atomics.wait round-trip to the main thread, which services the
 // request with handleFsProxy (same wire protocol as the WASI fs proxy in
 // napi-wasm-worker.ts):
-//   request:  port.postMessage({ __fs__: { sab: Int32Array, type, payload } })
+//   request:  { sab: Int32Array, type, payload }
 //   header:   [0] status (-1 pending, 0 ok, 1 err)  [1] result type
 //             [2] payload byte length               [3] request sequence
 //   payload:  bytes after the 16-byte header
 // Result types: 0=undefined 1=null 2=bool 3=number 4=string 5=buffer 6=json 9=bigint
 
-import type { VolumeMissHandler } from "../memory-volume.js";
+import type { ListedEntry, VolumeMissHandler } from "../memory-volume.js";
+import type { FsProxyRequest } from "./worker-protocol.js";
+
+type Send = (request: FsProxyRequest) => void;
 
 const HEADER_BYTES = 16;
 const DEFAULT_PAYLOAD = 256 * 1024;
@@ -50,11 +53,10 @@ function timeoutError(type: string, target: unknown): Error {
 // in time, which the volume treats as "unknown" rather than "missing"
 function call(
   state: CallState,
-  port: MessagePort,
+  send: Send,
   type: string,
   payload: unknown[],
   payloadCapacity: number,
-  envelope = "__fs__",
 ): ProxyResult | null {
   let sab: SharedArrayBuffer;
   const retained = payloadCapacity <= MAX_RETAINED_PAYLOAD;
@@ -75,7 +77,7 @@ function call(
   Atomics.store(ctrl, 3, ++state.sequence);
 
   try {
-    port.postMessage({ [envelope]: { sab: ctrl, type, payload } });
+    send({ sab: ctrl, type, payload });
   } catch {
     return null;
   }
@@ -157,8 +159,8 @@ export interface SharedTransformClient {
   put(scope: string, key: string, code: string, flags: number): void;
 }
 
-// Client for the main thread's shared transform store, over the same port as
-// the lazy fs proxy (its own SAB, so the two never share a request slot).
+// Client for the main thread's shared transform store, which asks like the
+// lazy fs proxy does (its own SAB, so the two never share a request slot).
 export function createSharedTransformClient(
   port: MessagePort,
   knownScopes: string[] | null = [],
@@ -180,14 +182,15 @@ export function createSharedTransformClient(
       }
     }
   };
+  const send: Send = (request) => port.postMessage({ __tc__: request });
   return {
     loadPack(scope: string): SharedTransformEntry[] {
       if (known && !known.has(scope)) return [];
       let res: ProxyResult | null = null;
       try {
-        res = call(state, port, "transformPack", [scope], DEFAULT_PAYLOAD, "__tc__");
+        res = call(state, send, "transformPack", [scope], DEFAULT_PAYLOAD);
         if (res && res.truncated) {
-          res = call(state, port, "transformPack", [scope], res.fullLength + 1024, "__tc__");
+          res = call(state, send, "transformPack", [scope], res.fullLength + 1024);
         }
       } catch {
         return [];
@@ -209,35 +212,37 @@ export function createSharedTransformClient(
   };
 }
 
-// Builds a VolumeMissHandler backed by a dedicated MessagePort to the tab's
-// fs bridge. All methods return null on any failure (treated as a miss) and
+// Builds a VolumeMissHandler that asks the tab's fs bridge. What this process
+// did with its files has to be there first: `send` keeps the order. All methods return null on any failure (treated as a miss) and
 // throw ETIMEDOUT when the main thread doesn't answer in time; readFile also
 // throws EAGAIN when the main thread couldn't page the content in. Both are
 // transient: the volume doesn't remember them as a missing file.
-export function createLazyFsClient(port: MessagePort): VolumeMissHandler {
+export function createLazyFsClient(send: Send): VolumeMissHandler {
   const state: CallState = { sab: null, capacity: 0, sequence: 0 };
   const knownSizes = new Map<string, number>();
   return {
     stat(path: string) {
-      const res = call(state, port, "statSync", [path], DEFAULT_PAYLOAD);
+      const res = call(state, send, "statSync", [path], DEFAULT_PAYLOAD);
       if (!res || !res.ok) return null;
       const st = decodeJson(res.bytes) as
-        | { _isFile?: boolean; _isDir?: boolean; size?: number }
+        | { _isFile?: boolean; _isDir?: boolean; size?: number; mode?: number; mtimeMs?: number }
         | null;
       if (!st) return null;
       const stat = {
         isFile: !!st._isFile,
         isDirectory: !!st._isDir,
         size: st.size ?? 0,
+        mode: st.mode,
+        mtimeMs: st.mtimeMs,
       };
       if (stat.isFile) knownSizes.set(path, stat.size);
       return stat;
     },
 
     statMany(paths: string[]) {
-      let res = call(state, port, "statMany", [paths], DEFAULT_PAYLOAD);
+      let res = call(state, send, "statMany", [paths], DEFAULT_PAYLOAD);
       if (res && res.truncated) {
-        res = call(state, port, "statMany", [paths], res.fullLength + 1024);
+        res = call(state, send, "statMany", [paths], res.fullLength + 1024);
       }
       if (!res || !res.ok) return null;
       const stats = decodeJson(res.bytes) as Array<{
@@ -258,18 +263,23 @@ export function createLazyFsClient(port: MessagePort): VolumeMissHandler {
       });
     },
 
+    claim(path: string, kind: "file" | "directory") {
+      const res = call(state, send, "claim", [path, kind], DEFAULT_PAYLOAD);
+      return res?.ok ? decodeJson(res.bytes) === 1 : null;
+    },
+
     readFile(path: string) {
       const knownSize = knownSizes.get(path) ?? 0;
       let res = call(
         state,
-        port,
+        send,
         "readFileSync",
         [path],
         knownSize > DEFAULT_PAYLOAD ? knownSize + 1024 : DEFAULT_PAYLOAD,
       );
       if (res && res.truncated) {
         // retry with a buffer sized to the reported full length
-        res = call(state, port, "readFileSync", [path], res.fullLength + 1024);
+        res = call(state, send, "readFileSync", [path], res.fullLength + 1024);
       }
       throwIfTransient(res, "readFileSync", path);
       if (!res || !res.ok) return null;
@@ -279,22 +289,24 @@ export function createLazyFsClient(port: MessagePort): VolumeMissHandler {
     },
 
     readdir(path: string) {
-      let res = call(state, port, "readdirWithTypes", [path], DEFAULT_PAYLOAD);
+      let res = call(state, send, "readdirWithTypes", [path], DEFAULT_PAYLOAD);
       if (res && res.truncated) {
-        res = call(state, port, "readdirWithTypes", [path], res.fullLength + 1024);
+        res = call(state, send, "readdirWithTypes", [path], res.fullLength + 1024);
       }
       if (!res || !res.ok) return null;
       const entries = decodeJson(res.bytes) as
-        | Array<{ name?: string; _isDir?: boolean; _isSymlink?: boolean; _target?: string; size?: number }>
+        | Array<{ name?: string; _isDir?: boolean; _isSymlink?: boolean; _target?: string; size?: number; mode?: number; mtimeMs?: number }>
         | null;
       if (!Array.isArray(entries)) return null;
-      const out: Array<{ name: string; isDirectory: boolean; size?: number; isSymlink?: boolean; target?: string }> = [];
+      const out: ListedEntry[] = [];
       for (const e of entries) {
         if (!e || typeof e.name !== "string") continue;
-        const entry: { name: string; isDirectory: boolean; size?: number; isSymlink?: boolean; target?: string } = {
+        const entry: ListedEntry = {
           name: e.name,
           isDirectory: !!e._isDir,
           size: e.size,
+          mode: e.mode === undefined ? undefined : e.mode & 0o7777,
+          mtimeMs: e.mtimeMs,
         };
         if (e._isSymlink) {
           entry.isSymlink = true;

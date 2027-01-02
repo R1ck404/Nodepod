@@ -8,6 +8,7 @@ import {
 import { NodepodFSClient, NodepodFSClientError } from "../sdk/nodepod-fs-client";
 import { MemoryVolume } from "../memory-volume";
 import { VFSBridge } from "../threading/vfs-bridge";
+import type { VolumeChange } from "../helpers/volume-changes";
 
 describe("isSharedArrayBufferAvailable", () => {
   it("returns true in Node 20+ test env", () => {
@@ -412,21 +413,15 @@ describe("VFSBridge -> SharedVFS mirror (main-thread write visibility)", () => {
   it("broadcasts empty files as files, not directories", () => {
     const vol = new MemoryVolume();
     const bridge = new VFSBridge(vol);
-    const events: Array<{ path: string; isDirectory: boolean; len: number | null }> = [];
-    bridge.setBroadcaster((path, content, isDirectory) => {
-      events.push({
-        path,
-        isDirectory,
-        len: content === null ? null : content.byteLength,
-      });
-    });
+    const events: VolumeChange[] = [];
+    bridge.setBroadcaster((change) => events.push(change));
     const unwatch = bridge.watch();
 
     vol.writeFileSync("/empty.txt", "");
     vol.mkdirSync("/adir", { recursive: true });
 
-    expect(events).toContainEqual({ path: "/empty.txt", isDirectory: false, len: 0 });
-    expect(events).toContainEqual({ path: "/adir", isDirectory: true, len: 0 });
+    expect(events).toContainEqual(expect.objectContaining({ kind: "file", path: "/empty.txt", content: new ArrayBuffer(0) }));
+    expect(events).toContainEqual(expect.objectContaining({ kind: "directory", path: "/adir" }));
 
     unwatch();
   });

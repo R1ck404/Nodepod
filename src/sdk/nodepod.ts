@@ -221,16 +221,11 @@ export class Nodepod {
     this._processManager = new ProcessManager(volume, performanceTracker, this._instrumentationProfiler);
     this._vfsBridge = new VFSBridge(volume);
 
-    this._vfsBridge.setBroadcaster((path, content, isDirectory, excludePid) => {
-      this._processManager.broadcastVFSChange(
-        path,
-        content,
-        isDirectory,
-        excludePid,
-      );
+    this._vfsBridge.setBroadcaster((change, excludePid) => {
+      this._processManager.broadcastVFSChange(change, excludePid);
     });
 
-    this._vfsBridge.setBroadcastTargets(() => this._processManager.hasLiveProcesses());
+    this._vfsBridge.setBroadcastTargets((excludePid) => this._processManager.hasLiveProcesses(excludePid));
 
     this._processManager.setVFSBridge(this._vfsBridge);
 

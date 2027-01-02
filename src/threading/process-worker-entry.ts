@@ -46,11 +46,11 @@ import type {
   MainToWorker_Signal,
   MainToWorker_SpawnResult,
   ProcessPlace,
-  VFSChange,
+  VFSCatchUp,
   VFSSnapshotEntry,
   WorkerToMainMessage,
-  WorkerToMain_VFSBatch,
 } from "./worker-protocol.js";
+import { VolumeSync } from "./volume-sync.js";
 
 let _pid = 0;
 let _place: ProcessPlace | undefined;
@@ -61,8 +61,8 @@ let _volume: MemoryVolume | null = null;
 let _initialized = false;
 let _abortController: AbortController | null = null;
 
-// prevents echo loops — suppress vfs-write/delete while applying inbound vfs-sync
-let _suppressVFSWatch = false;
+// (declared before post(), which has it send what it has first)
+let _sync: VolumeSync | null = null;
 
 let _shellInitialized = false;
 let _shellMod: typeof import("../polyfills/child_process.js") | null = null;
@@ -163,13 +163,6 @@ const _httpClientCallbacks = new Map<
   }
 >();
 
-// vfs changes collected during a notification burst (declared before post(),
-// which reads them)
-type VfsOp = WorkerToMain_VFSBatch["ops"][number];
-let _vfsBurstDepth = 0;
-let _vfsBatch: VfsOp[] = [];
-let _vfsBatchTransfer: Transferable[] = [];
-
 // what starts with these may look for the files this process is still writing
 const SETTLE_BEFORE = new Set<WorkerToMainMessage["type"]>([
   "exit",
@@ -181,32 +174,9 @@ const SETTLE_BEFORE = new Set<WorkerToMainMessage["type"]>([
 
 function post(msg: WorkerToMainMessage, transfer?: Transferable[]): void {
   if (SETTLE_BEFORE.has(msg.type)) _volume?.settleWrites();
-  // vfs changes batched so far go first: the main thread sees everything in
-  // the order it happened here
-  if (_vfsBatch.length > 0) flushVfsBatch();
+  // the main thread sees everything in the order it happened here
+  _sync?.flush();
   (self as unknown as Worker).postMessage(attachWasmMessageMetadata(msg), transfer ?? []);
-}
-
-// vfs-write/vfs-delete ops collected during a notification burst (see
-// MemoryVolume.onNotificationBurst): one message for a moved package instead
-// of one per file
-function queueVfsOp(op: VfsOp, transfer?: ArrayBuffer): void {
-  if (_vfsBurstDepth === 0) {
-    if ("deleted" in op) post({ type: "vfs-delete", path: op.path });
-    else post({ type: "vfs-write", path: op.path, content: op.content, isDirectory: op.isDirectory }, transfer ? [transfer] : undefined);
-    return;
-  }
-  _vfsBatch.push(op);
-  if (transfer) _vfsBatchTransfer.push(transfer);
-}
-
-function flushVfsBatch(): void {
-  const ops = _vfsBatch;
-  const transfer = _vfsBatchTransfer;
-  _vfsBatch = [];
-  _vfsBatchTransfer = [];
-  if (ops.length === 0) return;
-  (self as unknown as Worker).postMessage({ type: "vfs-batch", ops } satisfies WorkerToMain_VFSBatch, transfer);
 }
 
 // esbuild-engine asks the main thread for the session's compiled esbuild
@@ -299,28 +269,16 @@ self.addEventListener("message", (ev: MessageEvent) => {
       }
       break;
     case "vfs-sync":
-      handleVFSSync(msg);
+      _sync?.receive(msg);
       break;
     case "vfs-snapshot":
-      if (_volume) {
-        _suppressVFSWatch = true;
-        try {
-          _volume.mountBinarySnapshot(msg.snapshot, false);
-        } finally {
-          _suppressVFSWatch = false;
-        }
-      }
+      _sync?.asOthersDid(() => _volume!.mountBinarySnapshot(msg.snapshot, false));
       break;
-    case "vfs-invalidate":
-      // large-file change: drop local copy, re-pull lazily on next access
-      if (_volume) {
-        _suppressVFSWatch = true;
-        try {
-          _volume.markLazyInvalidated(msg.path);
-        } finally {
-          _suppressVFSWatch = false;
-        }
-      }
+    case "vfs-wanted":
+      _sync?.tellAll(msg.path);
+      break;
+    case "vfs-seen":
+      _sync?.confirm(msg.seen);
       break;
     case "vfs-relist":
       _volume?.relistLazy(msg.paths);
@@ -419,7 +377,7 @@ async function handleInit(msg: MainToWorker_Init): Promise<void> {
     typeof SharedArrayBuffer !== "undefined"
   ) {
     _volume.setMissHandler(
-      createLazyFsClient(msg.lazyFsPort),
+      createLazyFsClient((request) => post({ type: "vfs-pull", request })),
       msg.snapshot.lazyDirNames,
     );
     // module loader: share package transforms with every other process
@@ -427,44 +385,7 @@ async function handleInit(msg: MainToWorker_Init): Promise<void> {
       createSharedTransformClient(msg.lazyFsPort, msg.transformScopes);
   }
 
-  // watch local writes and forward to main — suppressed during inbound vfs-sync to prevent echo
-  _volume.watch("/", { recursive: true }, (event, filename) => {
-    if (!filename || _suppressVFSWatch || isInternalVfsPath(filename)) return;
-    try {
-      // existence and kind in one lookup, no stat object
-      const kind = _volume!.kindSync(filename);
-      if (kind !== null) {
-        if (kind === "directory") {
-          queueVfsOp({ path: filename, content: new ArrayBuffer(0), isDirectory: true });
-        } else {
-          const data = _volume!.readFileSync(filename);
-          // must copy into a fresh ArrayBuffer — if the Uint8Array is backed by SAB (e.g. esbuild-wasm or any napi-rs wasm32-wasip1-threads module writing from shared memory), both .buffer.slice() and .slice() return SAB, which isn't transferable
-          // postMessage would throw DataCloneError, the catch swallows it, main-thread VFS never learns about the write — this was what caused Vite dep-optimizer 504s (.vite/deps/*.js missing) and downstream 404s
-          const buffer = new ArrayBuffer(data.byteLength);
-          new Uint8Array(buffer).set(data);
-          queueVfsOp({ path: filename, content: buffer, isDirectory: false }, buffer);
-        }
-      } else {
-        queueVfsOp({ path: filename, deleted: true });
-      }
-    } catch {
-      /* ignore */
-    }
-  });
-
-  _volume.onNotificationBurst((start) => {
-    if (start) {
-      _vfsBurstDepth++;
-      return;
-    }
-    if (_vfsBurstDepth > 0 && --_vfsBurstDepth === 0) flushVfsBatch();
-  });
-
-  // metadata changes fire no watchers, so they get their own channel
-  _volume.onMetaChange((path, change) => {
-    if (_suppressVFSWatch || isInternalVfsPath(path)) return;
-    post({ type: "vfs-meta", path, ...change });
-  });
+  _sync = new VolumeSync(_volume, (message, transfer) => (self as unknown as Worker).postMessage(message, transfer));
 
   if (msg.syncBuffer) {
     _syncChannelWorker = new SyncChannelWorker(msg.syncBuffer);
@@ -828,77 +749,11 @@ const processControl: import("../polyfills/child_process.js").ProcessControl = {
 // names; what is in them comes when something reads them.
 function catchUp(): void {
   const answer = ask((syncSlot) => ({ type: "vfs-catch-up", syncSlot }));
-  const changes: VFSChange[] = JSON.parse(answer?.stdout ?? "[]");
-  if (!_volume || !changes.length) return;
+  if (!_sync || !answer) return;
+  const missed: VFSCatchUp = JSON.parse(answer.stdout);
+  const tell = _sync.catchUp(missed);
   // (who watches them hears of it later, as in Node)
-  const tell = _volume.quietly(() => {
-    for (const change of changes) applyChange(change);
-  });
-  setTimeout(() => {
-    _suppressVFSWatch = true;
-    try {
-      tell();
-    } finally {
-      _suppressVFSWatch = false;
-    }
-  }, 0);
-}
-
-function applyChange([path, kind, target]: VFSChange): void {
-  const volume = _volume!;
-  if (kind === "listing") {
-    volume.relistLazy([path]);
-  } else if (kind === "gone") {
-    handleVFSSync({ path, content: null, isDirectory: false });
-  } else {
-    const folder = kind === "directory" ? path : path.slice(0, path.lastIndexOf("/"));
-    if (folder) handleVFSSync({ path: folder, content: new ArrayBuffer(0), isDirectory: true });
-    if (kind === "file") volume.markLazyInvalidated(path, true);
-    if (kind !== "link") return;
-    handleVFSSync({ path, content: null, isDirectory: false });
-    _suppressVFSWatch = true;
-    try {
-      volume.symlinkSync(target!, path);
-    } catch {
-      // (something else is there by now)
-    } finally {
-      _suppressVFSWatch = false;
-    }
-  }
-}
-
-function handleVFSSync(msg: { path: string; content: ArrayBuffer | null; isDirectory: boolean }): void {
-  if (!_volume) return;
-  // suppress watcher — these came from another worker, don't echo back
-  _suppressVFSWatch = true;
-  try {
-    if (msg.content === null) {
-      if (_volume.existsSync(msg.path)) {
-        const stat = _volume.statSync(msg.path);
-        if (stat.isDirectory()) {
-          // recursive — match main-thread VFSBridge._rmTree; non-recursive
-          // rmdirSync fails (swallowed) and leaves peer dirs stale
-          _volume.removeTreeSync(msg.path);
-        } else {
-          _volume.unlinkSync(msg.path);
-        }
-      }
-    } else if (msg.isDirectory) {
-      if (!_volume.existsSync(msg.path)) {
-        _volume.mkdirSync(msg.path, { recursive: true });
-      }
-    } else {
-      const parentDir = msg.path.substring(0, msg.path.lastIndexOf("/")) || "/";
-      if (parentDir !== "/" && !_volume.existsSync(parentDir)) {
-        _volume.mkdirSync(parentDir, { recursive: true });
-      }
-      _volume.writeFileSync(msg.path, new Uint8Array(msg.content));
-    }
-  } catch {
-    /* ignore */
-  } finally {
-    _suppressVFSWatch = false;
-  }
+  if (missed.changes.length) setTimeout(tell, 0);
 }
 
 let _vfsChunks: Array<{ data: ArrayBuffer; manifest: VFSSnapshotEntry[] } | null> = [];
@@ -907,27 +762,20 @@ function handleVFSChunk(msg: { chunkIndex: number; totalChunks: number; data: Ar
   _vfsChunks[msg.chunkIndex] = { data: msg.data, manifest: msg.manifest };
   const received = _vfsChunks.filter(Boolean).length;
   if (received === msg.totalChunks) {
-    _suppressVFSWatch = true;
-    try {
-      if (_volume) {
-        const totalBytes = _vfsChunks.reduce((sum, chunk) => sum + (chunk?.data.byteLength ?? 0), 0);
-        const combined = new ArrayBuffer(totalBytes);
-        const combinedView = new Uint8Array(combined);
-        const manifest: VFSSnapshotEntry[] = [];
-        let baseOffset = 0;
-        for (const chunk of _vfsChunks) {
-          if (!chunk) continue;
-          combinedView.set(new Uint8Array(chunk.data), baseOffset);
-          for (const entry of chunk.manifest) {
-            manifest.push({ ...entry, offset: entry.isDirectory ? 0 : entry.offset + baseOffset });
-          }
-          baseOffset += chunk.data.byteLength;
-        }
-        _volume.mountBinarySnapshot({ data: combined, manifest }, false);
+    const totalBytes = _vfsChunks.reduce((sum, chunk) => sum + (chunk?.data.byteLength ?? 0), 0);
+    const combined = new ArrayBuffer(totalBytes);
+    const combinedView = new Uint8Array(combined);
+    const manifest: VFSSnapshotEntry[] = [];
+    let baseOffset = 0;
+    for (const chunk of _vfsChunks) {
+      if (!chunk) continue;
+      combinedView.set(new Uint8Array(chunk.data), baseOffset);
+      for (const entry of chunk.manifest) {
+        manifest.push({ ...entry, offset: entry.isDirectory ? 0 : entry.offset + baseOffset });
       }
-    } finally {
-      _suppressVFSWatch = false;
+      baseOffset += chunk.data.byteLength;
     }
+    _sync?.asOthersDid(() => _volume!.mountBinarySnapshot({ data: combined, manifest }, false));
     _vfsChunks = [];
   }
 }

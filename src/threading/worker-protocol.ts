@@ -4,6 +4,7 @@
 import type { ShellOptions } from "../shell/shell-options.js";
 import type { FetchPolicy } from "../cross-origin.js";
 import type { IpcSerialization } from "../helpers/ipc-channel.js";
+import type { VolumeChange } from "../helpers/volume-changes.js";
 
 /** Where a stream of a child goes: to the process that started it, or to where that one's own goes. */
 export type StreamMode = "pipe" | "inherit" | "ignore";
@@ -139,24 +140,29 @@ export interface MainToWorker_Resize {
   rows: number;
 }
 
+/** What another process, or the page, did with a file. */
 export interface MainToWorker_VFSSync {
   type: "vfs-sync";
+  change: VolumeChange;
+  // how many of this process's own changes it comes after
+  seen: number;
+}
+
+/** It's to say what it has at `path`, all of it: a shorter message wasn't enough. */
+export interface MainToWorker_VFSWanted {
+  type: "vfs-wanted";
   path: string;
-  content: ArrayBuffer | null; // null = deleted
-  isDirectory: boolean;
+}
+
+/** How many of this process's own changes the main thread has made too. */
+export interface MainToWorker_VFSSeen {
+  type: "vfs-seen";
+  seen: number;
 }
 
 export interface MainToWorker_VFSSnapshot {
   type: "vfs-snapshot";
   snapshot: VFSBinarySnapshot;
-}
-
-// large-file change notification (lean spawn mode): no bytes on the wire,
-// the worker drops its local copy and re-pulls over the lazy fs proxy on
-// next access
-export interface MainToWorker_VFSInvalidate {
-  type: "vfs-invalidate";
-  path: string;
 }
 
 // the main thread mounted entries in these directories without per-file
@@ -272,7 +278,8 @@ export type MainToWorkerMessage =
   | MainToWorker_Resize
   | MainToWorker_VFSSync
   | MainToWorker_VFSSnapshot
-  | MainToWorker_VFSInvalidate
+  | MainToWorker_VFSSeen
+  | MainToWorker_VFSWanted
   | MainToWorker_VFSRelist
   | MainToWorker_VFSChunk
   | MainToWorker_SpawnResult
@@ -322,44 +329,33 @@ export interface WorkerToMain_Console {
   args: string[];
 }
 
-export interface WorkerToMain_VFSWrite {
-  type: "vfs-write";
-  path: string;
-  content: ArrayBuffer;
-  isDirectory: boolean;
+/** What this process did with its files, in order. */
+export interface WorkerToMain_VFSChange {
+  type: "vfs-change";
+  changes: VolumeChange[];
 }
 
-export interface WorkerToMain_VFSDelete {
-  type: "vfs-delete";
+/** It waits for a file, or a listing, that only the main thread has (see lazy-fs-client.ts). */
+export interface WorkerToMain_VFSPull {
+  type: "vfs-pull";
+  request: FsProxyRequest;
+}
+
+/** What it has at `path` isn't what the main thread has: it asks for that. */
+export interface WorkerToMain_VFSMissed {
+  type: "vfs-missed";
   path: string;
 }
 
-// the vfs-write / vfs-delete messages of one burst of changes (a directory
-// moved or removed: an install's package landing in node_modules), in order
-export interface WorkerToMain_VFSBatch {
-  type: "vfs-batch";
-  ops: Array<
-    | { path: string; content: ArrayBuffer; isDirectory: boolean }
-    | { path: string; deleted: true }
-  >;
+export interface FsProxyRequest {
+  sab: Int32Array;
+  type: string;
+  payload: unknown[];
 }
 
 export interface WorkerToMain_VFSSnapshot {
   type: "vfs-snapshot";
   snapshot: VFSBinarySnapshot;
-}
-
-// chmod/chown/utimes in a worker: watchers don't see metadata changes, so
-// they travel separately from vfs-write. only the fields the call changed
-// are set (a lazily fetched worker copy has made-up values for the rest)
-export interface WorkerToMain_VFSMeta {
-  type: "vfs-meta";
-  path: string;
-  mode?: number;
-  uid?: number;
-  gid?: number;
-  atimeMs?: number;
-  mtimeMs?: number;
 }
 
 /** A process to start. */
@@ -489,14 +485,18 @@ export interface WorkerToMain_SpawnSync extends ChildRequest {
 }
 
 // A worker that waits gets no messages, so it asks what has changed in the
-// files meanwhile before it goes on: a VFSChange[] as JSON.
+// files meanwhile before it goes on: VFSCatchUp as JSON.
 export interface WorkerToMain_VFSCatchUp {
   type: "vfs-catch-up";
   syncSlot: number;
 }
 
-/** `listing`: something in that folder. */
-export type VFSChange = [path: string, kind: "file" | "directory" | "link" | "gone" | "listing", target?: string];
+export interface VFSCatchUp {
+  // without what is in the files
+  changes: VolumeChange[];
+  // how many "vfs-sync" messages it was sent before those
+  sent: number;
+}
 
 // the worker read one chunk of a sync result and wants the next
 export interface WorkerToMain_SyncMore {
@@ -610,11 +610,10 @@ export type WorkerToMainMessage =
   | WorkerToMain_Stderr
   | WorkerToMain_Exit
   | WorkerToMain_Console
-  | WorkerToMain_VFSWrite
-  | WorkerToMain_VFSDelete
-  | WorkerToMain_VFSBatch
+  | WorkerToMain_VFSChange
+  | WorkerToMain_VFSPull
+  | WorkerToMain_VFSMissed
   | WorkerToMain_VFSSnapshot
-  | WorkerToMain_VFSMeta
   | WorkerToMain_SpawnRequest
   | WorkerToMain_ChildSignal
   | WorkerToMain_ChildStdin

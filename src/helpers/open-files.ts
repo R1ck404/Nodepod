@@ -106,9 +106,10 @@ class RegularFile extends OpenFile {
   write(data: Uint8Array, position: number | null): number {
     if (!this.#writable) throw badDescriptor("write");
     if (data.length === 0) return 0;
-    const at = this.#flags & O_APPEND ? this.#file.length : (position ?? this.#position);
+    const isAppended = (this.#flags & O_APPEND) !== 0;
+    const at = isAppended ? this.#file.length : (position ?? this.#position);
     try {
-      this.#file.writeAt(data, at);
+      this.#file.writeAt(data, at, isAppended);
     } catch (error) {
       // (the browser has no memory for it)
       throw error instanceof RangeError ? makeSystemError("ENOSPC", "write") : error;
@@ -307,7 +308,11 @@ export class OpenFiles {
     const mayWrite = (flags & (O_WRONLY | O_RDWR)) !== 0;
     const kind = volume.kindSync(path);
 
-    if (mustCreate && (kind !== null || isLink(volume, path))) throw makeSystemError("EEXIST", "open", path);
+    if (mustCreate) {
+      requireParent(volume, path);
+      const handle = volume.openFileHandleSync(path, { createMode: mode & ~UMASK, exclusive: true });
+      return new RegularFile(handle, flags, path);
+    }
     if (flags & O_NOFOLLOW && isLink(volume, path)) throw makeSystemError("ELOOP", "open", path);
     if (kind === "directory") {
       if (mayWrite || mayCreate) throw makeSystemError("EISDIR", "open", path);

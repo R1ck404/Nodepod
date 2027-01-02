@@ -102,8 +102,8 @@ describe("ProcessHandle worker handshake", () => {
 
     handle.init(init);
     // a file written on the main thread while the worker starts
-    handle.postMessage({ type: "vfs-sync", path: "/a.js", content: null, isDirectory: false });
-    handle.postMessage({ type: "vfs-sync", path: "/b.js", content: null, isDirectory: false });
+    handle.postMessage({ type: "vfs-sync", change: { kind: "gone", path: "/a.js" }, seen: 0 });
+    handle.postMessage({ type: "vfs-sync", change: { kind: "gone", path: "/b.js" }, seen: 0 });
     expect(direct.sent).toEqual([{ type: "probe" }]);
 
     direct.emit("message", { data: { type: "probe-ready" } });
@@ -111,8 +111,8 @@ describe("ProcessHandle worker handshake", () => {
     expect(direct.sent).toEqual([
       { type: "probe" },
       init,
-      { type: "vfs-sync", path: "/a.js", content: null, isDirectory: false },
-      { type: "vfs-sync", path: "/b.js", content: null, isDirectory: false },
+      { type: "vfs-sync", change: { kind: "gone", path: "/a.js" }, seen: 0 },
+      { type: "vfs-sync", change: { kind: "gone", path: "/b.js" }, seen: 0 },
     ]);
   });
 
@@ -136,13 +136,13 @@ describe("ProcessHandle worker handshake", () => {
     const init = { type: "init" as const, pid: 100, place, cwd: "/", env: {}, snapshot: config.snapshot };
 
     handle.init(init);
-    handle.postMessage({ type: "vfs-sync", path: "/a.js", content: null, isDirectory: false });
+    handle.postMessage({ type: "vfs-sync", change: { kind: "gone", path: "/a.js" }, seen: 0 });
     vi.advanceTimersByTime(2_000);
 
     expect(direct.sent).toEqual([{ type: "probe" }]);
     expect(embedded.sent).toEqual([
       init,
-      { type: "vfs-sync", path: "/a.js", content: null, isDirectory: false },
+      { type: "vfs-sync", change: { kind: "gone", path: "/a.js" }, seen: 0 },
     ]);
   });
 

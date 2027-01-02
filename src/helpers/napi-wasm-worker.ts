@@ -518,8 +518,10 @@ export function handleFsProxy(
       result = entries.map((entry: any) => {
         const child = dir === "/" ? `/${entry.name}` : `${dir}/${entry.name}`;
         let size = 0;
+        let stats: { size?: number; mode?: number; mtimeMs?: number } = {};
         if (typeof entry.isFile === "function" && entry.isFile()) {
-          try { size = fsBridge.statSync(child).size ?? 0; } catch { /* stale entry */ }
+          try { stats = fsBridge.statSync(child); } catch { /* stale entry */ }
+          size = stats.size ?? 0;
         }
         const isSymlink = typeof entry.isSymbolicLink === "function" ? entry.isSymbolicLink() : false;
         // a lazily listed worker volume recreates the link itself
@@ -535,6 +537,8 @@ export function handleFsProxy(
           _isSymlink: isSymlink,
           _target: target,
           size,
+          mode: stats.mode,
+          mtimeMs: stats.mtimeMs,
         };
       });
     } else if (type === "readFileSync" && payload.length <= 1 && fsBridge[FS_PROXY_INTERNALS]) {

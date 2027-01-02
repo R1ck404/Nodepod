@@ -364,8 +364,8 @@ describe("MemoryVolume lazy hydration", () => {
     main.writeFileSync("/project/index.js", "updated");
     main.writeFileSync("/project/new.js", "new");
     const tell = worker.quietly(() => {
-      worker.markLazyInvalidated("/project/index.js", true);
-      worker.markLazyInvalidated("/project/new.js", true);
+      worker.markLazyInvalidated("/project/index.js", { notify: true });
+      worker.markLazyInvalidated("/project/new.js", { notify: true });
       worker.mkdirSync("/project/dir");
     });
     expect(heard).toEqual([]);

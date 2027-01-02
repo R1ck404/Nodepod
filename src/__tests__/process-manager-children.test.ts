@@ -3,6 +3,7 @@ import { MemoryVolume } from "../memory-volume";
 import { ProcessManager } from "../threading/process-manager";
 import { SyncChannelController, SyncChannelWorker } from "../threading/sync-channel";
 import { createBrowserHost, resetRuntimeHost, setRuntimeHost } from "../host";
+import type { VolumeChange } from "../helpers/volume-changes";
 
 // stands in for a process worker: records what the main thread sends it
 class FakeWorker {
@@ -458,18 +459,20 @@ describe("a process that waits for a child", () => {
   it("asks for the files that changed meanwhile, and gets them once", () => {
     const { owner, worker, runSync, ask } = runProgram();
     const before = worker.messages.length;
-    const change = (path: string, content: ArrayBuffer | null, isDirectory = false) =>
-      owner.postMessage({ type: "vfs-sync", path, content, isDirectory } as any);
+    const change = (change: VolumeChange) => owner.sendChange(change);
     runSync({ catchesUp: true }, (child) => {
       child.send({ type: "ready", pid: 0 });
-      change("/new", new ArrayBuffer(0), true);
-      change("/new/a.js", new ArrayBuffer(3));
-      change("/old.js", null);
+      change({ kind: "directory", path: "/new" });
+      change({ kind: "file", path: "/new/a.js", content: new ArrayBuffer(3) });
+      change({ kind: "gone", path: "/old.js" });
       child.send({ type: "exit", exitCode: 0 });
     })();
     expect(worker.messages.slice(before).filter(({ type }) => type.startsWith("vfs"))).toEqual([]);
-    expect(JSON.parse(ask({ type: "vfs-catch-up" }).stdout)).toEqual([["/new", "directory"], ["/new/a.js", "file"], ["/old.js", "gone"]]);
-    change("/later.js", new ArrayBuffer(1));
-    expect(ofType(worker, "vfs-sync").map(({ path }) => path)).toEqual(["/later.js"]);
+    expect(JSON.parse(ask({ type: "vfs-catch-up" }).stdout)).toMatchObject({
+      // (it reads what is in the files when it needs it)
+      changes: [{ kind: "directory", path: "/new" }, { kind: "stale", path: "/new/a.js", size: 3 }, { kind: "gone", path: "/old.js" }],
+    });
+    change({ kind: "file", path: "/later.js", content: new ArrayBuffer(1) });
+    expect(ofType(worker, "vfs-sync").map(({ change }) => change.path)).toEqual(["/later.js"]);
   });
 });

@@ -3,16 +3,19 @@
 
 import type { MemoryVolume } from "../memory-volume.js";
 import { isInternalVfsPath } from "../constants/internal-vfs-paths.js";
-import type { VFSBinarySnapshot, VFSSnapshotEntry, WorkerToMain_VFSMeta } from "./worker-protocol.js";
+import { applyChange, applyPiece, describeChange, describeEntry, fitsLink, type VolumeChange } from "../helpers/volume-changes.js";
+import type { VFSBinarySnapshot, VFSSnapshotEntry } from "./worker-protocol.js";
 import type { SharedVFSController } from "./shared-vfs.js";
 
 const VFS_CHUNK_SIZE = 4 * 1024 * 1024; // 4MB
 
+const parentOf = (path: string): string => path.slice(0, path.lastIndexOf("/")) || "/";
+
 export class VFSBridge {
   private _volume: MemoryVolume;
-  private _broadcaster: ((path: string, content: ArrayBuffer | null, isDirectory: boolean, excludePid: number) => void) | null = null;
+  private _broadcaster: ((change: VolumeChange, excludePid: number) => void) | null = null;
   private _sharedVFS: SharedVFSController | null = null;
-  // suppressed during handleWorkerWrite/Mkdir/Delete to prevent double-broadcasting
+  // while a change of a process is made here: the others are told of it as it is
   private _suppressWatch = false;
   private _warnedSharedVFSDrop = false;
   // called after a worker's bulk mount; used to page package packs back out
@@ -22,16 +25,16 @@ export class VFSBridge {
     this._volume = volume;
   }
 
-  setBroadcaster(fn: (path: string, content: ArrayBuffer | null, isDirectory: boolean, excludePid: number) => void): void {
+  setBroadcaster(fn: (change: VolumeChange, excludePid: number) => void): void {
     this._broadcaster = fn;
   }
 
   // whether any process would receive a broadcast right now: with none (a
   // process started later gets a snapshot), main-thread writes skip copying
   // each changed file for nobody
-  private _hasBroadcastTargets: (() => boolean) | null = null;
+  private _hasBroadcastTargets: ((excludePid: number) => boolean) | null = null;
 
-  setBroadcastTargets(fn: (() => boolean) | null): void {
+  setBroadcastTargets(fn: ((excludePid: number) => boolean) | null): void {
     this._hasBroadcastTargets = fn;
   }
 
@@ -170,24 +173,78 @@ export class VFSBridge {
     }));
   }
 
+  /**
+   * Makes a change of a process here too, and tells the others. It can be
+   * "refused", when another process put something else there, or "wanted":
+   * it takes more than was said, all that is in the file.
+   */
+  handleWorkerChange(change: VolumeChange, pid: number): "made" | "refused" | "wanted" {
+    const { path, kind } = change;
+    if (kind === "link" && !fitsLink(this._volume, change)) return "wanted";
+    const parent = parentOf(path);
+    const folder = this._volume.inspectNode(parent);
+    if (folder && folder.kind !== "directory") return "refused";
+    // (another process removed it meanwhile: all of them have it again)
+    if (!folder && (kind === "file" || kind === "directory" || kind === "symlink" || kind === "link")) {
+      this.handleWorkerChange({ kind: "directory", path: parent }, -1);
+    }
+    const made = this._makeChange(change);
+    if (!made) return "refused";
+    this._tell(made, pid);
+    return "made";
+  }
+
+  /** What is at `path`, and in it. */
+  describe(path: string): VolumeChange[] {
+    const entry = describeEntry(this._volume, path);
+    if (entry.kind !== "directory") return [entry];
+    return [entry, ...this._volume.readdirSync(path).flatMap((name) => this.describe(`${path}/${name}`))];
+  }
+
+  /** Like a file that a process wrote, but it isn't told to any. */
   handleWorkerWrite(path: string, content: Uint8Array): void {
+    this._makeChange({ kind: "file", path, content: new Uint8Array(content).buffer });
+  }
+
+  private _makeChange(change: VolumeChange): VolumeChange | null {
+    const { path, kind } = change;
     this._suppressWatch = true;
     try {
-      const parentDir = path.substring(0, path.lastIndexOf("/")) || "/";
-      if (parentDir !== "/" && !this._volume.existsSync(parentDir)) {
-        this._volume.mkdirSync(parentDir, { recursive: true });
-      }
-      if (isInternalVfsPath(path)) {
-        this._volume.writeCacheSync(path, content);
+      let made: VolumeChange | null = change;
+      if (kind === "piece") {
+        const piece = applyPiece(this._volume, change);
+        // (the others may have no such file yet)
+        made = piece?.before === 0 ? describeEntry(this._volume, path) : piece;
+      } else if (kind === "file" && isInternalVfsPath(path)) {
+        this._volume.writeCacheSync(path, new Uint8Array(change.content));
       } else {
-        this._volume.writeFileSync(path, content);
+        applyChange(this._volume, change);
       }
-      if (this._sharedVFS) {
-        this._sharedVFSWrite(path, content);
-      }
+      if (this._sharedVFS) this._mirror(path);
+      return made;
+    } catch {
+      return null;
     } finally {
       this._suppressWatch = false;
     }
+  }
+
+  /**
+   * Makes an empty file or directory for a process, if there is nothing at
+   * `path`. Others hear of it when that process says that it's there.
+   */
+  claim(path: string, kind: "file" | "directory"): boolean {
+    if (this._volume.inspectNode(path)) return false;
+    // (another process replaced its folder: what comes next is refused too)
+    if (this._volume.inspectNode(parentOf(path))?.kind !== "directory") return true;
+    this._suppressWatch = true;
+    try {
+      if (kind === "directory") this._volume.mkdirSync(path);
+      else this._volume.writeFileSync(path, new Uint8Array(0));
+    } finally {
+      this._suppressWatch = false;
+    }
+    return true;
   }
 
   handleWorkerSnapshot(snapshot: VFSBinarySnapshot): void {
@@ -226,95 +283,29 @@ export class VFSBridge {
     }
   }
 
-  handleWorkerMeta(meta: WorkerToMain_VFSMeta): void {
-    // metadata changes fire no watchers, so there's nothing to suppress
-    try {
-      if (!this._volume.inspectNode(meta.path)) return;
-      if (meta.mode !== undefined) this._volume.lchmodSync(meta.path, meta.mode);
-      if (meta.uid !== undefined && meta.gid !== undefined) {
-        this._volume.lchownSync(meta.path, meta.uid, meta.gid);
-      }
-      if (meta.atimeMs !== undefined && meta.mtimeMs !== undefined) {
-        this._volume.lutimesSync(meta.path, new Date(meta.atimeMs), new Date(meta.mtimeMs));
-      }
-    } catch (e) {
-      console.warn(`[VFSBridge] Failed to apply metadata for "${meta.path}":`, e);
+  // what is at `path` now, for who reads the shared memory
+  private _mirror(path: string): void {
+    const kind = this._volume.kindSync(path);
+    if (kind === null) this._sharedVFS!.deleteFile(path);
+    else if (kind === "directory") this._sharedVFSWriteDirectory(path);
+    else this._sharedVFSWrite(path, this._volume.peekFileSync(path));
+  }
+
+  private _tell(change: VolumeChange, excludePid: number): void {
+    const { path, kind } = change;
+    this._broadcast(() => change, path, excludePid);
+    if (kind !== "file" && kind !== "piece" && kind !== "meta") return;
+    // (a process may have them as different files)
+    for (const other of this._volume.linksOf(path)) {
+      if (other === path) continue;
+      this._broadcast(() => (kind === "meta" ? { ...change, path: other } : describeEntry(this._volume, other)), other, -1);
     }
   }
 
-  handleWorkerMkdir(path: string): void {
-    this._suppressWatch = true;
-    try {
-      if (!this._volume.existsSync(path)) {
-        this._volume.mkdirSync(path, { recursive: true });
-      }
-      if (this._sharedVFS) {
-        this._sharedVFSWriteDirectory(path);
-      }
-    } finally {
-      this._suppressWatch = false;
-    }
-  }
-
-  handleWorkerDelete(path: string): void {
-    this._suppressWatch = true;
-    try {
-      try {
-        if (this._volume.existsSync(path)) {
-          const stat = this._volume.statSync(path);
-          if (stat.isDirectory()) {
-            // recursive delete matching Node's fs.rmSync({ recursive: true })
-            // workers may emit vfs-delete out of order (a rename's "from" fires before descendants are cleaned) or skip intermediate subdirs entirely — if the dir is still on main when a delete arrives, nuke it and everything under it
-            this._rmTree(path);
-          } else {
-            this._volume.unlinkSync(path);
-          }
-        }
-      } catch (e) {
-        console.warn(`[VFSBridge] Failed to delete "${path}":`, e);
-      }
-      if (this._sharedVFS) {
-        this._sharedVFS.deleteFile(path);
-      }
-    } finally {
-      this._suppressWatch = false;
-    }
-  }
-
-  // recursively remove a directory tree, mirroring fs.rmSync({ recursive: true })
-  private _rmTree(path: string): void {
-    let entries: string[] = [];
-    try {
-      entries = this._volume.readdirSync(path);
-    } catch {
-      // path already gone, or not a directory
-    }
-    for (const name of entries) {
-      const child = path.endsWith("/") ? path + name : path + "/" + name;
-      try {
-        const childStat = this._volume.statSync(child);
-        if (childStat.isDirectory()) {
-          this._rmTree(child);
-        } else {
-          this._volume.unlinkSync(child);
-        }
-      } catch {
-        // ignore per-entry errors, still try to remove the parent
-      }
-    }
-    try {
-      this._volume.rmdirSync(path);
-    } catch (e) {
-      // only re-throw if the directory is still there, otherwise it's a benign race
-      if (this._volume.existsSync(path)) throw e;
-    }
-  }
-
-  broadcastChange(path: string, content: ArrayBuffer | null, isDirectory: boolean, excludePid: number): void {
-    if (isInternalVfsPath(path)) return;
-    if (this._broadcaster) {
-      this._broadcaster(path, content, isDirectory, excludePid);
-    }
+  private _broadcast(describe: () => VolumeChange, path: string, excludePid: number): void {
+    if (!this._broadcaster || isInternalVfsPath(path)) return;
+    if (this._hasBroadcastTargets && !this._hasBroadcastTargets(excludePid)) return;
+    this._broadcaster(describe(), excludePid);
   }
 
   // watch the canonical volume and push changes to workers, returns unsubscribe fn
@@ -327,7 +318,7 @@ export class VFSBridge {
       // SharedVFS and broadcast keys are absolute, promote it here.
       const absPath = filename.startsWith("/") ? filename : "/" + filename;
       if (isInternalVfsPath(absPath)) return;
-      if (!this._sharedVFS && this._hasBroadcastTargets && !this._hasBroadcastTargets()) return;
+      if (!this._sharedVFS && this._hasBroadcastTargets && !this._hasBroadcastTargets(-1)) return;
 
       // paged-out package content (memory.evictPackageContent): bring it
       // back in, then broadcast it
@@ -341,32 +332,23 @@ export class VFSBridge {
       this._broadcastPath(absPath);
     });
 
-    return () => handle.close();
+    const stopMeta = this._volume.onMetaChange((path, change) => {
+      if (!this._suppressWatch && !isInternalVfsPath(path)) this._tell({ kind: "meta", path, ...change }, -1);
+    });
+
+    return () => {
+      handle.close();
+      stopMeta();
+    };
   }
 
-  private _broadcastPath(absPath: string): void {
+  private _broadcastPath(path: string): void {
     try {
-      // existence and kind in one lookup, no stat object
-      const kind = this._volume.kindSync(absPath);
-      if (kind !== null) {
-        if (kind === "directory") {
-          this.broadcastChange(absPath, new ArrayBuffer(0), true, -1);
-          if (this._sharedVFS) this._sharedVFSWriteDirectory(absPath);
-        } else {
-          // a copy for other threads, not a use: packed files stay packed
-          const data = this._volume.peekFileSync(absPath);
-          // fresh ArrayBuffer copy — VFS nodes may store SAB-backed Uint8Arrays when written from WASM threads, and SAB isn't transferable via postMessage
-          const buffer = new ArrayBuffer(data.byteLength);
-          new Uint8Array(buffer).set(data);
-          this.broadcastChange(absPath, buffer, false, -1);
-          if (this._sharedVFS) this._sharedVFSWrite(absPath, data);
-        }
-      } else {
-        this.broadcastChange(absPath, null, false, -1);
-        if (this._sharedVFS) this._sharedVFS.deleteFile(absPath);
-      }
+      const change = describeChange(this._volume, path);
+      if (this._sharedVFS) this._mirror(path);
+      this._tell(change, -1);
     } catch (e) {
-      console.warn(`[VFSBridge] Watch error for "${absPath}":`, e);
+      console.warn(`[VFSBridge] Watch error for "${path}":`, e);
     }
   }
 
