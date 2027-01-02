@@ -3,6 +3,7 @@
 import type { VolumeSnapshot, VolumeEntry } from './engine-types.js';
 import { bytesToBase64, base64ToBytes } from './helpers/byte-encoding.js';
 import { MOCK_IDS, MOCK_FS } from './constants/config.js';
+import { isInternalVfsPath } from './constants/internal-vfs-paths.js';
 import { withName } from './helpers/class-names.js';
 import { GrowingBytes } from './helpers/growing-bytes.js';
 import { Stats } from './helpers/stats.js';
@@ -53,6 +54,16 @@ interface VolumeFileInode {
   growing?: GrowingBytes;
 }
 
+/** The part of a file that was written. */
+export interface WrittenPiece {
+  at: number;
+  end: number;
+  /** How long the file was before. */
+  before: number;
+  /** It goes to the end, wherever that is (O_APPEND). */
+  isAppended: boolean;
+}
+
 // written piece by piece, and not announced yet
 interface UnsettledWrite {
   timer: ReturnType<typeof setTimeout>;
@@ -60,7 +71,28 @@ interface UnsettledWrite {
   created: boolean;
   // ...and doesn't have the usual permissions
   mode?: number;
+  // what was written; not there if it is more than that
+  piece?: WrittenPiece;
 }
+
+/** What is known of a change while others are told about it. */
+interface Announcement {
+  path: string;
+  // a file that didn't exist before
+  created?: boolean;
+  // what was written of it, if that is all
+  piece?: WrittenPiece;
+  // the same file by a name it had already
+  linkOf?: string;
+}
+
+const joinPieces = (a: WrittenPiece | undefined, b: WrittenPiece | undefined): WrittenPiece | undefined =>
+  a && b && {
+    at: Math.min(a.at, b.at),
+    end: Math.max(a.end, b.end),
+    before: a.before,
+    isAppended: a.isAppended && b.isAppended,
+  };
 
 /** A byte range inside a stored package pack. */
 export interface ContentRef {
@@ -223,7 +255,7 @@ export interface VolumeFileHandle {
   readonly length: number;
   /** How many bytes it read into `target`. */
   readInto(target: Uint8Array, at: number): number;
-  writeAt(data: Uint8Array, at: number): void;
+  writeAt(data: Uint8Array, at: number, isAppended?: boolean): void;
   truncate(length: number): void;
   change(change: MetaChange): void;
   /** Announces what was written so far: writeAt() and truncate() leave that for later. */
@@ -236,6 +268,8 @@ export interface OpenHandleOptions {
   createMode?: number;
   /** Empties the file. */
   truncate?: boolean;
+  /** It must not exist yet, for any process. */
+  exclusive?: boolean;
 }
 
 export interface BinaryVolumeEntry {
@@ -337,14 +371,26 @@ function countPathSegments(path: string): number {
 // lean spawn mode: synchronous fallback consulted on read misses for paths
 // under lazy directory names (e.g. node_modules excluded from the spawn
 // snapshot). Implementations block on a SAB round-trip to the main thread.
+export interface ListedEntry {
+  name: string;
+  isDirectory: boolean;
+  size?: number;
+  mode?: number;
+  mtimeMs?: number;
+  isSymlink?: boolean;
+  target?: string;
+}
+
 export interface VolumeMissHandler {
   readFile(path: string): Uint8Array | null;
   /** Entries of a directory; symlinks are reported as such (lstat) with their target. */
   readdir(
     path: string,
-  ): Array<{ name: string; isDirectory: boolean; size?: number; isSymlink?: boolean; target?: string }> | null;
-  stat(path: string): { isFile: boolean; isDirectory: boolean; size: number } | null;
+  ): ListedEntry[] | null;
+  stat(path: string): { isFile: boolean; isDirectory: boolean; size: number; mode?: number; mtimeMs?: number } | null;
   statMany?(paths: string[]): Array<{ isFile: boolean; isDirectory: boolean; size: number } | null> | null;
+  /** Makes an empty one if there is nothing at `path`. Null: it can't tell. */
+  claim?(path: string, kind: 'file' | 'directory'): boolean | null;
 }
 
 type FileChangeHandler = (filePath: string, content: string) => void;
@@ -504,6 +550,8 @@ export class MemoryVolume {
   private _evictionPaused = 0;
   private _hydrating = new Map<VolumeFileInode, Promise<void>>();
   private _unsettled = new Map<VolumeFileInode, UnsettledWrite>();
+  // what others are being told about
+  private _announced?: Announcement;
   // per pack, inodes sorted by offset (for read-ahead)
   private _packIndex = new Map<number, VolumeFileInode[]>();
   private _packIndexDirty = new Set<number>();
@@ -532,7 +580,7 @@ export class MemoryVolume {
       node.inode = {
         ino: this._nextIno++,
         content: node.content,
-        mode: 0o644,
+        mode: node.mode ?? MODE_OF_NEW_FILES,
         atime: modified,
         mtime: modified,
         ctime: modified,
@@ -1194,25 +1242,26 @@ export class MemoryVolume {
       if (packageBytes > 0) this._notePackageWrite(packageBytes);
     }
     const groups = new Map<string | number, VolumeFileInode>();
-    const sorted = entries
+    const sorted = entries.length === 1 ? entries : entries
       .map((entry, index) => ({ entry, index, depth: countPathSegments(entry.path) }))
       .sort((a, b) =>
         a.depth - b.depth ||
         Number(b.entry.kind === 'directory') - Number(a.entry.kind === 'directory') ||
         a.index - b.index,
-      );
+      )
+      .map(({ entry }) => entry);
 
     let mounted = 0;
     if (!notify) this._journalMute++;
     try {
-      for (const { entry } of sorted) {
+      for (const entry of sorted) {
         const path = this.normalize(entry.path);
         if (path === '/') continue;
         this._mountEntry(path, entry, groups, notify);
         mounted++;
       }
       // (what was put in them changed those)
-      for (const { entry } of sorted) {
+      for (const entry of sorted) {
         if (entry.kind !== 'directory' || entry.mtimeMs === undefined) continue;
         const node = this.locateRaw(this.normalize(entry.path));
         if (node?.kind === 'directory') node.modified = entry.mtimeMs;
@@ -1463,10 +1512,12 @@ export class MemoryVolume {
   // a path that only exists through a symlinked directory is not canonical
   private _locateCanonical(p: string): VolumeNode | undefined {
     let current: VolumeNode | undefined = this.tree;
-    for (const segment of this.segments(p)) {
-      if (current.kind !== 'directory' || !current.children) return undefined;
-      current = current.children.get(segment);
-      if (!current) return undefined;
+    for (let start = 1; current && start < p.length; ) {
+      let end = p.indexOf('/', start);
+      if (end === -1) end = p.length;
+      // (only directories have children)
+      current = current.children?.get(p.slice(start, end));
+      start = end + 1;
     }
     return current;
   }
@@ -1706,7 +1757,10 @@ export class MemoryVolume {
 
     if (this._handler) this._handler.invalidateStat(norm);
     if (this._journaling) this._journal({ op: 'write', path: norm });
-    if (notify) this._notifyWritten(norm, !existed, bytes, data);
+    if (!notify) return;
+    this._notifyWritten(norm, !existed, bytes, data);
+    if (existing?.kind !== 'file' || (existing.inode?.nlink ?? 1) < 2) return;
+    for (const link of this.linksOf(norm)) if (link !== norm) this._notifyWritten(link, false, bytes, data);
   }
 
   private _notifyWritten(path: string, created: boolean, bytes: Uint8Array, data: unknown = bytes): void {
@@ -1723,11 +1777,12 @@ export class MemoryVolume {
   // ---- Files written piece by piece ----
 
   /** A piece of the file was written: stat() shows it at once, others hear of it a little later. */
-  private _noteWrite(inode: VolumeFileInode): UnsettledWrite | undefined {
+  private _noteWrite(inode: VolumeFileInode, piece?: WrittenPiece): UnsettledWrite | undefined {
     inode.mtime = inode.ctime = Date.now();
     const paths = this._pathsForInode(inode);
     if (this._handler) for (const path of paths) this._handler.invalidateStat(path);
     let unsettled = this._unsettled.get(inode);
+    if (unsettled) unsettled.piece = joinPieces(unsettled.piece, piece);
     // (nobody can see a file that was removed)
     if (unsettled || paths.length === 0) return unsettled;
     for (const { path, node } of this._nodesForInode(inode)) {
@@ -1737,7 +1792,7 @@ export class MemoryVolume {
       node.lazySize = undefined;
     }
     const wait = Math.max(SETTLE_AFTER_MS, inode.content!.length / SETTLE_BYTES_PER_MS);
-    unsettled = { created: false, timer: startTimer(() => this._settle(inode), wait) };
+    unsettled = { created: false, piece, timer: startTimer(() => this._settle(inode), wait) };
     (unsettled.timer as unknown as { unref?: () => void }).unref?.();
     this._unsettled.set(inode, unsettled);
     return unsettled;
@@ -1755,16 +1810,38 @@ export class MemoryVolume {
   private _settle(inode: VolumeFileInode): void {
     const unsettled = this._takeUnsettled(inode);
     if (!unsettled) return;
-    const { created, mode } = unsettled;
+    const { created, mode, piece } = unsettled;
     const bytes = inode.content!;
     inode.growing?.lend();
     this._notePackActivity();
-    for (const { path } of this._nodesForInode(inode)) {
+    for (const [index, { path }] of this._nodesForInode(inode).entries()) {
       if (this._packState?.deflate && isInstalledPackagePath(path)) this._notePackageWrite(bytes.length);
       if (this._journaling) this._journal({ op: 'write', path });
-      this._notifyWritten(path, created, bytes);
+      // (who adds the piece may have it by its other names already)
+      this._announce({ path, created, piece: index === 0 ? piece : undefined }, () => this._notifyWritten(path, created, bytes));
       if (mode !== undefined) this._reportMeta(path, { mode });
     }
+  }
+
+  private _announce(announced: Announcement, tell: () => void): void {
+    const outer = this._announced;
+    this._announced = announced;
+    try {
+      tell();
+    } finally {
+      this._announced = outer;
+    }
+  }
+
+  private _announceMoved(path: string): void {
+    const links = this.linksOf(path);
+    const linkOf = links.length > 1 ? links.find((link) => link !== path) : undefined;
+    this._announce({ path, linkOf }, () => this.triggerWatchers(path, 'rename'));
+  }
+
+  /** For who is told that something changed at `p`: what is known of it. */
+  announced(p: string): Omit<Announcement, 'path'> {
+    return this._announced?.path === this.normalize(p) ? this._announced : {};
   }
 
   /** Announces what was written through open handles, to files at or under `path`. */
@@ -2724,7 +2801,7 @@ export class MemoryVolume {
   }
 
   /** Mark every directory entry that shares this inode as a lazy stub. */
-  private _evictInodeContent(inode: VolumeFileInode, lazySize: number): void {
+  private _evictInodeContent(inode: VolumeFileInode, lazySize: number | undefined): void {
     inode.content = undefined;
     for (const path of this._pathsForInode(inode)) {
       const node = this.locateRaw(path);
@@ -2782,7 +2859,10 @@ export class MemoryVolume {
   // Drop the local copy silently; the next read pulls fresh content through
   // the miss handler (works for any path, not just lazy dir names). No-op
   // without a miss handler — better a stale copy than a lost file.
-  markLazyInvalidated(p: string, notify = false): void {
+  markLazyInvalidated(
+    p: string,
+    { notify = false, size, mode, mtimeMs }: { notify?: boolean; size?: number; mode?: number; mtimeMs?: number } = {},
+  ): void {
     if (!this._missHandler) return;
     const norm = this.normalize(p);
     this._untrackLazyTree(norm);
@@ -2795,8 +2875,15 @@ export class MemoryVolume {
     if (parent?.kind === 'directory') {
       const name = this.nameOf(norm);
       old = parent.children?.get(name);
-      if (old) this._releaseNodeLinks(old, norm);
-      if (this._isUnderLazy(parentPath)) {
+      if (old && old.kind !== 'file') this._releaseNodeLinks(old, norm);
+      if (old?.kind === 'file') {
+        // (still the same file for those who have it open)
+        const inode = this._fileInodeAt(norm, old);
+        inode.growing = undefined;
+        this._evictInodeContent(inode, size);
+        if (mode !== undefined) inode.mode = mode;
+        old.modified = inode.mtime = inode.ctime = mtimeMs ?? Date.now();
+      } else if (this._isUnderLazy(parentPath)) {
         // a lazy directory is listed again on its next readdir, which finds the file
         parent.children?.delete(name);
       } else {
@@ -2805,7 +2892,7 @@ export class MemoryVolume {
         // (a large file written by another process) until something asked
         // for it by path. The broadcast is only sent for file writes.
         if (!parent.children) parent.children = new Map();
-        parent.children.set(name, { kind: 'file', lazy: true, modified: Date.now() });
+        parent.children.set(name, { kind: 'file', lazy: true, lazySize: size, mode, modified: mtimeMs ?? Date.now() });
       }
     }
     if (this._handler) this._handler.invalidateStat(norm);
@@ -2903,7 +2990,7 @@ export class MemoryVolume {
   private _hydrateMissDirect(norm: string): boolean {
     const handler = this._missHandler;
     if (!handler) return false;
-    let st: { isFile: boolean; isDirectory: boolean; size: number } | null = null;
+    let st: ReturnType<VolumeMissHandler['stat']> = null;
     try {
       st = handler.stat(norm);
     } catch (e) {
@@ -2940,7 +3027,12 @@ export class MemoryVolume {
       this._journalMute--;
     }
     const hydrated = this.locateRaw(norm);
-    if (hydrated?.kind === 'file') this._trackLazyResident(norm, hydrated);
+    if (hydrated?.kind === 'file') {
+      const inode = this._fileInodeAt(norm, hydrated);
+      if (st.mode !== undefined) inode.mode = st.mode & 0o7777;
+      if (st.mtimeMs !== undefined) hydrated.modified = inode.mtime = st.mtimeMs;
+      this._trackLazyResident(norm, hydrated);
+    }
     return true;
   }
 
@@ -2961,6 +3053,8 @@ export class MemoryVolume {
       node.lazy = false;
       return;
     }
+    // (its mode and times, when nobody told those)
+    this._hydrateStubStat(norm, node);
     const path = this._pathToFetch(norm, node);
     let bytes: Uint8Array | null = null;
     try { bytes = this._missHandler.readFile(path); } catch { bytes = null; }
@@ -2980,7 +3074,7 @@ export class MemoryVolume {
   // would turn one listing into N content round-trips).
   private _hydrateStubStat(norm: string, node: VolumeNode): void {
     if (!this._missHandler || node.lazySize !== undefined) return;
-    let st: { isFile: boolean; isDirectory: boolean; size: number } | null = null;
+    let st: ReturnType<VolumeMissHandler['stat']> = null;
     try {
       st = this._missHandler.stat(this._pathToFetch(norm, node));
     } catch (e) {
@@ -2988,6 +3082,9 @@ export class MemoryVolume {
       st = null;
     }
     node.lazySize = st?.size ?? 0;
+    const inode = this._fileInodeAt(norm, node);
+    if (st?.mode !== undefined) inode.mode = st.mode & 0o7777;
+    if (st?.mtimeMs !== undefined) node.modified = inode.mtime = st.mtimeMs;
   }
 
   // Fully hydrate a subtree before structural changes (rename/link). A moved
@@ -3047,7 +3144,7 @@ export class MemoryVolume {
         entry.name,
         entry.isDirectory
           ? { kind: 'directory', children: new Map(), modified: Date.now() }
-          : { kind: 'file', lazy: true, lazySize: entry.size, modified: Date.now() },
+          : { kind: 'file', lazy: true, lazySize: entry.size, mode: entry.mode, modified: entry.mtimeMs ?? Date.now() },
       );
     }
     if (!complete) this._lazyListed.delete(norm);
@@ -3209,8 +3306,9 @@ export class MemoryVolume {
     return bytes;
   }
 
-  openFileHandleSync(p: string, { createMode, truncate }: OpenHandleOptions = {}): VolumeFileHandle {
-    const place = this._place(p, 'open', true);
+  openFileHandleSync(p: string, { createMode, truncate, exclusive }: OpenHandleOptions = {}): VolumeFileHandle {
+    const place = this._place(p, 'open', !exclusive);
+    if (exclusive && !this._isFree(place, 'file')) throw makeSystemError('EEXIST', 'open', p);
     const norm = place.path;
     let node = place.node;
     const created = !node;
@@ -3233,20 +3331,26 @@ export class MemoryVolume {
     const read = (): Uint8Array => {
       // packed again by a round while the handle stayed open
       if (inode.packed) this._unpack(inode);
+      // another process changed it
+      if (!inode.content && this._missHandler) {
+        const current = this.locateRaw(norm);
+        if (current?.inode === inode) this._hydrateStub(norm, current);
+      }
       return (bytes = inode.content ?? bytes);
     };
-    const change = (apply: (growing: GrowingBytes) => void): UnsettledWrite | undefined => {
+    const change = (apply: (growing: GrowingBytes) => void, piece?: WrittenPiece): UnsettledWrite | undefined => {
       const content = read();
       if (inode.src) this._forgetSource(inode);
       if (inode.growing?.bytes !== content) inode.growing = new GrowingBytes(content);
       apply(inode.growing);
       inode.content = bytes = inode.growing.bytes;
-      return this._noteWrite(inode);
+      return this._noteWrite(inode, piece);
     };
+    const lengthNow = (): number => (inode.content ?? inode.packed ?? read()).length;
 
     if (created) {
       bytes = inode.content!;
-      const unsettled = this._noteWrite(inode)!;
+      const unsettled = this._noteWrite(inode, { at: 0, end: 0, before: 0, isAppended: true })!;
       unsettled.created = true;
       const mode = createMode! & 0o7777;
       if (mode !== MODE_OF_NEW_FILES) inode.mode = unsettled.mode = mode;
@@ -3289,7 +3393,7 @@ export class MemoryVolume {
       },
       stat: () => this._statFile(inode, norm, bytes.length),
       get length() {
-        return inode.content?.length ?? inode.packed?.length ?? bytes.length;
+        return lengthNow();
       },
       readInto: (target, at) => {
         const content = read();
@@ -3297,7 +3401,11 @@ export class MemoryVolume {
         target.set(piece);
         return piece.length;
       },
-      writeAt: (data, at) => void change((growing) => growing.write(data, at)),
+      writeAt: (data, at, isAppended = false) => {
+        const before = lengthNow();
+        const piece = { at: Math.min(at, before), end: at + data.length, before, isAppended };
+        change((growing) => growing.write(data, at), piece);
+      },
       truncate: (length) => void change((growing) => growing.resize(length)),
       change: (meta) => {
         this._settle(inode);
@@ -3356,7 +3464,7 @@ export class MemoryVolume {
     const name = this.nameOf(norm);
     if (!name) return undefined;
     const parent = this._directoryOf(place, 'mkdir', p);
-    if (place.node) throw makeSystemError('EEXIST', 'mkdir', p);
+    if (!this._isFree(place, 'directory')) throw makeSystemError('EEXIST', 'mkdir', p);
 
     const now = Date.now();
     parent.children!.set(name, { kind: 'directory', children: new Map(), modified: now, mode });
@@ -3369,6 +3477,24 @@ export class MemoryVolume {
     this.triggerWatchers(norm, 'rename');
     this.notifyGlobalListeners(norm, 'addDir');
     return undefined;
+  }
+
+  /**
+   * Whether something can be made at `place`. What another process did there
+   * may not be known here yet, and programs use such files as locks: the main
+   * thread lets only one of them make it.
+   */
+  private _isFree(place: Place, kind: 'file' | 'directory'): boolean {
+    const { path, node } = place;
+    if (!this._missHandler?.claim || isInternalVfsPath(path)) return !node;
+    this.settleWrites(path);
+    const isClaimed = this._missHandler.claim(path, kind);
+    if (isClaimed && node) {
+      // (another process removed this one)
+      this.quietly(() => this.removeTreeSync(path));
+      place.node = undefined;
+    }
+    return isClaimed ?? !node;
   }
 
   private _ancestor(norm: string, levels: number): string {
@@ -3480,7 +3606,8 @@ export class MemoryVolume {
     }
   }
 
-  renameSync(from: string, to: string): void {
+  /** A directory that has something in it is replaced too, unless it's `exact`: as Linux does it. */
+  renameSync(from: string, to: string, { exact = false } = {}): void {
     const source = this._place(from, 'rename');
     const { path: normFrom, node } = source;
     const target = this._place(to, 'rename');
@@ -3526,9 +3653,7 @@ export class MemoryVolume {
       walk(node, normFrom, normTo);
     }
 
-    // if the target already exists, remove it first — matches POSIX rename
-    // semantics that Vite relies on for the deps_temp → deps commit.
-    // Intentionally no ENOTEMPTY for non-empty dest dirs (Vite clobber).
+    // an existing target is removed first, as POSIX does
     const replaced = toParent.children!.get(toName);
     if (node.kind === 'file' && replaced?.kind === 'file' &&
         this._fileInodeAt(normFrom, node) === this._fileInodeAt(normTo, replaced)) {
@@ -3537,7 +3662,10 @@ export class MemoryVolume {
     if (replaced && (node.kind === 'directory') !== (replaced.kind === 'directory')) {
       throw makeSystemError(node.kind === 'directory' ? 'ENOTDIR' : 'EISDIR', 'rename', from, to);
     }
-    if (replaced) {
+    if (replaced?.kind === 'directory' && this.readdirSync(normTo).length > 0) {
+      if (exact) throw makeSystemError('ENOTEMPTY', 'rename', from, to);
+      this.removeTreeSync(normTo);
+    } else if (replaced) {
       this._untrackLazyTree(normTo);
       this._releaseNodeLinks(replaced, normTo);
       toParent.children!.delete(toName);
@@ -3579,7 +3707,7 @@ export class MemoryVolume {
     try {
       // fire watcher + global-listener events for the top-level move
       this.triggerWatchers(normFrom, 'rename');
-      this.triggerWatchers(normTo, 'rename');
+      this._announceMoved(normTo);
       this.notifyGlobalListeners(normFrom, 'unlink');
       this.notifyGlobalListeners(normTo, node.kind === 'directory' ? 'addDir' : 'add');
 
@@ -3589,7 +3717,7 @@ export class MemoryVolume {
       // thread's VFS and all bundled dep files stay at the old path
       for (const pair of descendantPairs) {
         this.triggerWatchers(pair.oldPath, 'rename');
-        this.triggerWatchers(pair.newPath, 'rename');
+        this._announceMoved(pair.newPath);
         this.notifyGlobalListeners(pair.oldPath, 'unlink');
         this.notifyGlobalListeners(pair.newPath, pair.isDir ? 'addDir' : 'add');
       }
@@ -3753,7 +3881,7 @@ export class MemoryVolume {
 
     if (this._handler) this._handler.invalidateStat(normNew);
     if (this._journaling) this._journal({ op: 'link', path: normNew, existing: normExisting });
-    this.triggerWatchers(normNew, 'rename');
+    this._announce({ path: normNew, linkOf: normExisting }, () => this.triggerWatchers(normNew, 'rename'));
     this.notifyGlobalListeners(normNew, 'add');
   }
 
@@ -3780,6 +3908,12 @@ export class MemoryVolume {
     this._changeMeta(p, 'lchown', false, { uid, gid });
   }
 
+  /** What is given of it, of the entry itself. */
+  changeMetaSync(p: string, { mode, uid, gid, atimeMs, mtimeMs }: MetaChange): void {
+    const given = Object.entries({ mode, uid, gid, atimeMs, mtimeMs }).filter(([, value]) => value !== undefined);
+    this._changeMeta(p, 'lchmod', false, Object.fromEntries(given));
+  }
+
   private _changeMeta(p: string, syscall: string, follow: boolean, changed: MetaChange): void {
     const { path, node } = this._place(p, syscall, follow);
     if (!node) throw makeSystemError(this._missing(path), syscall, p);
@@ -3796,8 +3930,10 @@ export class MemoryVolume {
       if (atimeMs !== undefined) node.atime = atimeMs;
     }
     if (mtimeMs !== undefined) node.modified = mtimeMs;
-    if (this._handler) this._handler.invalidateStat(path);
-    this._reportMeta(path, changed);
+    for (const name of node.inode && node.inode.nlink > 1 ? this.linksOf(path) : [path]) {
+      if (this._handler) this._handler.invalidateStat(name);
+      this._reportMeta(name, changed);
+    }
   }
 
   private _parseTimes(
@@ -3828,20 +3964,9 @@ export class MemoryVolume {
   }
 
   appendFileSync(p: string, data: string | Uint8Array | unknown): void {
-    const norm = this.normalize(p);
-    let existing: Uint8Array = new Uint8Array(0);
-    const node = this.find(norm);
-    if (node && node.kind === 'file') {
-      if (node.lazy) this._hydrateStub(norm, node);
-      const inode = this._fileInodeAt(norm, node);
-      if (inode.packed) this._unpack(inode);
-      existing = inode.content || new Uint8Array(0);
-    }
-    const bytes = this.toBytes(data);
-    const combined = new Uint8Array(existing.length + bytes.length);
-    combined.set(existing);
-    combined.set(bytes, existing.length);
-    this.writeInternal(norm, combined, true);
+    const file = this.openFileHandleSync(p, { createMode: MODE_OF_NEW_FILES });
+    file.writeAt(this.toBytes(data), file.length, true);
+    file.close();
   }
 
   truncateSync(p: string, len: number = 0): void {

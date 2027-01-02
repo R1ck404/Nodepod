@@ -1,27 +1,25 @@
 import { describe, expect, it } from "vitest";
 import { Worker } from "node:worker_threads";
 import { createLazyFsClient } from "../threading/lazy-fs-client";
+import type { FsProxyRequest } from "../threading/worker-protocol";
 
-function fakePort(
+function fakeMain(
   respond: (type: string, payload: unknown[]) => { type: number; bytes: Uint8Array },
 ) {
   const buffers: SharedArrayBuffer[] = [];
   const sequences: number[] = [];
-  const port = {
-    postMessage(message: any) {
-      const ctrl = message.__fs__.sab as Int32Array;
-      const sab = ctrl.buffer as SharedArrayBuffer;
-      buffers.push(sab);
-      sequences.push(Atomics.load(ctrl, 3));
-      const result = respond(message.__fs__.type, message.__fs__.payload);
-      new Uint8Array(sab, 16).set(result.bytes);
-      Atomics.store(ctrl, 1, result.type);
-      Atomics.store(ctrl, 2, result.bytes.byteLength);
-      Atomics.store(ctrl, 0, 0);
-      Atomics.notify(ctrl, 0);
-    },
-  } as unknown as MessagePort;
-  return { port, buffers, sequences };
+  const send = ({ sab: ctrl, type, payload }: FsProxyRequest) => {
+    const sab = ctrl.buffer as SharedArrayBuffer;
+    buffers.push(sab);
+    sequences.push(Atomics.load(ctrl, 3));
+    const result = respond(type, payload);
+    new Uint8Array(sab, 16).set(result.bytes);
+    Atomics.store(ctrl, 1, result.type);
+    Atomics.store(ctrl, 2, result.bytes.byteLength);
+    Atomics.store(ctrl, 0, 0);
+    Atomics.notify(ctrl, 0);
+  };
+  return { send, buffers, sequences };
 }
 
 describe("lazy filesystem SAB client", () => {
@@ -46,10 +44,7 @@ describe("lazy filesystem SAB client", () => {
     );
     await new Promise((resolve) => answerer.once("message", resolve));
     try {
-      const port = {
-        postMessage: (message: any) => answerer.postMessage({ ctrl: message.__fs__.sab, bytes: new Uint8Array([1, 2, 3]) }),
-      } as unknown as MessagePort;
-      const client = createLazyFsClient(port);
+      const client = createLazyFsClient(({ sab }) => answerer.postMessage({ ctrl: sab, bytes: new Uint8Array([1, 2, 3]) }));
       expect(Array.from(client.readFile("/f") ?? [])).toEqual([1, 2, 3]);
     } finally {
       await answerer.terminate();
@@ -58,11 +53,11 @@ describe("lazy filesystem SAB client", () => {
 
   it("reuses its retained buffer and advances the request sequence", () => {
     const encoder = new TextEncoder();
-    const fake = fakePort(() => ({
+    const fake = fakeMain(() => ({
       type: 6,
       bytes: encoder.encode(JSON.stringify({ _isFile: true, size: 12 })),
     }));
-    const client = createLazyFsClient(fake.port);
+    const client = createLazyFsClient(fake.send);
 
     expect(client.stat("/a")?.size).toBe(12);
     expect(client.stat("/b")?.size).toBe(12);
@@ -73,10 +68,10 @@ describe("lazy filesystem SAB client", () => {
   it("uses stat size to avoid a truncated large-file round trip", () => {
     const encoder = new TextEncoder();
     const payload = new Uint8Array(300 * 1024).fill(7);
-    const fake = fakePort((type) => type === "statSync"
+    const fake = fakeMain((type) => type === "statSync"
       ? { type: 6, bytes: encoder.encode(JSON.stringify({ _isFile: true, size: payload.length })) }
       : { type: 5, bytes: payload });
-    const client = createLazyFsClient(fake.port);
+    const client = createLazyFsClient(fake.send);
 
     client.stat("/large.bin");
     expect(client.readFile("/large.bin")?.byteLength).toBe(payload.length);
@@ -87,7 +82,7 @@ describe("lazy filesystem SAB client", () => {
   it("uses batched metadata operations for directory scans", () => {
     const encoder = new TextEncoder();
     const calls: string[] = [];
-    const fake = fakePort((type) => {
+    const fake = fakeMain((type) => {
       calls.push(type);
       if (type === "readdirWithTypes") {
         return {
@@ -107,7 +102,7 @@ describe("lazy filesystem SAB client", () => {
         ])),
       };
     });
-    const client = createLazyFsClient(fake.port);
+    const client = createLazyFsClient(fake.send);
 
     expect(client.readdir("/pkg")).toEqual([
       { name: "package.json", isDirectory: false, size: 42 },
@@ -126,24 +121,20 @@ describe("lazy filesystem SAB client, replies that don't fit", () => {
   it("asks again with room for a reply bigger than its buffer", () => {
     const payload = new Uint8Array(300 * 1024).fill(9);
     const sizes: number[] = [];
-    const port = {
-      postMessage(message: any) {
-        const ctrl = message.__fs__.sab as Int32Array;
-        const sab = ctrl.buffer as SharedArrayBuffer;
-        sizes.push(sab.byteLength);
-        Atomics.store(ctrl, 2, payload.byteLength);
-        if (sab.byteLength - 16 < payload.byteLength) {
-          // like handleFsProxy: status 2 = too big, with the length needed
-          Atomics.store(ctrl, 0, 2);
-        } else {
-          new Uint8Array(sab, 16).set(payload);
-          Atomics.store(ctrl, 1, 5);
-          Atomics.store(ctrl, 0, 0);
-        }
-        Atomics.notify(ctrl, 0);
-      },
-    } as unknown as MessagePort;
-    const client = createLazyFsClient(port);
+    const client = createLazyFsClient(({ sab: ctrl }) => {
+      const sab = ctrl.buffer as SharedArrayBuffer;
+      sizes.push(sab.byteLength);
+      Atomics.store(ctrl, 2, payload.byteLength);
+      if (sab.byteLength - 16 < payload.byteLength) {
+        // like handleFsProxy: status 2 = too big, with the length needed
+        Atomics.store(ctrl, 0, 2);
+      } else {
+        new Uint8Array(sab, 16).set(payload);
+        Atomics.store(ctrl, 1, 5);
+        Atomics.store(ctrl, 0, 0);
+      }
+      Atomics.notify(ctrl, 0);
+    });
     // no stat or listing first: the size isn't known
     expect(client.readFile("/unlisted.bin")?.byteLength).toBe(payload.length);
     expect(sizes).toHaveLength(2);

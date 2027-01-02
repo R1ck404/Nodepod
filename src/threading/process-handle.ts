@@ -5,6 +5,7 @@ import { EventEmitter } from "../polyfills/events.js";
 import type { HostWorker } from "../host/types.js";
 import { endsProcess, signalExitCode } from "../helpers/signals.js";
 import { attachWasmMessageMetadata, receiveWasmMessageMetadata } from "../helpers/wasm-message-metadata.js";
+import { withoutContent, type VolumeChange } from "../helpers/volume-changes.js";
 import type {
   MainToWorkerMessage,
   WorkerToMainMessage,
@@ -13,26 +14,28 @@ import type {
   MainToWorker_Exec,
   ProcessPlace,
   TerminalStreams,
-  VFSChange,
+  VFSCatchUp,
 } from "./worker-protocol.js";
 
-/** The files a message is about, if it is about files. */
-function describeChanges(msg: MainToWorkerMessage): VFSChange[] | null {
+/** What a message says of files, if it is about those: without what is in them. */
+function describeChanges(msg: MainToWorkerMessage): VolumeChange[] | null {
   switch (msg.type) {
     case "vfs-sync":
-      return [[msg.path, msg.content === null ? "gone" : msg.isDirectory ? "directory" : "file"]];
-    case "vfs-invalidate":
-      return [[msg.path, "file"]];
+      return [withoutContent(msg.change)];
     case "vfs-snapshot":
-      return msg.snapshot.manifest.map(({ path, isDirectory, symlinkTarget }) =>
-        symlinkTarget !== undefined ? [path, "link", symlinkTarget] : [path, isDirectory ? "directory" : "file"]);
+      return msg.snapshot.manifest.map(({ path, isDirectory, symlinkTarget, length: size, mode, mtimeMs }) =>
+        symlinkTarget !== undefined
+          ? { kind: "symlink", path, target: symlinkTarget }
+          : isDirectory ? { kind: "directory", path, mode } : { kind: "stale", path, size, mode, mtimeMs });
     case "vfs-relist":
-      return msg.paths.map((path) => [path, "listing"]);
+      return msg.paths.map((path) => ({ kind: "listing", path }));
     default:
       return null;
   }
 }
 
+// after this many of its changes a process hears that they were made here too
+const CONFIRMED_CHANGES = 1000;
 const MAX_HANDLE_OUTPUT_BYTES = 5_000_000;
 const PROCESS_READY_TIMEOUT_MS = 30_000;
 // how long a process may take to notice a signal
@@ -88,12 +91,31 @@ export class ProcessHandle extends EventEmitter {
   releaseSync(): void { this._syncBlockedCount = Math.max(0, this._syncBlockedCount - 1); }
 
   // what changes in the files while the worker waits for a child
-  private _heldChanges: VFSChange[] | null = null;
+  private _heldChanges: VolumeChange[] | null = null;
+  private _sentChanges = 0;
   holdChanges(): void { this._heldChanges ??= []; }
-  takeChanges(): VFSChange[] {
+  takeChanges(): VFSCatchUp {
     const changes = this._heldChanges ?? [];
     this._heldChanges = null;
-    return changes;
+    return { changes, sent: this._sentChanges };
+  }
+
+  // how many of its own changes are made here, and how many of those it knows of
+  private _madeChanges = 0;
+  private _confirmedChanges = 0;
+
+  /** What it did with a file is done here too. */
+  confirmChange(): void {
+    this._madeChanges++;
+    if (this._madeChanges - this._confirmedChanges < CONFIRMED_CHANGES) return;
+    this._confirmedChanges = this._madeChanges;
+    this.postMessage({ type: "vfs-seen", seen: this._madeChanges });
+  }
+
+  /** Tells it what another process did with a file. */
+  sendChange(change: VolumeChange): void {
+    this._confirmedChanges = this._madeChanges;
+    this.postMessage({ type: "vfs-sync", change, seen: this._madeChanges });
   }
 
   get stdout(): string { return this._stdout; }
@@ -134,6 +156,7 @@ export class ProcessHandle extends EventEmitter {
         return;
       }
     }
+    if (msg.type === "vfs-sync") this._sentChanges++;
     if (this._pendingInit) {
       this._queuedBeforeInit.push({ msg, transfer });
       return;
@@ -356,28 +379,20 @@ export class ProcessHandle extends EventEmitter {
           this.emit("console", msg.method, msg.args);
           break;
 
-        case "vfs-write":
-          this.emit("vfs-write", msg.path, msg.content, msg.isDirectory);
+        case "vfs-change":
+          this.emit("vfs-change", msg.changes);
           break;
 
-        case "vfs-delete":
-          this.emit("vfs-delete", msg.path);
+        case "vfs-pull":
+          this.emit("vfs-pull", msg.request);
           break;
 
-        case "vfs-batch":
-          // the same events, in order, as separate messages would have made
-          for (const op of msg.ops) {
-            if ("deleted" in op) this.emit("vfs-delete", op.path);
-            else this.emit("vfs-write", op.path, op.content, op.isDirectory);
-          }
+        case "vfs-missed":
+          this.emit("vfs-missed", msg.path);
           break;
 
         case "vfs-snapshot":
           this.emit("vfs-snapshot", msg.snapshot);
-          break;
-
-        case "vfs-meta":
-          this.emit("vfs-meta", msg);
           break;
 
         case "spawn-request":

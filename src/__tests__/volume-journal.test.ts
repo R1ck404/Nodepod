@@ -133,12 +133,12 @@ describe("MemoryVolume mutation journal", () => {
     vol.openFileHandleSync("/f.txt").write(new Uint8Array([1]));
 
     expect(events).toEqual([
-      // truncate and handle writes change the inode: every hardlink is reported
+      // they change the inode: every hardlink is reported
       { op: "write", path: "/f.txt" },
       { op: "write", path: "/g.txt" },
       { op: "write", path: "/f.txt" },
+      { op: "write", path: "/g.txt" },
       { op: "write", path: "/copy.txt" },
-      // handle writes touch every hardlink alias
       { op: "write", path: "/f.txt" },
       { op: "write", path: "/g.txt" },
     ]);

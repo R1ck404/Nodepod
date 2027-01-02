@@ -4,8 +4,8 @@
 import { EventEmitter } from "../polyfills/events.js";
 import type { MemoryVolume } from "../memory-volume.js";
 import { CDN_WA_SQLITE_WASM } from "../constants/cdn-urls.js";
-import { isInternalVfsPath } from "../constants/internal-vfs-paths.js";
 import { precompileWasm } from "../helpers/wasm-cache.js";
+import { applyPiece, withoutContent, type PieceChange, type VolumeChange } from "../helpers/volume-changes.js";
 import {
   getSharedEsbuildModule,
   prefetchSharedEsbuildModule,
@@ -17,12 +17,12 @@ import { handleFsProxy } from "../helpers/napi-wasm-worker.js";
 import { getSharedTransformStore, type TransformEntry } from "./transform-store.js";
 import { isRecoverableWasmPath, isWasmResolverProbe, prefetchWasmFromCdn } from "../helpers/wasm-cdn.js";
 import type {
+  FsProxyRequest,
   SpawnConfig,
   ProcessInfo,
   MainToWorker_Init,
   VFSBinarySnapshot,
   WorkerToMain_SpawnRequest,
-  WorkerToMain_VFSMeta,
   WorkerToMain_ChildSignal,
   WorkerToMain_ChildStdin,
   WorkerToMain_IPC,
@@ -358,17 +358,23 @@ export class ProcessManager extends EventEmitter {
     const transferPorts: MessagePort[] = [];
     const ownedPorts: MessagePort[] = [];
 
-    // lean mode: dedicated fs proxy channel for the worker's own lazy reads
+    // lean mode: what the worker's own lazy reads ask
     let lazyFsPort: MessagePort | undefined;
     if (lean && snapshot.lazyDirNames) {
       const lazyBridge = buildFileSystemBridge(this._volume, () => "/");
+      const claims = {
+        claim: (path: string, kind: "file" | "directory") => this._vfsBridge?.claim(path, kind) ?? true,
+      };
+      handle.on("vfs-pull", (request: FsProxyRequest) => {
+        if (request.type === "claim") handleFsProxy(request, claims);
+        else this._handleFsProxyWithRecovery(request, lazyBridge);
+      });
+      // (its transforms have a channel of their own)
       const lazyCh = new MessageChannel();
       lazyCh.port1.onmessage = (e: MessageEvent) => {
         const data = e.data;
         if (!data || typeof data !== "object") return;
-        if (data.__fs__) {
-          this._handleFsProxyWithRecovery(data.__fs__, lazyBridge);
-        } else if (data.__tc__) {
+        if (data.__tc__) {
           void this._answerTransformPack(data.__tc__);
         } else if (data.__tcput__) {
           const put = data.__tcput__ as { scope: string; text?: string; entries?: TransformEntry[] };
@@ -1164,17 +1170,16 @@ export class ProcessManager extends EventEmitter {
     const added = this._fileOutput.get(path);
     if (!added) return;
     this._fileOutput.delete(path);
-    try {
-      const before = this._volume.existsSync(path) ? [this._volume.readFileSync(path)] : [];
-      const bytes = concat([...before, ...added]);
-      if (this._vfsBridge) {
-        this._vfsBridge.handleWorkerWrite(path, bytes);
-        this._vfsBridge.broadcastChange(path, bytes.buffer as ArrayBuffer, false, -1);
-      } else {
-        this._volume.writeFileSync(path, bytes);
-      }
-    } catch {
-      /* its folder is gone */
+    const content = concat(added).buffer as ArrayBuffer;
+    const change: PieceChange = { kind: "piece", path, content, at: 0, before: 0, isAppended: true };
+    if (this._vfsBridge) this._vfsBridge.handleWorkerChange(change, -1);
+    else applyPiece(this._volume, change);
+  }
+
+  /** Tells a process what is at `path`, when it has something else. */
+  private _sendEntry(handle: ProcessHandle, path: string): void {
+    for (const entry of this._vfsBridge?.describe(path) ?? []) {
+      handle.sendChange(this._canPull ? withoutContent(entry) : entry);
     }
   }
 
@@ -1253,33 +1258,16 @@ export class ProcessManager extends EventEmitter {
       }, 100);
     });
 
-    handle.on("vfs-write", (path: string, content: ArrayBuffer, isDirectory: boolean) => {
-      if (this._vfsBridge) {
-        if (isDirectory) {
-          this._vfsBridge.handleWorkerMkdir(path);
-        } else {
-          this._vfsBridge.handleWorkerWrite(path, new Uint8Array(content));
-        }
-        if (!isInternalVfsPath(path)) {
-          this._vfsBridge.broadcastChange(path, content, isDirectory, handle.pid);
-        }
+    handle.on("vfs-change", (changes: VolumeChange[]) => {
+      for (const change of changes) {
+        const result = this._vfsBridge?.handleWorkerChange(change, handle.pid);
+        handle.confirmChange();
+        if (result === "wanted") handle.postMessage({ type: "vfs-wanted", path: change.path });
+        if (result === "refused") this._sendEntry(handle, change.path);
       }
     });
 
-    handle.on("vfs-delete", (path: string) => {
-      if (this._vfsBridge) {
-        this._vfsBridge.handleWorkerDelete(path);
-        if (!isInternalVfsPath(path)) {
-          this._vfsBridge.broadcastChange(path, null, false, handle.pid);
-        }
-      }
-    });
-
-    handle.on("vfs-meta", (meta: WorkerToMain_VFSMeta) => {
-      if (this._vfsBridge && !isInternalVfsPath(meta.path)) {
-        this._vfsBridge.handleWorkerMeta(meta);
-      }
-    });
+    handle.on("vfs-missed", (path: string) => this._sendEntry(handle, path));
 
     handle.on("vfs-snapshot", (snapshot: VFSBinarySnapshot) => {
       if (!this._vfsBridge) return;
@@ -1369,15 +1357,8 @@ export class ProcessManager extends EventEmitter {
         let modulePath = msg.modulePath;
         // eval mode — write code to a temp VFS file
         if (msg.isEval) {
-          const evalPath = `/__wt_eval_${msg.threadId}__.js`;
-          this._volume.writeFileSync(evalPath, msg.modulePath);
-          modulePath = evalPath;
-          if (this._vfsBridge) {
-            const encoder = new TextEncoder();
-            const content = encoder.encode(msg.modulePath).buffer as ArrayBuffer;
-            this._vfsBridge.handleWorkerWrite(evalPath, new Uint8Array(content));
-            this._vfsBridge.broadcastChange(evalPath, content, false, handle.pid);
-          }
+          modulePath = `/__wt_eval_${msg.threadId}__.js`;
+          this._volume.writeFileSync(modulePath, msg.modulePath);
         }
 
         const childHandle = this.spawn({
@@ -1852,49 +1833,26 @@ export class ProcessManager extends EventEmitter {
   private static readonly VFS_BROADCAST_MAX_BYTES = 4 * 1024 * 1024;
 
   /** Whether any process that hasn't exited would receive a broadcast. */
-  hasLiveProcesses(): boolean {
-    for (const handle of this._processes.values()) {
-      if (handle.state !== "exited") return true;
+  hasLiveProcesses(excludePid = -1): boolean {
+    for (const [pid, handle] of this._processes) {
+      if (pid !== excludePid && handle.state !== "exited") return true;
     }
     return false;
   }
 
-  broadcastVFSChange(path: string, content: ArrayBuffer | null, isDirectory: boolean, excludePid: number): void {
-    // build the outgoing payload once — postMessage without a transfer list
-    // structured-clones per recipient, so no explicit per-recipient copy is
-    // needed on the main thread. copy only if the source is SAB-backed
-    // (TypeScript lets SAB satisfy ArrayBuffer; SAB can't be cloned to workers)
-    let payload: ArrayBuffer | null = null;
-    if (content) {
-      if (typeof SharedArrayBuffer !== "undefined" && (content as unknown) instanceof SharedArrayBuffer) {
-        payload = new ArrayBuffer(content.byteLength);
-        new Uint8Array(payload).set(new Uint8Array(content));
-      } else {
-        payload = content;
-      }
-    }
+  // whether a process can get what is in a file when it needs that
+  private get _canPull(): boolean {
+    return this._spawnSnapshotMode === "lean" && this._syncBuffer !== null;
+  }
 
-    // size gate: only when workers can re-pull the bytes (lean mode + SAB)
-    const invalidateInstead =
-      payload !== null &&
-      !isDirectory &&
-      payload.byteLength > ProcessManager.VFS_BROADCAST_MAX_BYTES &&
-      this._spawnSnapshotMode === "lean" &&
-      this._syncBuffer !== null;
-
+  broadcastVFSChange(change: VolumeChange, excludePid: number): void {
+    const isLarge = "content" in change && change.content.byteLength > ProcessManager.VFS_BROADCAST_MAX_BYTES;
+    const told = isLarge && this._canPull ? withoutContent(change) : change;
+    // without a transfer list every process gets a copy of its own
     for (const [pid, handle] of this._processes) {
       if (pid === excludePid || handle.state === "exited") continue;
       try {
-        if (invalidateInstead) {
-          handle.postMessage({ type: "vfs-invalidate", path });
-        } else {
-          handle.postMessage({
-            type: "vfs-sync",
-            path,
-            content: payload,
-            isDirectory,
-          });
-        }
+        handle.sendChange(told);
       } catch {
         /* ignore */
       }

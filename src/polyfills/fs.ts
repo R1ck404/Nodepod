@@ -1163,7 +1163,7 @@ export function buildFileSystemBridge(
     renameSync(src: unknown, dest: unknown): void {
       const [from, to] = both({ oldPath: src, newPath: dest }, "rename");
       volume.requireDirectoryOf(to, "rename", from);
-      volume.renameSync(from, to);
+      volume.renameSync(from, to, { exact: true });
     },
 
     copyFileSync(src: unknown, dest: unknown, mode?: number | null): void {
