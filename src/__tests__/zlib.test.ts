@@ -170,13 +170,13 @@ describe("zlib's streams", () => {
   });
 
   it("give no more than is allowed", async () => {
-    const bomb = zlib.gzipSync(Buffer.alloc(10_000_000));
+    const bomb = zlib.gzipSync(Buffer.alloc(1_000_000));
     expect(thrownBy(() => zlib.gunzipSync(bomb, { maxOutputLength: 1000 })).code).toBe("ERR_BUFFER_TOO_LARGE");
     const error = await new Promise<any>((resolve) => zlib.gunzip(bomb, { maxOutputLength: 1000 }, resolve));
     expect(error.code).toBe("ERR_BUFFER_TOO_LARGE");
 
     const stream = zlib.createBrotliDecompress();
-    stream.end(zlib.brotliCompressSync(Buffer.alloc(50_000_000)));
+    stream.end(zlib.brotliCompressSync(Buffer.alloc(5_000_000)));
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(stream.readableLength).toBeLessThanOrEqual(65536);
     stream.destroy();

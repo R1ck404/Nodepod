@@ -315,7 +315,7 @@ export class OpenFiles {
     }
     if (kind === "file" && flags & O_DIRECTORY) throw makeSystemError("ENOTDIR", "open", path);
     if (kind === null && !mayCreate) throw makeSystemError("ENOENT", "open", path);
-    if (kind === null) makeParent(volume, path);
+    if (kind === null) requireParent(volume, path);
 
     const handle = volume.openFileHandleSync(path, {
       createMode: mayCreate ? mode & ~UMASK : undefined,
@@ -397,10 +397,7 @@ function isLink(volume: MemoryVolume, path: string): boolean {
   }
 }
 
-/** (Node doesn't make it, but there are programs here that count on it.) */
-export function makeParent(volume: MemoryVolume, path: string): void {
-  const parent = path.slice(0, path.lastIndexOf("/")) || "/";
-  const kind = volume.kindSync(parent);
-  if (kind === "file") throw makeSystemError("ENOTDIR", "open", path);
-  if (kind === null) volume.mkdirSync(parent, { recursive: true });
+/** A new file needs a directory that exists. */
+export function requireParent(volume: MemoryVolume, path: string): void {
+  volume.requireDirectoryOf(path, "open");
 }
