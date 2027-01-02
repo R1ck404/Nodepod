@@ -404,7 +404,9 @@ function lex(source: string): Token[] {
       }
       const nestedOperator = startsOperator(source, i);
       const nestedBrace = nestedOperator === "{" || nestedOperator === "}";
+      // (the 2 of `2>` is a word's own when that started before it: `v2>file`)
       const nestedOperatorIsBoundary = nestedOperator
+        && !nestedOperator.startsWith("2")
         && (!nestedBrace || isStandaloneBrace(source, i))
         && (nestedOperator !== "!" || isWordBoundary(source, i));
       if (c === "\n" || c === " " || c === "\t" || nestedOperatorIsBoundary) break;
@@ -599,7 +601,9 @@ class Parser {
   // returns null when the token doesn't start one.
   private parseRedirect(): BashRedirect | null {
     const token = this.peek();
-    if (token.kind === "word" && /^\d+$/.test(token.value) && this.isRedirect(this.peek(1).value)) {
+    const next = this.peek(1);
+    // (`echo 1 > file` prints the 1, `echo 1> file` doesn't)
+    if (token.kind === "word" && /^\d+$/.test(token.value) && next.start === token.end && this.isRedirect(next.value)) {
       const fd = Number(this.advance().value);
       const op = this.advance().value;
       if (op === ">&-" || op === "<&-") return { op, fd };
